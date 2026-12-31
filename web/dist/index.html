@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TokenX v0.1 — AI 套餐剩余额度 C2C 模拟交易终端</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div id="app" class="terminal-shell">
+    <!-- Top Fixed Terminal Status Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark">TX</span>
+          <span class="brand-name">TokenX</span>
+          <span class="brand-ver">C2C 额度终端 v0.1</span>
+        </div>
+        <nav class="main-nav" id="main-nav" aria-label="主导航">
+          <button class="nav-tab active" data-tab="market">交易市场</button>
+          <button class="nav-tab" data-tab="positions">我的持仓</button>
+          <button class="nav-tab" data-tab="orders">订单中心</button>
+          <button class="nav-tab" data-tab="ledger">资产与流水</button>
+          <button class="nav-tab" data-tab="simulator">模拟控制台</button>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div class="metric-chip user-chip">
+          <label for="topbar-user-select" class="chip-label">模拟用户</label>
+          <select id="topbar-user-select" class="user-select" title="切换当前模拟用户"></select>
+        </div>
+        <div class="metric-chip">
+          <span class="chip-label">可用资金</span>
+          <span id="topbar-avail-cash" class="chip-val mono text-pos">¥0.00</span>
+        </div>
+        <div class="metric-chip">
+          <span class="chip-label">冻结资金</span>
+          <span id="topbar-frozen-cash" class="chip-val mono text-warn">¥0.00</span>
+        </div>
+        <div class="metric-chip clock-chip">
+          <span class="chip-label">模拟市场时间</span>
+          <span id="topbar-clock" class="chip-val mono">2026-12-31 17:50:00</span>
+        </div>
+        <button id="topbar-conservation" class="env-pill ok" title="点击查看账本守恒核验">
+          <span class="dot"></span>
+          <span>模拟环境 · 守恒正常</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Toast Notification Host -->
+    <div id="toast-host" class="toast-host" aria-live="polite"></div>
+
+    <!-- Main Workspace Area (opens directly to Trading Market) -->
+    <main class="workspace">
+      <section id="view-market" class="view active"></section>
+      <section id="view-positions" class="view"></section>
+      <section id="view-orders" class="view"></section>
+      <section id="view-ledger" class="view"></section>
+      <section id="view-simulator" class="view"></section>
+    </main>
+
+    <!-- Reusable Modal Dialog -->
+    <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="modal-title" class="modal-title">操作</h3>
+          <button id="modal-close" class="btn-icon" aria-label="关闭">✕</button>
+        </div>
+        <div id="modal-body" class="modal-body"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

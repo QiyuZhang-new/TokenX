@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Compiled C++ binaries & Python C-extensions
+core/build/
+src/tokenx/c2c/_tokenx_c2c_core*.so
+
+# Runtime SQLite databases & logs
+data/c2c/*.db
+data/c2c/*.db-wal
+data/c2c/*.db-shm
+data/c2c/*.log
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
