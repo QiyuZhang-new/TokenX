@@ -165,6 +165,12 @@ inline ConservationResult verify_conservation(
     if (w.frozen_fen < 0) {
       res.violations.push_back("Wallet negative frozen_fen for user " + w.user_id);
     }
+    if (w.check_expected_frozen && w.frozen_fen != w.expected_frozen_fen) {
+      res.violations.push_back(
+          "Wallet frozen mismatch for user " + w.user_id +
+          ": wallet_frozen=" + std::to_string(w.frozen_fen) +
+          ", expected_open_bids_plus_pending_settlements=" + std::to_string(w.expected_frozen_fen));
+    }
     res.total_available_cash_fen += w.available_fen;
     res.total_frozen_cash_fen += w.frozen_fen;
   }

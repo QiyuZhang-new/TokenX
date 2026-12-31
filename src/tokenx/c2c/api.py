@@ -1,4 +1,4 @@
-"""Starlette HTTP API and static offline frontend server for TokenX v0.1 C2C Market."""
+"""Starlette HTTP API and static offline frontend server for TokenX v0.2 C2C Market."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from starlette.staticfiles import StaticFiles
 
 from tokenx.c2c.errors import TokenXError, ValidationError
 from tokenx.c2c.service import C2CExchangeService
-from tokenx.c2c.valuation import ValuationInput, evaluate_quota
+from tokenx.c2c.valuation import ValuationInput, evaluate_quota, suggest_bid_tiers
 
 
 async def _parse_json_body(request: Request) -> dict[str, Any]:
@@ -40,10 +40,27 @@ def _resolve_actor(request: Request, body: dict[str, Any] | None = None, require
     return user_id
 
 
-def _resolve_idempotency_key(request: Request, body: dict[str, Any] | None = None) -> str | None:
+def _resolve_idempotency_key(
+    request: Request, body: dict[str, Any] | None = None, *, required: bool = False
+) -> str | None:
     header_key = (request.headers.get("Idempotency-Key") or "").strip()
     body_key = str((body or {}).get("idempotency_key") or "").strip()
-    return header_key or body_key or None
+    key = header_key or body_key or None
+    if required and not key:
+        raise ValidationError("MISSING_IDEMPOTENCY_KEY", "该写操作必须提供 Idempotency-Key 请求头或参数")
+    return key
+
+
+def _extract_markdown_fields(body: dict[str, Any]) -> tuple[Any, Any, Any]:
+    lead_s = body.get("auto_markdown_lead_s")
+    if lead_s is None and body.get("auto_markdown_lead_minutes") is not None:
+        raw_m = body.get("auto_markdown_lead_minutes")
+        if isinstance(raw_m, bool) or not isinstance(raw_m, int):
+            raise ValidationError("INVALID_INTEGER", "auto_markdown_lead_minutes 必须为严格整数")
+        lead_s = raw_m * 60
+    trigger_at = body.get("auto_markdown_trigger_at")
+    price_fen = body.get("auto_markdown_price_fen")
+    return lead_s, trigger_at, price_fen
 
 
 def _json_response(status_code: int, payload: dict[str, Any], replay: bool = False) -> JSONResponse:
@@ -65,7 +82,7 @@ def create_app(
         return JSONResponse(exc.to_dict(), status_code=exc.status_code, headers={"Cache-Control": "no-store"})
 
     async def health(_request: Request) -> JSONResponse:
-        return _json_response(200, {"ok": True, "service": "tokenx-c2c", "version": "0.1.0"})
+        return _json_response(200, {"ok": True, "service": "tokenx-c2c", "version": "0.2.0"})
 
     async def get_state(request: Request) -> JSONResponse:
         user_id = _resolve_actor(request, required=False) or None
@@ -85,6 +102,23 @@ def create_app(
             plan_id=plan_id,
             sort_by=sort_by,
             min_remaining_minutes=min_rem,
+        )
+        return _json_response(200, data)
+
+    async def get_market_book(request: Request) -> JSONResponse:
+        plan_id = request.query_params.get("plan_id") or None
+        qty_raw = request.query_params.get("quantity_units")
+        qty: int | None = None
+        if qty_raw is not None and qty_raw.strip() != "":
+            try:
+                qty = int(qty_raw)
+            except ValueError as exc:
+                raise ValidationError("INVALID_PARAM", "quantity_units 必须为整数") from exc
+        ref_exp = request.query_params.get("reference_expiry_at") or None
+        data = service.get_cross_expiry_book(
+            plan_id=plan_id,
+            quantity_units=qty,
+            reference_expiry_at=ref_exp,
         )
         return _json_response(200, data)
 
@@ -122,6 +156,25 @@ def create_app(
         )
         return _json_response(200, res)
 
+    async def suggest_tiers(request: Request) -> JSONResponse:
+        body = await _parse_json_body(request)
+        plan_id = body.get("plan_id")
+        state = service.get_system_state()
+        plan = next((p for p in state["plans"] if p["plan_id"] == plan_id), None)
+        if plan is None:
+            raise ValidationError("PLAN_NOT_FOUND", f"未找到套餐产品: {plan_id}")
+        qty = body.get("quantity_units")
+        if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
+            raise ValidationError("INVALID_QUANTITY", "quantity_units 必须为正整数")
+        res = suggest_bid_tiers(
+            contract_type=plan["contract_type"],
+            quantity_units=qty,
+            durations_s=body.get("durations_s"),
+            token_equiv_per_unit=int(plan["token_equiv_per_unit"]),
+            params=body.get("params"),
+        )
+        return _json_response(200, res)
+
     async def list_positions(request: Request) -> JSONResponse:
         user_id = _resolve_actor(request, required=True)
         return _json_response(200, service.list_positions(user_id))
@@ -138,10 +191,27 @@ def create_app(
             plan_id=str(body["plan_id"]),
             cycle_id=str(body["cycle_id"]),
             quota_expires_at=body["quota_expires_at"],
-            initial_units=int(body["initial_units"]),
+            initial_units=body["initial_units"],
             idempotency_key=idem,
         )
         return _json_response(code, data, replay=replay)
+
+    async def preview_sell_order(request: Request) -> JSONResponse:
+        body = await _parse_json_body(request)
+        actor = _resolve_actor(request, body, required=True)
+        if "lot_id" not in body or "ask_price_fen" not in body:
+            raise ValidationError("MISSING_FIELD", "缺少必填字段: lot_id 或 ask_price_fen")
+        lead_s, trigger_at, md_price_fen = _extract_markdown_fields(body)
+        data = service.preview_sell_order(
+            actor_user_id=actor,
+            lot_id=str(body["lot_id"]),
+            ask_price_fen=body["ask_price_fen"],
+            listing_expires_at=body.get("listing_expires_at"),
+            auto_markdown_lead_s=lead_s,
+            auto_markdown_trigger_at=trigger_at,
+            auto_markdown_price_fen=md_price_fen,
+        )
+        return _json_response(200, data)
 
     async def create_order(request: Request) -> JSONResponse:
         body = await _parse_json_body(request)
@@ -150,16 +220,20 @@ def create_app(
         if "lot_id" not in body:
             raise ValidationError("MISSING_FIELD", "缺少必填字段: lot_id")
         if "ask_price_fen" in body:
-            ask_fen = int(body["ask_price_fen"])
+            ask_fen = body["ask_price_fen"]
         elif "ask_price_cny" in body:
             ask_fen = int(round(float(body["ask_price_cny"]) * 100))
         else:
             raise ValidationError("MISSING_FIELD", "缺少挂牌售价 ask_price_fen 或 ask_price_cny")
+        lead_s, trigger_at, md_price_fen = _extract_markdown_fields(body)
         code, data, replay = service.create_sell_order(
             actor_user_id=actor,
             lot_id=str(body["lot_id"]),
             ask_price_fen=ask_fen,
             listing_expires_at=body.get("listing_expires_at"),
+            auto_markdown_lead_s=lead_s,
+            auto_markdown_trigger_at=trigger_at,
+            auto_markdown_price_fen=md_price_fen,
             idempotency_key=idem,
         )
         return _json_response(code, data, replay=replay)
@@ -186,6 +260,57 @@ def create_app(
             actor_user_id=actor,
             order_id=order_id,
             min_remaining_minutes=min_rem,
+            idempotency_key=idem,
+        )
+        return _json_response(code, data, replay=replay)
+
+    async def list_buy_orders(request: Request) -> JSONResponse:
+        scope = request.query_params.get("scope", "user")
+        user_id = None if scope == "all" else (_resolve_actor(request, required=False) or None)
+        status = request.query_params.get("status") or None
+        plan_id = request.query_params.get("plan_id") or None
+        return _json_response(200, service.list_buy_orders(user_id=user_id, status=status, plan_id=plan_id))
+
+    async def preview_buy_order(request: Request) -> JSONResponse:
+        body = await _parse_json_body(request)
+        actor = _resolve_actor(request, body, required=True)
+        for f in ("plan_id", "quantity_units", "expires_at", "tiers"):
+            if f not in body:
+                raise ValidationError("MISSING_FIELD", f"缺少必填字段: {f}")
+        data = service.preview_buy_order(
+            actor_user_id=actor,
+            plan_id=str(body["plan_id"]),
+            quantity_units=body["quantity_units"],
+            expires_at=body["expires_at"],
+            tiers=body["tiers"],
+        )
+        return _json_response(200, data)
+
+    async def create_buy_order(request: Request) -> JSONResponse:
+        body = await _parse_json_body(request)
+        actor = _resolve_actor(request, body, required=True)
+        idem = _resolve_idempotency_key(request, body, required=True)
+        for f in ("plan_id", "quantity_units", "expires_at", "tiers"):
+            if f not in body:
+                raise ValidationError("MISSING_FIELD", f"缺少必填字段: {f}")
+        code, data, replay = service.create_buy_order(
+            actor_user_id=actor,
+            plan_id=str(body["plan_id"]),
+            quantity_units=body["quantity_units"],
+            expires_at=body["expires_at"],
+            tiers=body["tiers"],
+            idempotency_key=idem,
+        )
+        return _json_response(code, data, replay=replay)
+
+    async def cancel_buy_order(request: Request) -> JSONResponse:
+        buy_order_id = request.path_params["buy_order_id"]
+        body = await _parse_json_body(request)
+        actor = _resolve_actor(request, body, required=True)
+        idem = _resolve_idempotency_key(request, body, required=True)
+        code, data, replay = service.cancel_buy_order(
+            actor_user_id=actor,
+            buy_order_id=buy_order_id,
             idempotency_key=idem,
         )
         return _json_response(code, data, replay=replay)
@@ -222,7 +347,7 @@ def create_app(
         code, data, replay = service.consume_quota(
             actor_user_id=actor,
             lot_id=lot_id,
-            amount_units=int(body["amount_units"]),
+            amount_units=body["amount_units"],
             note=str(body.get("note", "")),
             idempotency_key=idem,
         )
@@ -242,9 +367,11 @@ def create_app(
         body = await _parse_json_body(request)
         actor = _resolve_actor(request, body, required=False) or "system"
         idem = _resolve_idempotency_key(request, body)
-        delta = body.get("delta_minutes")
+        delta_m = body.get("delta_minutes")
+        delta_s = body.get("delta_seconds")
         code, data, replay = service.advance_clock(
-            delta_minutes=int(delta) if delta is not None else None,
+            delta_minutes=delta_m,
+            delta_seconds=delta_s,
             target_time=body.get("target_time"),
             actor_user_id=actor,
             idempotency_key=idem,
@@ -268,15 +395,22 @@ def create_app(
         Route("/api/c2c/health", health, methods=["GET"]),
         Route("/api/c2c/state", get_state, methods=["GET"]),
         Route("/api/c2c/market/orders", list_market_orders, methods=["GET"]),
+        Route("/api/c2c/market/book", get_market_book, methods=["GET"]),
         Route("/api/c2c/valuation/order/{order_id}", evaluate_order, methods=["POST"]),
         Route("/api/c2c/valuation/simulate", simulate_valuation, methods=["POST"]),
+        Route("/api/c2c/valuation/suggest-tiers", suggest_tiers, methods=["POST"]),
         Route("/api/c2c/positions", list_positions, methods=["GET"]),
         Route("/api/c2c/lots", register_lot, methods=["POST"]),
         Route("/api/c2c/lots/{lot_id}/consume", consume_lot, methods=["POST"]),
         Route("/api/c2c/orders", create_order, methods=["POST"]),
+        Route("/api/c2c/orders/preview", preview_sell_order, methods=["POST"]),
         Route("/api/c2c/orders/center", orders_center, methods=["GET"]),
         Route("/api/c2c/orders/{order_id}/cancel", cancel_order, methods=["POST"]),
         Route("/api/c2c/orders/{order_id}/buy", buy_order, methods=["POST"]),
+        Route("/api/c2c/buy-orders", list_buy_orders, methods=["GET"]),
+        Route("/api/c2c/buy-orders", create_buy_order, methods=["POST"]),
+        Route("/api/c2c/buy-orders/preview", preview_buy_order, methods=["POST"]),
+        Route("/api/c2c/buy-orders/{buy_order_id}/cancel", cancel_buy_order, methods=["POST"]),
         Route("/api/c2c/settlements/{settlement_id}/execute", execute_settlement, methods=["POST"]),
         Route("/api/c2c/ledger", get_ledger, methods=["GET"]),
         Route("/api/c2c/simulator/advance-clock", advance_clock, methods=["POST"]),

@@ -259,6 +259,8 @@ def seed_demo_data(conn: sqlite3.Connection, reset_count: int = 0) -> None:
         ),
     ]
 
+    # Sort deterministically by (created_at_ms ASC, order_id ASC) to assign monotonic priority_seq.
+    orders_sorted = sorted(orders, key=lambda item: (item[10], item[0]))
     for (
         order_id,
         lot_id,
@@ -271,14 +273,16 @@ def seed_demo_data(conn: sqlite3.Connection, reset_count: int = 0) -> None:
         quota_exp_s,
         tag,
         created_ms,
-    ) in orders:
+    ) in orders_sorted:
+        seq += 1
         conn.execute(
             """
             INSERT INTO sell_orders (
                 order_id, lot_id, seller_user_id, plan_id, contract_type,
                 quantity_units, ask_price_fen, listing_expires_at_s, quota_expires_at_s,
-                status, cancel_reason, scenario_tag, created_at_ms, updated_at_s
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', '', ?, ?, ?)
+                status, cancel_reason, scenario_tag, created_at_ms, updated_at_s,
+                priority_seq, original_ask_price_fen, markdown_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', '', ?, ?, ?, ?, ?, 0)
             """,
             (
                 order_id,
@@ -293,6 +297,8 @@ def seed_demo_data(conn: sqlite3.Connection, reset_count: int = 0) -> None:
                 tag,
                 created_ms,
                 now_s,
+                seq,
+                price_fen,
             ),
         )
 
@@ -303,7 +309,7 @@ def seed_demo_data(conn: sqlite3.Connection, reset_count: int = 0) -> None:
         VALUES ('MARKET_INITIALIZED', ?, ?, ?)
         """,
         (
-            "TokenX v0.1 模拟市场初始化完成（北京时间 2026-12-31 17:50:00），已载入课堂演示场景 A-E 数据。",
+            "TokenX v0.2 模拟市场初始化完成（北京时间 2026-12-31 17:50:00），已载入课堂演示数据（支持跨期限双向报价与自动撮合）。",
             json.dumps(
                 {
                     "users": len(users),

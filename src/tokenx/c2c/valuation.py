@@ -319,3 +319,57 @@ def evaluate_for_order_at_time(
     valuation["effective_remaining_minutes"] = effective_minutes
     valuation["min_remaining_minutes"] = int(min_remaining_minutes)
     return valuation
+
+
+def suggest_bid_tiers(
+    *,
+    contract_type: str,
+    quantity_units: int,
+    durations_s: list[int] | None = None,
+    token_equiv_per_unit: int = 0,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate advisory stepped bid tiers from valuation.py for user confirmation."""
+    ctype = contract_type.upper()
+    if durations_s is None:
+        durations_s = [7200, 14400, 28800] if ctype == "WEEKLY" else [7200, 14400, 21600]
+    cleaned_durs = sorted({int(d) for d in durations_s if int(d) > 0})[:8]
+    if not cleaned_durs:
+        raise ValidationError("INVALID_DURATIONS", "建议档位时长必须包含至少一个正整数秒")
+
+    suggested = []
+    prev_limit = 100
+    for d_s in cleaned_durs:
+        val = evaluate_quota(
+            ValuationInput(
+                contract_type=ctype,
+                available_units=int(quantity_units),
+                available_minutes=int(d_s // 60),
+                ask_price_fen=0,
+                token_equiv_per_unit=token_equiv_per_unit,
+                params=params or {},
+                include_curve=False,
+            )
+        )
+        raw_bid = max(100, int(val["max_bid_fen"]))
+        limit_fen = max(prev_limit, raw_bid)
+        prev_limit = limit_fen
+        suggested.append(
+            {
+                "min_remaining_s": d_s,
+                "limit_fen": limit_fen,
+                "limit_cny": format_fen_cny(limit_fen),
+                "model_max_bid_fen": int(val["max_bid_fen"]),
+                "model_conservative_fen": int(val["conservative_max_bid_fen"]),
+                "expected_usable_display": val["expected_usable_display"],
+            }
+        )
+
+    return {
+        "suggestion_only": True,
+        "notice": "以下为基于估值模型生成的参考档位，须由买方确认或修改后方成为主动授权限价。",
+        "contract_type": ctype,
+        "quantity_units": int(quantity_units),
+        "token_equiv_reference": int(quantity_units) * int(token_equiv_per_unit),
+        "tiers": suggested,
+    }

@@ -89,6 +89,7 @@ struct OrderBookEntry {
   EpochSec quota_expires_at_s = 0;
   MoneyFen ask_price_fen = 0;
   EpochMs created_at_ms = 0;
+  std::int64_t priority_seq = 0;
 };
 
 struct RankedOrder {
@@ -143,6 +144,8 @@ struct WalletSnapshot {
   std::string user_id;
   MoneyFen available_fen = 0;
   MoneyFen frozen_fen = 0;
+  bool check_expected_frozen = false;
+  MoneyFen expected_frozen_fen = 0;
 };
 
 struct LotSnapshot {

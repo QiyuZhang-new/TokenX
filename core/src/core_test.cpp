@@ -2,6 +2,7 @@
 #include <iostream>
 #include <vector>
 
+#include "tokenx_c2c/matching_engine.hpp"
 #include "tokenx_c2c/order_book.hpp"
 #include "tokenx_c2c/settlement_engine.hpp"
 #include "tokenx_c2c/types.hpp"
@@ -148,6 +149,148 @@ void test_conservation() {
   auto bad = verify_conservation(12000, wallets, lots);
   assert(!bad.ok);
   assert(!bad.violations.empty());
+
+  // Per-wallet frozen reconciliation check
+  lots[0].buyer_available_units = 1800;
+  wallets[0].check_expected_frozen = true;
+  wallets[0].expected_frozen_fen = 1500;
+  wallets[1].check_expected_frozen = true;
+  wallets[1].expected_frozen_fen = 0;
+  assert(verify_conservation(12000, wallets, lots).ok);
+  wallets[0].expected_frozen_fen = 1400;
+  assert(!verify_conservation(12000, wallets, lots).ok);
+}
+
+void test_v02_tier_validation_and_matching_scenarios() {
+  // Tier validation: valid stepped curve
+  std::vector<BidTier> example_tiers = {{7200, 1200}, {14400, 1700}, {28800, 2400}};
+  auto tv_ok = validate_bid_tiers(example_tiers);
+  assert(tv_ok.valid);
+  assert(tv_ok.min_remaining_s == 7200);
+  assert(tv_ok.max_limit_fen == 2400);
+
+  // Invalid cases: empty, >8, duplicate threshold, reversed duration, decreasing price, non-positive
+  assert(!validate_bid_tiers({}).valid);
+  assert(!validate_bid_tiers({{7200, 1200}, {7200, 1700}}).valid);
+  assert(!validate_bid_tiers({{14400, 1700}, {7200, 1200}}).valid);
+  assert(!validate_bid_tiers({{7200, 1700}, {14400, 1200}}).valid);
+  assert(!validate_bid_tiers({{0, 1200}}).valid);
+  assert(!validate_bid_tiers({{7200, 0}}).valid);
+
+  const EpochSec t_1750 = 1798710600;
+  const EpochSec t_1750_01 = t_1750 + 1;
+  const EpochSec t_1800 = t_1750 + 600;
+  const EpochSec t_1800_01 = t_1800 + 1;
+  const EpochSec t_1900 = t_1750 + 4200;
+  const EpochSec t_2000 = t_1750 + 7800;
+  const EpochSec t_2100 = t_1750 + 11400;
+  const EpochSec t_2200 = t_1750 + 15000;
+
+  auto make_ask = [&](const std::string& oid, const std::string& seller, EpochSec exp_s, MoneyFen price, std::int64_t seq) {
+    MatchAskCandidate a;
+    a.order_id = oid;
+    a.lot_id = "LOT-" + oid;
+    a.seller_user_id = seller;
+    a.plan_id = "PLAN-PRO100-WEEKLY";
+    a.contract_type = ContractType::WEEKLY;
+    a.quantity_units = 3000;
+    a.plan_tier = "Pro 100";
+    a.model_scope = "GPT-5.4 / o3 / Codex 共享周额度池";
+    a.shared_pool_key = "openai_pro100_chatgpt_codex";
+    a.rule_version = "v2026.12";
+    a.status = "OPEN";
+    a.ask_price_fen = price;
+    a.listing_expires_at_s = t_2100;
+    a.quota_expires_at_s = exp_s;
+    a.seller_available_units = 3000;
+    a.frozen_units = 0;
+    a.has_buyer = false;
+    a.priority_seq = seq;
+    return a;
+  };
+
+  MatchBidCandidate bid_chen;
+  bid_chen.buy_order_id = "BID-CHEN";
+  bid_chen.buyer_user_id = "buyer_chen";
+  bid_chen.plan_id = "PLAN-PRO100-WEEKLY";
+  bid_chen.contract_type = ContractType::WEEKLY;
+  bid_chen.quantity_units = 3000;
+  bid_chen.plan_tier = "Pro 100";
+  bid_chen.model_scope = "GPT-5.4 / o3 / Codex 共享周额度池";
+  bid_chen.shared_pool_key = "openai_pro100_chatgpt_codex";
+  bid_chen.rule_version = "v2026.12";
+  bid_chen.status = "OPEN";
+  bid_chen.expires_at_s = t_1900;
+  bid_chen.max_limit_fen = 2400;
+  bid_chen.reserved_fen = 2400;
+  bid_chen.priority_seq = 10;
+  bid_chen.tiers = example_tiers;
+
+  std::vector<MatchAskCandidate> asks = {
+      make_ask("ORD-B", "seller_bob", t_2000, 1100, 2),
+      make_ask("ORD-A2", "seller_charlie", t_2200, 1500, 3),
+      make_ask("ORD-A", "seller_alice", t_2200, 1500, 1),
+  };
+
+  // Scenario A at 17:50:00 -> selects ORD-A (savings 200 > 100, seq 1 < 3), P = A = 1500
+  auto dec_a = match_incoming_bid(t_1750, bid_chen, asks);
+  assert(dec_a.matched);
+  assert(dec_a.selected.order_id == "ORD-A");
+  assert(dec_a.selected.effective_bid_fen == 1700);
+  assert(dec_a.selected.ask_price_fen == 1500);
+  assert(dec_a.selected.savings_fen == 200);
+  assert(dec_a.selected.locked_price_fen == 1500);
+  assert(dec_a.selected.delivery_deadline_at_s == t_1800);
+  assert(dec_a.selected.effective_remaining_s == 14400);
+
+  // Scenario B at 17:50:01 -> ORD-A/A2 drop to R=14399 -> B=1200 < 1500; ORD-B has D=18:00, R=7200 -> B=1200 >= 1100!
+  auto dec_b1 = match_incoming_bid(t_1750_01, bid_chen, asks);
+  assert(dec_b1.matched);
+  assert(dec_b1.selected.order_id == "ORD-B");
+  assert(dec_b1.selected.delivery_deadline_at_s == t_1800);
+  assert(dec_b1.selected.effective_remaining_s == 7200);
+  assert(dec_b1.selected.locked_price_fen == 1100);
+
+  // Scenario B at 18:00:00 -> D == t == 18:00:00 still matches ORD-B
+  auto dec_b2 = match_incoming_bid(t_1800, bid_chen, asks);
+  assert(dec_b2.matched);
+  assert(dec_b2.selected.order_id == "ORD-B");
+  assert(dec_b2.selected.delivery_deadline_at_s == t_1800);
+
+  // Scenario B at 18:00:01 -> ORD-B D=18:00 < t rejected, ORD-A/A2 too expensive -> unmatched!
+  auto dec_b3 = match_incoming_bid(t_1800_01, bid_chen, asks);
+  assert(!dec_b3.matched);
+
+  // Scenario C: incoming ASK against resting BIDs (Chen vs Diana)
+  MatchBidCandidate bid_diana = bid_chen;
+  bid_diana.buy_order_id = "BID-DIANA";
+  bid_diana.buyer_user_id = "buyer_diana";
+  bid_diana.max_limit_fen = 1600;
+  bid_diana.reserved_fen = 1600;
+  bid_diana.priority_seq = 11;
+  bid_diana.tiers = {{7200, 1600}};
+
+  auto ask_a = make_ask("ORD-A-NEW", "seller_alice", t_2200, 1500, 12);
+  auto dec_c1 = match_incoming_ask(t_1750, ask_a, {bid_chen, bid_diana});
+  assert(dec_c1.matched);
+  assert(dec_c1.selected.buy_order_id == "BID-CHEN");
+  assert(dec_c1.selected.locked_price_fen == 1700);  // Resting B = 1700, NOT M = 2400!
+
+  auto dec_c2 = match_incoming_ask(t_1750 + 60, ask_a, {bid_chen, bid_diana});
+  assert(dec_c2.matched);
+  assert(dec_c2.selected.buy_order_id == "BID-DIANA");
+  assert(dec_c2.selected.locked_price_fen == 1600);
+
+  // Projection counts each multi-tier bid ONCE for reference expiry
+  auto proj_2200 = project_bids_for_expiry(t_1750, t_2200, {bid_chen, bid_diana});
+  assert(proj_2200.size() == 2);
+  assert(proj_2200[0].buy_order_id == "BID-CHEN" && proj_2200[0].effective_bid_fen == 1700);
+  assert(proj_2200[1].buy_order_id == "BID-DIANA" && proj_2200[1].effective_bid_fen == 1600);
+
+  auto proj_2000 = project_bids_for_expiry(t_1750, t_2000, {bid_chen, bid_diana});
+  assert(proj_2000.size() == 2);
+  assert(proj_2000[0].buy_order_id == "BID-DIANA" && proj_2000[0].effective_bid_fen == 1600);
+  assert(proj_2000[1].buy_order_id == "BID-CHEN" && proj_2000[1].effective_bid_fen == 1200);
 }
 
 }  // namespace
@@ -158,6 +301,7 @@ int main() {
   test_order_book_price_time_priority();
   test_deadline_and_settlement();
   test_conservation();
+  test_v02_tier_validation_and_matching_scenarios();
   std::cout << "All TokenX C++20 core tests passed!\n";
   return 0;
 }

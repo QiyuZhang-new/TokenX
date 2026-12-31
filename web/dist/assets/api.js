@@ -1,5 +1,5 @@
 /**
- * TokenX v0.1 C2C HTTP API Client (zero external dependencies).
+ * TokenX v0.2 C2C HTTP API Client (zero external dependencies, reusable Idempotency-Key on retry).
  */
 
 function makeIdemKey(prefix) {
@@ -10,17 +10,42 @@ function makeIdemKey(prefix) {
 export class TokenXApi {
   constructor(getUserId) {
     this.getUserId = getUserId;
+    this._pendingKeys = new Map();
   }
 
-  async request(method, path, { body = null, idempotentPrefix = null } = {}) {
+  /**
+   * Reuse the exact same Idempotency-Key when retrying an identical mutating payload;
+   * clear it once the server returns a definitive response or when payload changes.
+   */
+  _getOrCreateRetryKey(slot, fingerprint, prefix) {
+    const cur = this._pendingKeys.get(slot);
+    if (cur && cur.fingerprint === fingerprint) {
+      return cur.key;
+    }
+    const key = makeIdemKey(prefix);
+    this._pendingKeys.set(slot, { fingerprint, key });
+    return key;
+  }
+
+  _clearRetryKey(slot) {
+    this._pendingKeys.delete(slot);
+  }
+
+  async request(method, path, { body = null, idempotentPrefix = null, idempotencyKey = null, retrySlot = null } = {}) {
     const headers = { Accept: "application/json" };
     const userId = this.getUserId();
     if (userId) {
       headers["X-User-Id"] = userId;
     }
-    if (idempotentPrefix) {
+    if (idempotencyKey) {
+      headers["Idempotency-Key"] = idempotencyKey;
+    } else if (retrySlot && idempotentPrefix) {
+      const fp = JSON.stringify({ userId, path, body });
+      headers["Idempotency-Key"] = this._getOrCreateRetryKey(retrySlot, fp, idempotentPrefix);
+    } else if (idempotentPrefix) {
       headers["Idempotency-Key"] = makeIdemKey(idempotentPrefix);
     }
+
     const opts = { method, headers };
     if (body !== null) {
       headers["Content-Type"] = "application/json";
@@ -29,12 +54,19 @@ export class TokenXApi {
     const resp = await fetch(path, opts);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
+      if (retrySlot && resp.status >= 400 && resp.status < 500) {
+        // Definitive client validation/conflict error: next edit/submission starts fresh
+        this._clearRetryKey(retrySlot);
+      }
       const errObj = data && data.error ? data.error : {};
       const msg = errObj.message || `请求失败 (HTTP ${resp.status})`;
       const err = new Error(msg);
       err.code = errObj.code || `HTTP_${resp.status}`;
       err.status = resp.status;
       throw err;
+    }
+    if (retrySlot) {
+      this._clearRetryKey(retrySlot);
     }
     return data;
   }
@@ -53,6 +85,17 @@ export class TokenXApi {
     return this.request("GET", `/api/c2c/market/orders${qs ? "?" + qs : ""}`);
   }
 
+  getMarketBook({ planId = "", quantityUnits = "", referenceExpiryAt = "" } = {}) {
+    const q = new URLSearchParams();
+    if (planId) q.set("plan_id", planId);
+    if (quantityUnits !== "" && quantityUnits !== null && quantityUnits !== undefined) {
+      q.set("quantity_units", String(quantityUnits));
+    }
+    if (referenceExpiryAt) q.set("reference_expiry_at", String(referenceExpiryAt));
+    const qs = q.toString();
+    return this.request("GET", `/api/c2c/market/book${qs ? "?" + qs : ""}`);
+  }
+
   evaluateOrder(orderId, { minRemainingMinutes = 0, params = null, curveStepMinutes = 15 } = {}) {
     return this.request("POST", `/api/c2c/valuation/order/${encodeURIComponent(orderId)}`, {
       body: {
@@ -63,21 +106,92 @@ export class TokenXApi {
     });
   }
 
+  suggestBidTiers({ planId, quantityUnits, durationsS = null, params = null }) {
+    const body = { plan_id: planId, quantity_units: quantityUnits };
+    if (durationsS) body.durations_s = durationsS;
+    if (params) body.params = params;
+    return this.request("POST", "/api/c2c/valuation/suggest-tiers", { body });
+  }
+
+  previewBuyOrder({ planId, quantityUnits, expiresAt, tiers }) {
+    return this.request("POST", "/api/c2c/buy-orders/preview", {
+      body: {
+        plan_id: planId,
+        quantity_units: quantityUnits,
+        expires_at: expiresAt,
+        tiers,
+      },
+    });
+  }
+
+  createBuyOrder({ planId, quantityUnits, expiresAt, tiers }) {
+    return this.request("POST", "/api/c2c/buy-orders", {
+      body: {
+        plan_id: planId,
+        quantity_units: quantityUnits,
+        expires_at: expiresAt,
+        tiers,
+      },
+      idempotentPrefix: "bid-create",
+      retrySlot: "create_buy_order",
+    });
+  }
+
+  cancelBuyOrder(buyOrderId) {
+    return this.request("POST", `/api/c2c/buy-orders/${encodeURIComponent(buyOrderId)}/cancel`, {
+      body: {},
+      idempotentPrefix: `bid-cancel-${buyOrderId}`,
+      retrySlot: `cancel_buy_${buyOrderId}`,
+    });
+  }
+
   buyOrder(orderId, { minRemainingMinutes = 0 } = {}) {
     return this.request("POST", `/api/c2c/orders/${encodeURIComponent(orderId)}/buy`, {
       body: { min_remaining_minutes: minRemainingMinutes },
       idempotentPrefix: `buy-${orderId}`,
+      retrySlot: `manual_buy_${orderId}`,
     });
   }
 
-  createOrder({ lotId, askPriceFen, listingExpiresAt = null }) {
+  previewSellOrder({
+    lotId,
+    askPriceFen,
+    listingExpiresAt = null,
+    autoMarkdownLeadS = null,
+    autoMarkdownPriceFen = null,
+  }) {
+    const body = {
+      lot_id: lotId,
+      ask_price_fen: askPriceFen,
+      listing_expires_at: listingExpiresAt,
+    };
+    if (autoMarkdownLeadS !== null && autoMarkdownPriceFen !== null) {
+      body.auto_markdown_lead_s = autoMarkdownLeadS;
+      body.auto_markdown_price_fen = autoMarkdownPriceFen;
+    }
+    return this.request("POST", "/api/c2c/orders/preview", { body });
+  }
+
+  createOrder({
+    lotId,
+    askPriceFen,
+    listingExpiresAt = null,
+    autoMarkdownLeadS = null,
+    autoMarkdownPriceFen = null,
+  }) {
+    const body = {
+      lot_id: lotId,
+      ask_price_fen: askPriceFen,
+      listing_expires_at: listingExpiresAt,
+    };
+    if (autoMarkdownLeadS !== null && autoMarkdownPriceFen !== null) {
+      body.auto_markdown_lead_s = autoMarkdownLeadS;
+      body.auto_markdown_price_fen = autoMarkdownPriceFen;
+    }
     return this.request("POST", "/api/c2c/orders", {
-      body: {
-        lot_id: lotId,
-        ask_price_fen: askPriceFen,
-        listing_expires_at: listingExpiresAt,
-      },
+      body,
       idempotentPrefix: `list-${lotId}`,
+      retrySlot: `create_sell_${lotId}`,
     });
   }
 
@@ -85,6 +199,7 @@ export class TokenXApi {
     return this.request("POST", `/api/c2c/orders/${encodeURIComponent(orderId)}/cancel`, {
       body: {},
       idempotentPrefix: `cancel-${orderId}`,
+      retrySlot: `cancel_sell_${orderId}`,
     });
   }
 
@@ -101,6 +216,7 @@ export class TokenXApi {
         initial_units: initialUnits,
       },
       idempotentPrefix: "reg-lot",
+      retrySlot: "register_lot",
     });
   }
 
@@ -108,6 +224,7 @@ export class TokenXApi {
     return this.request("POST", `/api/c2c/lots/${encodeURIComponent(lotId)}/consume`, {
       body: { amount_units: amountUnits, note },
       idempotentPrefix: `consume-${lotId}`,
+      retrySlot: `consume_${lotId}`,
     });
   }
 
@@ -115,7 +232,10 @@ export class TokenXApi {
     return this.request("GET", `/api/c2c/orders/center?scope=${encodeURIComponent(scope)}`);
   }
 
-  executeSettlement(settlementId, { faultMode = "NONE", actualDeliverableUnits = null, simulatedCycleId = null, simulatedRuleVersion = null } = {}) {
+  executeSettlement(
+    settlementId,
+    { faultMode = "NONE", actualDeliverableUnits = null, simulatedCycleId = null, simulatedRuleVersion = null } = {}
+  ) {
     const body = { fault_mode: faultMode };
     if (actualDeliverableUnits !== null && actualDeliverableUnits !== undefined) {
       body.actual_deliverable_units = actualDeliverableUnits;
@@ -125,6 +245,7 @@ export class TokenXApi {
     return this.request("POST", `/api/c2c/settlements/${encodeURIComponent(settlementId)}/execute`, {
       body,
       idempotentPrefix: `settle-${settlementId}-${faultMode}`,
+      retrySlot: `settle_${settlementId}_${faultMode}`,
     });
   }
 
@@ -134,8 +255,9 @@ export class TokenXApi {
     return this.request("GET", `/api/c2c/ledger?${q.toString()}`);
   }
 
-  advanceClock({ deltaMinutes = null, targetTime = null }) {
+  advanceClock({ deltaSeconds = null, deltaMinutes = null, targetTime = null }) {
     const body = {};
+    if (deltaSeconds !== null && deltaSeconds !== undefined) body.delta_seconds = deltaSeconds;
     if (deltaMinutes !== null && deltaMinutes !== undefined) body.delta_minutes = deltaMinutes;
     if (targetTime) body.target_time = targetTime;
     return this.request("POST", "/api/c2c/simulator/advance-clock", {
