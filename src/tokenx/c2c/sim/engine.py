@@ -1,0 +1,756 @@
+"""Event-driven multi-agent simulation engine synchronized with C2CExchangeService."""
+
+from __future__ import annotations
+
+import heapq
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from tokenx.c2c.clock import format_beijing_display
+from tokenx.c2c.service import C2CExchangeService
+from tokenx.c2c.sim.accounting import reconcile_simulation_run
+from tokenx.c2c.sim.adapter import ExchangeSimAdapter, Intent, NotifiedTaskView, RealizedTaskView
+from tokenx.c2c.sim.rng import derive_seed
+from tokenx.c2c.sim.scenario import AgentProfile, TaskOpportunity, WorldBlueprint
+from tokenx.c2c.sim.workload import build_blueprint_seeder, sample_delivery_quality
+
+# Fixed same-second execution priorities (Section 四.2)
+PRIO_RECEIPT = 1
+PRIO_TASK_NOTICE = 2
+PRIO_SHOCK = 3
+PRIO_AGENT_DECISION = 4
+PRIO_ZERO_DELAY_RECEIPT = 5
+PRIO_TASK_USE = 6
+PRIO_SNAPSHOT = 7
+
+
+@dataclass(order=True)
+class ScheduledEvent:
+    timestamp_s: int
+    priority: int
+    tie_key: int
+    seq: int
+    kind: str = field(compare=False)
+    payload: dict[str, Any] = field(compare=False, default_factory=dict)
+
+
+class SimulationEngine:
+    """Deterministic event-driven market simulator operating directly on C2CExchangeService."""
+
+    def __init__(
+        self,
+        *,
+        db_path: str | Path,
+        blueprint: WorldBlueprint,
+        strategies: dict[str, Any],
+        strategy_params: dict[str, Any],
+        custom_seeder: Callable | None = None,
+        delivery_sampler: Callable | None = None,
+        record_snapshots: bool = True,
+        snapshot_interval_s: int = 1800,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.blueprint = blueprint
+        self.strategies = strategies
+        self.strategy_params = strategy_params
+        self._delivery_sampler = delivery_sampler
+        self._record_snapshots = record_snapshots
+        self._snapshot_interval_s = max(60, int(snapshot_interval_s))
+
+        seeder = custom_seeder if custom_seeder is not None else build_blueprint_seeder(blueprint)
+        self.service = C2CExchangeService(
+            self.db_path,
+            seeder=seeder,
+            deterministic_ids=True,
+            single_writer=True,
+        )
+        self.adapter = ExchangeSimAdapter(self.service)
+
+        self.agents_by_id: dict[str, AgentProfile] = {a.agent_id: a for a in blueprint.agents}
+        self.strategy_names: dict[str, str] = {
+            aid: getattr(strat, "name", type(strat).__name__) for aid, strat in strategies.items()
+        }
+
+        self._heap: list[ScheduledEvent] = []
+        self._seq = 0
+        self._current_s = blueprint.start_time_s
+        self._exchange_s = blueprint.start_time_s
+        self._finished = False
+        self._draining = False
+        self._paused = False
+        self._events_processed = 0
+
+        # Per-agent private task visibility & realized history
+        self._notified_tasks: dict[str, dict[str, NotifiedTaskView]] = {a.agent_id: {} for a in blueprint.agents}
+        self._realized_tasks: dict[str, list[RealizedTaskView]] = {a.agent_id: [] for a in blueprint.agents}
+        self._decision_scheduled_at: set[tuple[int, str]] = set()
+        self._settlement_scheduled: set[str] = set()
+        self._delivery_attempts: dict[tuple[str, str], int] = {}
+
+        # Audit logs
+        self.task_records: list[dict[str, Any]] = []
+        self.decision_records: list[dict[str, Any]] = []
+        self.receipt_records: list[dict[str, Any]] = []
+        self.sim_events: list[dict[str, Any]] = []
+        self.timeline: list[dict[str, Any]] = []
+        self._frozen_area_fen_s: dict[str, int] = {a.agent_id: 0 for a in blueprint.agents}
+        self._last_frozen_s = blueprint.start_time_s
+
+        self._bootstrap_schedule()
+
+    def _push(self, ts: int, priority: int, kind: str, payload: dict[str, Any], *, tie_key: int = 0) -> None:
+        self._seq += 1
+        heapq.heappush(
+            self._heap,
+            ScheduledEvent(
+                timestamp_s=int(ts),
+                priority=int(priority),
+                tie_key=int(tie_key),
+                seq=self._seq,
+                kind=kind,
+                payload=payload,
+            ),
+        )
+
+    def _agent_tie_key(self, ts: int, agent_id: str) -> int:
+        # Seed-derived stable ordering per timestamp (never fixes buyers before sellers!)
+        return derive_seed(self.blueprint.master_seed, self.blueprint.scenario_version, "agent_order", ts, agent_id)
+
+    def _schedule_agent_decision(self, ts: int, agent_id: str, trigger: str) -> None:
+        if ts >= self.blueprint.end_time_s:
+            return
+        key = (int(ts), agent_id)
+        if key in self._decision_scheduled_at:
+            return
+        self._decision_scheduled_at.add(key)
+        self._push(
+            ts,
+            PRIO_AGENT_DECISION,
+            "AGENT_DECISION",
+            {"agent_id": agent_id, "trigger": trigger},
+            tie_key=self._agent_tie_key(ts, agent_id),
+        )
+
+    def _bootstrap_schedule(self) -> None:
+        bp = self.blueprint
+        # 1. Exogenous shocks
+        for sh in bp.shocks:
+            self._push(sh.trigger_at_s, PRIO_SHOCK, "SHOCK", {"shock_id": sh.shock_id, "shock_name": sh.shock_name, "summary": sh.summary})
+
+        # 2. Exogenous task notices & hard use_at executions
+        for task in bp.tasks:
+            if task.notice_at < task.use_at:
+                self._push(task.notice_at, PRIO_TASK_NOTICE, "TASK_NOTICE", {"task": task})
+            self._push(task.use_at, PRIO_TASK_USE, "TASK_USE", {"task": task})
+
+        # 3. Staggered entry & periodic 15-min decision opportunities for each agent
+        interval = max(60, int(bp.decision_interval_s))
+        for agent in bp.agents:
+            t = max(bp.start_time_s, agent.entry_time_s)
+            self._schedule_agent_decision(t, agent.agent_id, "entry")
+            first_tick = bp.start_time_s + agent.decision_phase_s
+            while first_tick <= t:
+                first_tick += interval
+            cur = first_tick
+            while cur < bp.end_time_s:
+                self._schedule_agent_decision(cur, agent.agent_id, "periodic")
+                cur += interval
+
+        # 4. Periodic timeline snapshots
+        if self._record_snapshots:
+            t_snap = bp.start_time_s
+            while t_snap <= bp.end_time_s:
+                self._push(t_snap, PRIO_SNAPSHOT, "SNAPSHOT", {})
+                t_snap += self._snapshot_interval_s
+
+        # 5. Terminal drain marker at end_time_s
+        self._push(bp.end_time_s, PRIO_SNAPSHOT + 1, "MARKET_END", {})
+
+    def _accumulate_frozen_area(self, new_s: int) -> None:
+        dt = int(new_s) - int(self._last_frozen_s)
+        if dt <= 0:
+            return
+        with self.service.db.read_tx() as conn:
+            for r in conn.execute("SELECT user_id, frozen_fen FROM wallets").fetchall():
+                uid = r["user_id"]
+                self._frozen_area_fen_s[uid] = self._frozen_area_fen_s.get(uid, 0) + int(r["frozen_fen"]) * dt
+        self._last_frozen_s = int(new_s)
+
+    def _schedule_receipt_for_settlement(self, settlement_id: str, matched_at_s: int) -> None:
+        if settlement_id in self._settlement_scheduled:
+            return
+        self._settlement_scheduled.add(settlement_id)
+
+        with self.service.db.read_tx() as conn:
+            st = conn.execute(
+                """
+                SELECT s.*, l.contract_type
+                FROM settlements s JOIN quota_lots l ON l.lot_id = s.lot_id
+                WHERE s.settlement_id = ?
+                """,
+                (settlement_id,),
+            ).fetchone()
+        if st is None or st["status"] != "PENDING":
+            return
+
+        key = (st["seller_user_id"], st["lot_id"])
+        attempt = self._delivery_attempts.get(key, 0) + 1
+        self._delivery_attempts[key] = attempt
+
+        if self._delivery_sampler is not None:
+            quality = self._delivery_sampler(
+                settlement_id=settlement_id,
+                seller_user_id=st["seller_user_id"],
+                lot_id=st["lot_id"],
+                attempt_index=attempt,
+                expected_units=int(st["expected_quantity_units"]),
+                contract_type=st["contract_type"],
+            )
+        else:
+            quality = sample_delivery_quality(
+                self.blueprint,
+                seller_user_id=st["seller_user_id"],
+                lot_id=st["lot_id"],
+                attempt_index=attempt,
+                expected_units=int(st["expected_quantity_units"]),
+                contract_type=st["contract_type"],
+            )
+
+        exec_s = int(matched_at_s) + max(0, int(quality.delay_s))
+        prio = PRIO_ZERO_DELAY_RECEIPT if quality.delay_s == 0 else PRIO_RECEIPT
+        self._push(
+            exec_s,
+            prio,
+            "RECEIPT",
+            {
+                "settlement_id": settlement_id,
+                "matched_at_s": int(matched_at_s),
+                "delay_s": int(quality.delay_s),
+                "fault_mode": quality.fault_mode,
+                "actual_deliverable_units": quality.actual_deliverable_units,
+                "simulated_cycle_id": quality.simulated_cycle_id,
+                "attempt_index": attempt,
+            },
+        )
+
+    def _sync_unscheduled_pending_settlements(self, fallback_time_s: int) -> None:
+        """Ensure every PENDING settlement (including markdown-triggered ones) has a scheduled receipt."""
+        with self.service.db.read_tx() as conn:
+            rows = conn.execute(
+                "SELECT settlement_id, created_at_s FROM settlements WHERE status = 'PENDING' ORDER BY created_at_s ASC, settlement_id ASC"
+            ).fetchall()
+        for r in rows:
+            sid = r["settlement_id"]
+            if sid not in self._settlement_scheduled:
+                self._schedule_receipt_for_settlement(sid, int(r["created_at_s"]) or fallback_time_s)
+
+    def close(self) -> None:
+        self.service.close()
+
+    def _ensure_exchange_clock(self, ts: int) -> None:
+        ts = int(ts)
+        self._accumulate_frozen_area(ts)
+        if ts > self._exchange_s or self.service.get_next_internal_event_time(ts) is not None:
+            self._advance_exchange_to(ts)
+
+    def _advance_exchange_to(self, ts: int) -> dict[str, Any]:
+        ts = int(ts)
+        self._accumulate_frozen_area(ts)
+        _, clk, _ = self.service.advance_clock(target_time=ts, actor_user_id="sim_clock")
+        self._current_s = ts
+        self._exchange_s = ts
+        tr = clk.get("triggered", {})
+        # Immediately schedule delivery receipts for any markdown-triggered matches!
+        for m in tr.get("auto_matched_trades", []):
+            self._schedule_receipt_for_settlement(m["settlement_id"], int(m.get("at_s", ts)))
+        self._sync_unscheduled_pending_settlements(ts)
+        if any(tr.get(k) for k in ("triggered_markdowns", "auto_matched_trades", "timed_out_settlements", "expired_buy_orders", "expired_orders", "expired_lots")):
+            self.sim_events.append(
+                {
+                    "sim_time_s": ts,
+                    "sim_time_display": format_beijing_display(ts),
+                    "kind": "EXCHANGE_INTERNAL",
+                    "summary": (
+                        f"交易所内部事件：降价 {len(tr.get('triggered_markdowns', []))} / "
+                        f"自动撮合 {len(tr.get('auto_matched_trades', []))} / "
+                        f"超时 {len(tr.get('timed_out_settlements', []))} / "
+                        f"到期批次 {len(tr.get('expired_lots', []))}"
+                    ),
+                    "details": tr,
+                }
+            )
+        return clk
+
+    def _handle_receipt(self, ts: int, payload: dict[str, Any]) -> None:
+        self._ensure_exchange_clock(ts)
+        st_id = payload["settlement_id"]
+        with self.service.db.read_tx() as conn:
+            st = conn.execute("SELECT status, delivery_deadline_at_s, expected_quota_expires_at_s FROM settlements WHERE settlement_id = ?", (st_id,)).fetchone()
+        if st is None or st["status"] != "PENDING":
+            rec = {
+                "sim_time_s": ts,
+                "settlement_id": st_id,
+                "delay_s": payload["delay_s"],
+                "fault_mode": payload["fault_mode"],
+                "outcome": "SKIPPED_TERMINAL",
+                "existing_status": st["status"] if st else "MISSING",
+            }
+            self.receipt_records.append(rec)
+            self.sim_events.append(
+                {
+                    "sim_time_s": ts,
+                    "sim_time_display": format_beijing_display(ts),
+                    "kind": "RECEIPT_SKIPPED",
+                    "summary": f"交割回执 {st_id} 到达时状态已为 {rec['existing_status']}，跳过执行",
+                    "details": rec,
+                }
+            )
+            return
+
+        _, res, _ = self.service.execute_settlement(
+            settlement_id=st_id,
+            actor_user_id="sim_delivery",
+            fault_mode=str(payload["fault_mode"]),
+            actual_deliverable_units=payload.get("actual_deliverable_units"),
+            simulated_cycle_id=payload.get("simulated_cycle_id"),
+            idempotency_key=f"sim-rcpt-{st_id}-{ts}",
+        )
+        rec = {
+            "sim_time_s": ts,
+            "settlement_id": st_id,
+            "delay_s": payload["delay_s"],
+            "fault_mode": payload["fault_mode"],
+            "outcome": res["status"],
+            "passed": bool(res.get("passed")),
+            "failure_code": res.get("failure_code", ""),
+            "price_fen": res.get("price_fen"),
+        }
+        self.receipt_records.append(rec)
+        self.sim_events.append(
+            {
+                "sim_time_s": ts,
+                "sim_time_display": format_beijing_display(ts),
+                "kind": "DELIVERY_RECEIPT",
+                "summary": (
+                    f"交割回执 {st_id} 到达（延迟 {payload['delay_s']}s）：{res['status']}"
+                    + (f" ({res.get('failure_code')})" if not res.get("passed") else "")
+                ),
+                "details": rec,
+            }
+        )
+
+    def _handle_task_notice(self, ts: int, task: TaskOpportunity) -> None:
+        view = NotifiedTaskView(
+            task_id=task.task_id,
+            plan_id=task.plan_id,
+            use_at=task.use_at,
+            value_fen=task.value_fen,
+            category=task.category,
+        )
+        self._notified_tasks[task.agent_id][task.task_id] = view
+        # Private notice triggers an extra decision opportunity at ts for this agent only!
+        self._schedule_agent_decision(ts, task.agent_id, f"notice:{task.task_id}")
+
+    def _handle_agent_decision(self, ts: int, agent_id: str, trigger: str) -> None:
+        if self._draining or ts >= self.blueprint.end_time_s:
+            return
+        agent = self.agents_by_id[agent_id]
+        strat = self.strategies[agent_id]
+
+        # Drop expired notices before building observation
+        active_notices = [
+            nv for nv in self._notified_tasks[agent_id].values() if nv.use_at > ts
+        ]
+        active_notices.sort(key=lambda x: (x.use_at, x.task_id))
+
+        obs = self.adapter.build_observation(
+            agent=agent,
+            now_s=ts,
+            start_time_s=self.blueprint.start_time_s,
+            end_time_s=self.blueprint.end_time_s,
+            notified_tasks=active_notices,
+            realized_tasks=list(self._realized_tasks[agent_id]),
+            buyer_friction_fen=self.blueprint.buyer_friction_fen,
+            strategy_params=self.strategy_params,
+        )
+
+        # Strategy returns intents + optional diagnostic trace
+        decision_out = strat.decide(obs)
+        if isinstance(decision_out, tuple):
+            intents, trace = decision_out
+        else:
+            intents, trace = decision_out, {}
+
+        if not intents:
+            intents = [Intent(action="NOOP", reason=str(trace.get("reason", "无动作")))]
+
+        for intent in intents:
+            if intent.action != "NOOP":
+                self._ensure_exchange_clock(ts)
+            exec_res = self.adapter.execute_intent(agent_id, ts, intent)
+            if exec_res.get("new_settlement"):
+                ns = exec_res["new_settlement"]
+                self._schedule_receipt_for_settlement(ns["settlement_id"], ts)
+
+            dec_rec = {
+                "sim_time_s": ts,
+                "sim_time_display": format_beijing_display(ts),
+                "agent_id": agent_id,
+                "strategy": self.strategy_names[agent_id],
+                "trigger": trigger,
+                "action": intent.action,
+                "ok": bool(exec_res.get("ok")),
+                "reason": intent.reason or exec_res.get("error_message", ""),
+                "error_code": exec_res.get("error_code", ""),
+                "available_fen": obs.available_fen,
+                "frozen_fen": obs.frozen_fen,
+                "prediction": trace.get("prediction"),
+                "quote": intent.payload if intent.action != "NOOP" else None,
+                "constraints": trace.get("constraints"),
+                "matched": bool(exec_res.get("new_settlement")),
+                "settlement_id": exec_res["new_settlement"]["settlement_id"] if exec_res.get("new_settlement") else None,
+            }
+            self.decision_records.append(dec_rec)
+            if intent.action != "NOOP":
+                self.sim_events.append(
+                    {
+                        "sim_time_s": ts,
+                        "sim_time_display": format_beijing_display(ts),
+                        "kind": "AGENT_ACTION",
+                        "agent_id": agent_id,
+                        "summary": (
+                            f"{agent_id} ({self.strategy_names[agent_id]}) 执行 {intent.action}："
+                            + ("成功" if exec_res.get("ok") else f"被拒({exec_res.get('error_code')})")
+                            + (f" → 撮合锁定 {dec_rec['settlement_id']}" if dec_rec["matched"] else "")
+                        ),
+                        "details": dec_rec,
+                    }
+                )
+            # Only proceed to replacement order if cancel actually succeeded!
+            if intent.action in ("CANCEL_BUY", "CANCEL_SELL") and not exec_res.get("ok"):
+                break
+
+    def _handle_task_use(self, ts: int, task: TaskOpportunity) -> None:
+        aid = task.agent_id
+        # Remove from pending notices
+        self._notified_tasks[aid].pop(task.task_id, None)
+
+        # Find earliest-expiring compatible lot owned by agent with sufficient single-lot balance
+        with self.service.db.read_tx() as conn:
+            lots = conn.execute(
+                """
+                SELECT l.*, ao.order_id AS active_order_id, ao.status AS active_order_status
+                FROM quota_lots l
+                LEFT JOIN sell_orders ao ON ao.lot_id = l.lot_id AND ao.status IN ('OPEN', 'LOCKED')
+                WHERE (l.buyer_user_id = ? OR l.seller_user_id = ?)
+                  AND l.plan_id = ?
+                  AND l.contract_type = ?
+                ORDER BY l.quota_expires_at_s ASC, l.lot_id ASC
+                """,
+                (aid, aid, task.plan_id, task.contract_type),
+            ).fetchall()
+            pending_buy = conn.execute(
+                "SELECT settlement_id FROM settlements WHERE buyer_user_id = ? AND status = 'PENDING' LIMIT 1",
+                (aid,),
+            ).fetchone()
+
+        chosen_lot_id: str | None = None
+        has_open_sell = False
+        has_locked_sell = False
+        has_expired = False
+        has_insufficient = False
+
+        for r in lots:
+            is_buyer = r["buyer_user_id"] == aid
+            is_seller = r["seller_user_id"] == aid and r["buyer_user_id"] is None
+            if not is_buyer and not is_seller:
+                continue
+            q_exp = int(r["quota_expires_at_s"])
+            if ts >= q_exp:
+                has_expired = True
+                continue
+            if is_seller and r["active_order_status"] == "OPEN":
+                has_open_sell = True
+                continue
+            if is_seller and r["active_order_status"] == "LOCKED":
+                has_locked_sell = True
+                continue
+            avail = int(r["buyer_available_units"]) if is_buyer else int(r["seller_available_units"])
+            if avail >= task.required_units:
+                chosen_lot_id = r["lot_id"]
+                break
+            if avail > 0:
+                has_insufficient = True
+
+        completed = False
+        miss_reason = ""
+        if chosen_lot_id is not None:
+            self._ensure_exchange_clock(ts)
+            try:
+                self.service.consume_quota(
+                    actor_user_id=aid,
+                    lot_id=chosen_lot_id,
+                    amount_units=task.required_units,
+                    note=f"仿真任务 {task.task_id} 消费",
+                    idempotency_key=f"sim-task-{task.task_id}",
+                )
+                completed = True
+            except Exception as exc:
+                miss_reason = f"CONSUME_ERROR:{type(exc).__name__}"
+        else:
+            if has_open_sell:
+                miss_reason = "OPEN_SELL_BLOCKED"
+            elif has_locked_sell:
+                miss_reason = "LOCKED_SELL_BLOCKED"
+            elif pending_buy is not None:
+                miss_reason = "PENDING_DELIVERY"
+            elif has_insufficient:
+                miss_reason = "INSUFFICIENT_QUOTA"
+            elif has_expired:
+                miss_reason = "EXPIRED_LOT"
+            else:
+                miss_reason = "NO_LOT"
+
+        self._realized_tasks[aid].append(
+            RealizedTaskView(
+                task_id=task.task_id,
+                plan_id=task.plan_id,
+                use_at=ts,
+                required_units=task.required_units,
+                value_fen=task.value_fen,
+                completed=completed,
+                miss_reason=miss_reason,
+            )
+        )
+        self.task_records.append(
+            {
+                "task_id": task.task_id,
+                "agent_id": aid,
+                "plan_id": task.plan_id,
+                "contract_type": task.contract_type,
+                "notice_at": task.notice_at,
+                "use_at": ts,
+                "required_units": task.required_units,
+                "value_fen": task.value_fen,
+                "category": task.category,
+                "from_shock": task.from_shock,
+                "completed": completed,
+                "lot_id": chosen_lot_id if completed else None,
+                "miss_reason": miss_reason,
+            }
+        )
+
+    def _record_snapshot(self, ts: int) -> None:
+        with self.service.db.read_tx() as conn:
+            wallets = {r["user_id"]: (int(r["initial_fen"]), int(r["available_fen"]), int(r["frozen_fen"])) for r in conn.execute("SELECT user_id, initial_fen, available_fen, frozen_fen FROM wallets").fetchall()}
+            settled_rows = conn.execute("SELECT buyer_user_id, COUNT(*) AS cnt FROM settlements WHERE status = 'SETTLED' GROUP BY buyer_user_id").fetchall()
+            settled_map = {r["buyer_user_id"]: int(r["cnt"]) for r in settled_rows}
+            open_asks = int(conn.execute("SELECT COUNT(*) FROM sell_orders WHERE status = 'OPEN'").fetchone()[0])
+            open_bids = int(conn.execute("SELECT COUNT(*) FROM buy_orders WHERE status = 'OPEN'").fetchone()[0])
+            pending_st = int(conn.execute("SELECT COUNT(*) FROM settlements WHERE status = 'PENDING'").fetchone()[0])
+
+        comp_val_by_agent: dict[str, int] = {}
+        for tr in self.task_records:
+            if tr["completed"]:
+                comp_val_by_agent[tr["agent_id"]] = comp_val_by_agent.get(tr["agent_id"], 0) + int(tr["value_fen"])
+
+        welfare_fen = 0
+        agent_utilities: dict[str, int] = {}
+        for aid, (init_f, avail_f, frz_f) in wallets.items():
+            fric = settled_map.get(aid, 0) * self.blueprint.buyer_friction_fen
+            u = (avail_f + frz_f - init_f) + comp_val_by_agent.get(aid, 0) - fric
+            agent_utilities[aid] = u
+            welfare_fen += u
+
+        self.timeline.append(
+            {
+                "sim_time_s": ts,
+                "sim_time_display": format_beijing_display(ts),
+                "welfare_fen": welfare_fen,
+                "open_asks": open_asks,
+                "open_bids": open_bids,
+                "pending_settlements": pending_st,
+                "settled_count": sum(settled_map.values()),
+                "tasks_completed": sum(1 for tr in self.task_records if tr["completed"]),
+                "agent_utilities": agent_utilities,
+            }
+        )
+
+    def _next_event_timestamp(self, target_cap_s: int | None = None) -> tuple[int | None, bool, bool]:
+        """Return (next_ts, has_external_at_next_ts, has_internal_at_next_ts)."""
+        ext_ts = self._heap[0].timestamp_s if self._heap else None
+        probe_cap = target_cap_s
+        if probe_cap is None:
+            # Far-future bound covering all remaining expiries (e.g. +30 days)
+            probe_cap = max(self._current_s, self.blueprint.end_time_s) + 30 * 86400
+        if ext_ts is not None:
+            probe_cap = min(probe_cap, ext_ts)
+        int_ts = self.service.get_next_internal_event_time(probe_cap)
+
+        candidates = [x for x in (ext_ts, int_ts) if x is not None]
+        if target_cap_s is not None:
+            candidates = [x for x in candidates if x <= target_cap_s]
+        if not candidates:
+            return None, False, False
+        nxt = min(candidates)
+        return nxt, (ext_ts is not None and ext_ts == nxt), (int_ts is not None and int_ts == nxt)
+
+    def step_next_event(self) -> dict[str, Any]:
+        """Advance and execute strictly the next scheduled internal or external event."""
+        if self._finished:
+            return {"finished": True, "sim_time_s": self._current_s, "events_processed": self._events_processed}
+
+        nxt_ts, has_ext, has_int = self._next_event_timestamp(None)
+        if nxt_ts is None:
+            self._ensure_exchange_clock(self._current_s)
+            self._finished = True
+            if self._record_snapshots:
+                self._record_snapshot(self._current_s)
+            return {"finished": True, "sim_time_s": self._current_s, "events_processed": self._events_processed}
+
+        self._current_s = nxt_ts
+        if has_int:
+            # Phase 0: Advance exchange clock to nxt_ts and consume internal events at nxt_ts
+            self._advance_exchange_to(nxt_ts)
+            self._events_processed += 1
+            if not has_ext:
+                return {
+                    "finished": False,
+                    "sim_time_s": self._current_s,
+                    "kind": "EXCHANGE_INTERNAL",
+                    "events_processed": self._events_processed,
+                }
+
+        # Pop and execute one external event at nxt_ts
+        if self._heap and self._heap[0].timestamp_s == self._current_s:
+            ev = heapq.heappop(self._heap)
+            self._dispatch_event(ev)
+            self._events_processed += 1
+            return {
+                "finished": self._finished,
+                "sim_time_s": self._current_s,
+                "kind": ev.kind,
+                "events_processed": self._events_processed,
+            }
+
+        return {"finished": self._finished, "sim_time_s": self._current_s, "events_processed": self._events_processed}
+
+    def _dispatch_event(self, ev: ScheduledEvent) -> None:
+        ts = ev.timestamp_s
+        if ev.kind == "RECEIPT":
+            self._handle_receipt(ts, ev.payload)
+        elif ev.kind == "TASK_NOTICE":
+            self._handle_task_notice(ts, ev.payload["task"])
+        elif ev.kind == "SHOCK":
+            self.sim_events.append(
+                {
+                    "sim_time_s": ts,
+                    "sim_time_display": format_beijing_display(ts),
+                    "kind": "SHOCK",
+                    "summary": ev.payload["summary"],
+                    "details": ev.payload,
+                }
+            )
+        elif ev.kind == "AGENT_DECISION":
+            self._handle_agent_decision(ts, ev.payload["agent_id"], ev.payload["trigger"])
+        elif ev.kind == "TASK_USE":
+            self._handle_task_use(ts, ev.payload["task"])
+        elif ev.kind == "SNAPSHOT":
+            self._record_snapshot(ts)
+        elif ev.kind == "MARKET_END":
+            self._ensure_exchange_clock(ts)
+            self._draining = True
+            self.sim_events.append(
+                {
+                    "sim_time_s": ts,
+                    "sim_time_display": format_beijing_display(ts),
+                    "kind": "MARKET_END_DRAIN",
+                    "summary": "任务窗口结束，停止新策略动作，开始排空在途交割与剩余批次到期",
+                    "details": {},
+                }
+            )
+
+    def advance_to(self, target_s: int) -> dict[str, Any]:
+        """Advance deterministically consuming every intermediate internal & external event <= target_s."""
+        target_s = int(target_s)
+        if target_s < self._current_s:
+            raise ValueError("Cannot advance simulation backwards")
+        while not self._finished:
+            nxt_ts, has_ext, has_int = self._next_event_timestamp(target_s)
+            if nxt_ts is None:
+                break
+            self._current_s = nxt_ts
+            if has_int:
+                self._advance_exchange_to(nxt_ts)
+                self._events_processed += 1
+            while self._heap and self._heap[0].timestamp_s == self._current_s:
+                ev = heapq.heappop(self._heap)
+                self._dispatch_event(ev)
+                self._events_processed += 1
+
+        if self._current_s < target_s and not self._finished:
+            self._current_s = target_s
+        if not self._finished:
+            self._ensure_exchange_clock(self._current_s)
+        return {"finished": self._finished, "sim_time_s": self._current_s, "events_processed": self._events_processed}
+
+    def run_to_end(self, *, should_pause: Callable[[], bool] | None = None) -> dict[str, Any]:
+        """Run the entire simulation through terminal drain until OPEN=0, PENDING=0, frozen=0."""
+        while not self._finished:
+            if should_pause and should_pause():
+                self._paused = True
+                return {"finished": False, "paused": True, "sim_time_s": self._current_s, "events_processed": self._events_processed}
+            nxt_ts, has_ext, has_int = self._next_event_timestamp(None)
+            if nxt_ts is None:
+                self._ensure_exchange_clock(self._current_s)
+                self._finished = True
+                break
+            self._current_s = nxt_ts
+            if has_int:
+                self._advance_exchange_to(nxt_ts)
+                self._events_processed += 1
+            while self._heap and self._heap[0].timestamp_s == self._current_s:
+                if should_pause and should_pause():
+                    self._paused = True
+                    return {"finished": False, "paused": True, "sim_time_s": self._current_s, "events_processed": self._events_processed}
+                ev = heapq.heappop(self._heap)
+                self._dispatch_event(ev)
+                self._events_processed += 1
+
+        if self._record_snapshots:
+            self._record_snapshot(self._current_s)
+        return self.summarize(expect_drained=True)
+
+    def summarize(self, *, expect_drained: bool | None = None) -> dict[str, Any]:
+        drained = self._finished if expect_drained is None else expect_drained
+        duration_s = max(1, self._current_s - self.blueprint.start_time_s)
+        return reconcile_simulation_run(
+            service=self.service,
+            blueprint=self.blueprint,
+            strategy_map=self.strategy_names,
+            task_records=self.task_records,
+            decision_records=self.decision_records,
+            receipt_records=self.receipt_records,
+            frozen_area_fen_s=self._frozen_area_fen_s,
+            timeline=self.timeline,
+            duration_s=duration_s,
+            expect_drained=drained,
+        )
+
+    def export_jsonl_logs(self, out_dir: Path) -> dict[str, str]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        paths = {}
+        for fname, rows in (
+            ("decisions.jsonl", self.decision_records),
+            ("tasks.jsonl", self.task_records),
+            ("receipts.jsonl", self.receipt_records),
+            ("sim_events.jsonl", self.sim_events),
+        ):
+            p = out_dir / fname
+            with p.open("w", encoding="utf-8") as fh:
+                for row in rows:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            paths[fname] = str(p)
+        return paths

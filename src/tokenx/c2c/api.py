@@ -14,6 +14,7 @@ from starlette.staticfiles import StaticFiles
 
 from tokenx.c2c.errors import TokenXError, ValidationError
 from tokenx.c2c.service import C2CExchangeService
+from tokenx.c2c.sim.web_api import SimManager, build_sim_routes
 from tokenx.c2c.valuation import ValuationInput, evaluate_quota, suggest_bid_tiers
 
 
@@ -73,16 +74,22 @@ def _json_response(status_code: int, payload: dict[str, Any], replay: bool = Fal
 def create_app(
     db_path: str | Path = "data/c2c/tokenx_c2c.db",
     web_dist_dir: str | Path | None = None,
+    sim_runs_dir: str | Path | None = None,
+    backtests_dir: str | Path | None = None,
 ) -> Starlette:
     service = C2CExchangeService(db_path)
     repo_root = Path(__file__).resolve().parents[3]
     dist_dir = Path(web_dist_dir) if web_dist_dir else (repo_root / "web" / "dist")
+    db_parent = Path(db_path).resolve().parent
+    sim_dir = Path(sim_runs_dir) if sim_runs_dir else (db_parent / "sim_runs")
+    bt_dir = Path(backtests_dir) if backtests_dir else (db_parent / "backtests")
+    sim_manager = SimManager(sim_runs_dir=sim_dir, backtests_dir=bt_dir)
 
     async def handle_tokenx_error(_request: Request, exc: TokenXError) -> JSONResponse:
         return JSONResponse(exc.to_dict(), status_code=exc.status_code, headers={"Cache-Control": "no-store"})
 
     async def health(_request: Request) -> JSONResponse:
-        return _json_response(200, {"ok": True, "service": "tokenx-c2c", "version": "0.2.0"})
+        return _json_response(200, {"ok": True, "service": "tokenx-c2c", "version": "0.3.0"})
 
     async def get_state(request: Request) -> JSONResponse:
         user_id = _resolve_actor(request, required=False) or None
@@ -415,6 +422,7 @@ def create_app(
         Route("/api/c2c/ledger", get_ledger, methods=["GET"]),
         Route("/api/c2c/simulator/advance-clock", advance_clock, methods=["POST"]),
         Route("/api/c2c/simulator/reset", reset_market, methods=["POST"]),
+        *build_sim_routes(sim_manager, _parse_json_body, _resolve_idempotency_key, _json_response),
         Route("/", index_page, methods=["GET"]),
     ]
 
@@ -427,4 +435,5 @@ def create_app(
         exception_handlers={TokenXError: handle_tokenx_error},
     )
     app.state.service = service
+    app.state.sim_manager = sim_manager
     return app

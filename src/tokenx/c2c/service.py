@@ -77,16 +77,61 @@ def _validate_and_normalize_tiers(raw_tiers: Any) -> tuple[list[dict[str, int]],
 class C2CExchangeService:
     """Backend source of truth for TokenX v0.2 C2C Quota Market."""
 
-    def __init__(self, db_path: str | Path) -> None:
-        self.db = Database(db_path)
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        seeder: Callable[[sqlite3.Connection], None] | None = None,
+        deterministic_ids: bool = False,
+        single_writer: bool = False,
+    ) -> None:
+        self.db = Database(db_path, single_writer=single_writer)
+        self._seeder = seeder
+        self._deterministic_ids = bool(deterministic_ids)
         self._ensure_seeded()
+
+    def close(self) -> None:
+        self.db.close()
 
     def _ensure_seeded(self) -> None:
         with self.db.write_tx() as conn:
             row = conn.execute("SELECT id FROM market_state WHERE id = 1").fetchone()
             if row is None:
-                seed_demo_data(conn, reset_count=0)
+                if self._seeder is not None:
+                    self._seeder(conn)
+                else:
+                    seed_demo_data(conn, reset_count=0)
                 self._assert_conservation_in_tx(conn)
+
+    def _gen_id(self, conn: sqlite3.Connection, prefix: str) -> str:
+        if self._deterministic_ids:
+            seq = self._next_seq(conn)
+            return f"{prefix}-{seq:08d}"
+        return _new_id(prefix)
+
+    def get_next_internal_event_time(self, target_s: int) -> int | None:
+        """Read-only probe for the earliest internal exchange event <= target_s."""
+        with self.db.read_tx() as conn:
+            return self._find_next_event_time_in_tx(conn, int(target_s))
+
+    def export_full_audit(self) -> dict[str, Any]:
+        """Return complete unbounded tables and conservation check for exact accounting."""
+        with self.db.read_tx() as conn:
+            state = dict(conn.execute("SELECT * FROM market_state WHERE id = 1").fetchone())
+            return {
+                "market_state": state,
+                "wallets": [dict(r) for r in conn.execute("SELECT * FROM wallets ORDER BY user_id").fetchall()],
+                "quota_lots": [dict(r) for r in conn.execute("SELECT * FROM quota_lots ORDER BY lot_id").fetchall()],
+                "sell_orders": [dict(r) for r in conn.execute("SELECT * FROM sell_orders ORDER BY priority_seq, order_id").fetchall()],
+                "buy_orders": [dict(r) for r in conn.execute("SELECT * FROM buy_orders ORDER BY priority_seq, buy_order_id").fetchall()],
+                "buy_order_tiers": [dict(r) for r in conn.execute("SELECT * FROM buy_order_tiers ORDER BY buy_order_id, tier_index").fetchall()],
+                "trades": [dict(r) for r in conn.execute("SELECT * FROM trades ORDER BY accepted_at_s, trade_id").fetchall()],
+                "trade_match_details": [dict(r) for r in conn.execute("SELECT * FROM trade_match_details ORDER BY matched_at_s, trade_id").fetchall()],
+                "settlements": [dict(r) for r in conn.execute("SELECT * FROM settlements ORDER BY created_at_s, settlement_id").fetchall()],
+                "ledger_entries": [dict(r) for r in conn.execute("SELECT * FROM ledger_entries ORDER BY entry_id").fetchall()],
+                "market_events": [dict(r) for r in conn.execute("SELECT * FROM market_events ORDER BY event_id").fetchall()],
+                "conservation": self._check_conservation_in_tx(conn),
+            }
 
     # ------------------------------------------------------------------
     # Internal Transaction Helpers
@@ -589,8 +634,8 @@ class C2CExchangeService:
             (qty, now_s, lot["lot_id"]),
         )
 
-        trade_id = _new_id("TRD")
-        settlement_id = _new_id("STL")
+        trade_id = self._gen_id(conn, "TRD")
+        settlement_id = self._gen_id(conn, "STL")
         eff_rem_s = max(0, q_exp - delivery_deadline_at_s)
 
         conn.execute(
@@ -2930,7 +2975,7 @@ class C2CExchangeService:
                 (new_avail, new_frozen, now_s, actor_user_id),
             )
 
-            buy_order_id = _new_id("BID")
+            buy_order_id = self._gen_id(conn, "BID")
             p_seq = self._next_seq(conn)
 
             conn.execute(
@@ -3232,7 +3277,7 @@ class C2CExchangeService:
                         f"共享额度池 [{pool_key}] 在周期 [{clean_cycle}] 已登记（批次 {dup['lot_id']}），ChatGPT 与 Codex 共享额度只能登记一次",
                     )
 
-            lot_id = _new_id("LOT")
+            lot_id = self._gen_id(conn, "LOT")
             try:
                 conn.execute(
                     """
@@ -3379,7 +3424,7 @@ class C2CExchangeService:
                 auto_markdown_price_fen=auto_markdown_price_fen,
             )
 
-            order_id = _new_id("ORD")
+            order_id = self._gen_id(conn, "ORD")
             p_seq = self._next_seq(conn)
             created_ms = now_s * 1000 + (p_seq % 1000)
 

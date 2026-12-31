@@ -272,4 +272,98 @@ export class TokenXApi {
       idempotentPrefix: "reset",
     });
   }
+
+  // --- v0.3 Simulation & Backtest API ---
+  getSimOptions() {
+    return this.request("GET", "/api/c2c/sim/options");
+  }
+
+  listSimRuns() {
+    return this.request("GET", "/api/c2c/sim/runs");
+  }
+
+  createSimRun({
+    preset = "demo",
+    shockName = "BASE",
+    masterSeed = 7,
+    buyerStrategy = "B2",
+    sellerStrategy = "S2",
+    autoRun = false,
+  }) {
+    return this.request("POST", "/api/c2c/sim/runs", {
+      body: {
+        preset,
+        shock_name: shockName,
+        master_seed: Number(masterSeed),
+        buyer_strategy: buyerStrategy,
+        seller_strategy: sellerStrategy,
+        auto_run: Boolean(autoRun),
+      },
+      idempotentPrefix: "sim-create",
+    });
+  }
+
+  getSimRun(runId) {
+    return this.request("GET", `/api/c2c/sim/runs/${encodeURIComponent(runId)}`);
+  }
+
+  stepSimRun(runId, steps = 1) {
+    return this.request("POST", `/api/c2c/sim/runs/${encodeURIComponent(runId)}/step`, {
+      body: { steps },
+    });
+  }
+
+  advanceSimRun(runId, deltaMinutes = 30) {
+    return this.request("POST", `/api/c2c/sim/runs/${encodeURIComponent(runId)}/advance`, {
+      body: { delta_minutes: deltaMinutes },
+    });
+  }
+
+  runSimAll(runId) {
+    return this.request("POST", `/api/c2c/sim/runs/${encodeURIComponent(runId)}/run`, {
+      body: {},
+    });
+  }
+
+  pauseSimRun(runId) {
+    return this.request("POST", `/api/c2c/sim/runs/${encodeURIComponent(runId)}/pause`, {
+      body: {},
+    });
+  }
+
+  getSimEvents(runId, { stream = "events", agentId = "", kind = "", offset = 0, limit = 50 } = {}) {
+    const q = new URLSearchParams({ stream, offset: String(offset), limit: String(limit) });
+    if (agentId) q.set("agent_id", agentId);
+    if (kind) q.set("kind", kind);
+    return this.request("GET", `/api/c2c/sim/runs/${encodeURIComponent(runId)}/events?${q.toString()}`);
+  }
+
+  getSimAgentDetail(runId, agentId) {
+    return this.request("GET", `/api/c2c/sim/runs/${encodeURIComponent(runId)}/agents/${encodeURIComponent(agentId)}`);
+  }
+
+  compareSimAgent(runId, agentId, strategies = null) {
+    const body = strategies ? { strategies } : {};
+    return this.request("POST", `/api/c2c/sim/runs/${encodeURIComponent(runId)}/agents/${encodeURIComponent(agentId)}/compare`, {
+      body,
+    });
+  }
+
+  listSimExperiments() {
+    return this.request("GET", "/api/c2c/sim/experiments");
+  }
+
+  createSimExperiment({ mode = "quick", preset = "demo", shocks = null, seeds = null } = {}) {
+    const body = { mode, preset };
+    if (shocks) body.shocks = shocks;
+    if (seeds) body.seeds = seeds;
+    return this.request("POST", "/api/c2c/sim/experiments", {
+      body,
+      idempotentPrefix: "sim-exp",
+    });
+  }
+
+  getSimExperiment(batchId) {
+    return this.request("GET", `/api/c2c/sim/experiments/${encodeURIComponent(batchId)}`);
+  }
 }

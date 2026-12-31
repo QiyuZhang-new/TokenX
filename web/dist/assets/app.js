@@ -1,5 +1,6 @@
 import { TokenXApi } from "./api.js";
 import { renderValuationCurveSvg } from "./chart.js";
+import { createSimController } from "./sim_view.js";
 
 const DEFAULT_WEEKLY_PARAMS = {
   tasks_per_hour: 5,
@@ -68,6 +69,7 @@ const appState = {
 };
 
 const api = new TokenXApi(() => appState.activeUserId);
+const simController = createSimController({ api, toast });
 
 function esc(val) {
   return String(val ?? "")
@@ -263,6 +265,8 @@ async function refreshActiveTab() {
       await loadLedgerView();
     } else if (appState.activeTab === "simulator") {
       await loadSimulatorView();
+    } else if (appState.activeTab === "sim") {
+      await simController.load();
     }
   } catch (err) {
     toast(err.message || "加载数据失败", "err");

@@ -871,3 +871,90 @@ details.collapsible .collapsible-body {
   gap: 6px;
   flex-wrap: wrap;
 }
+
+/* v0.3 Simulation & Backtest Tab */
+.sim-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin-bottom: 10px;
+}
+
+.sim-toolbar .field {
+  min-width: 112px;
+}
+
+.sim-subtabs {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.sim-badge-synthetic {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}
+
+.sim-link-btn {
+  background: none;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  padding: 0;
+  text-decoration: underline;
+}
+
+.sim-link-btn:hover {
+  color: #7dd3fc;
+}
+
+.sim-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.sim-report-pre {
+  background: #0b1220;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 10px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  max-height: 360px;
+  overflow: auto;
+  color: var(--text-secondary);
+}
+
+.sim-2col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 980px) {
+  .sim-2col {
+    grid-template-columns: 1fr;
+  }
+}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -301,11 +302,30 @@ SELL_ORDER_V2_COLUMNS: list[tuple[str, str]] = [
 class Database:
     """SQLite database manager with strict WAL transactions and repeatable migrations."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, single_writer: bool = False) -> None:
         self.db_path = Path(db_path)
+        self._single_writer = bool(single_writer)
+        self._lock = threading.RLock()
+        self._persistent_conn: sqlite3.Connection | None = None
         if str(db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema_and_migrate()
+        if self._single_writer:
+            self._persistent_conn = self.connect()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._persistent_conn is not None:
+                try:
+                    self._persistent_conn.close()
+                finally:
+                    self._persistent_conn = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -391,6 +411,21 @@ class Database:
 
     @contextmanager
     def read_tx(self) -> Iterator[sqlite3.Connection]:
+        if self._single_writer:
+            with self._lock:
+                if self._persistent_conn is None:
+                    self._persistent_conn = self.connect()
+                conn = self._persistent_conn
+                try:
+                    conn.execute("BEGIN DEFERRED;")
+                    yield conn
+                    conn.execute("COMMIT;")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                    raise
+            return
+
         conn = self.connect()
         try:
             conn.execute("BEGIN DEFERRED;")
@@ -405,6 +440,21 @@ class Database:
 
     @contextmanager
     def write_tx(self) -> Iterator[sqlite3.Connection]:
+        if self._single_writer:
+            with self._lock:
+                if self._persistent_conn is None:
+                    self._persistent_conn = self.connect()
+                conn = self._persistent_conn
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    yield conn
+                    conn.execute("COMMIT;")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                    raise
+            return
+
         conn = self.connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
