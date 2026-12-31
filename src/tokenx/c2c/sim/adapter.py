@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -152,13 +153,15 @@ class ExchangeSimAdapter:
             open_bid_f = open_bid_map.get(agent.agent_id, 0)
             pending_settle_f = pending_settle_map.get(agent.agent_id, 0)
 
-            # Personal lots
+            # Personal lots: strictly scoped to CURRENT owner!
+            # Once settled (buyer_user_id IS NOT NULL), seller MUST NOT see buyer's live balance/consumption/expiry.
             lot_rows = conn.execute(
                 """
                 SELECT l.*, ao.order_id AS active_order_id, ao.status AS active_order_status
                 FROM quota_lots l
                 LEFT JOIN sell_orders ao ON ao.lot_id = l.lot_id AND ao.status IN ('OPEN', 'LOCKED')
-                WHERE l.seller_user_id = ? OR l.buyer_user_id = ?
+                WHERE (l.buyer_user_id = ?)
+                   OR (l.seller_user_id = ? AND l.buyer_user_id IS NULL)
                 ORDER BY l.quota_expires_at_s ASC, l.lot_id ASC
                 """,
                 (agent.agent_id, agent.agent_id),
@@ -167,31 +170,51 @@ class ExchangeSimAdapter:
             own_seller_expiries: set[int] = set()
             for r in lot_rows:
                 is_buyer = r["buyer_user_id"] == agent.agent_id
-                is_seller = r["seller_user_id"] == agent.agent_id
+                is_seller = (r["seller_user_id"] == agent.agent_id) and (r["buyer_user_id"] is None)
                 q_exp = int(r["quota_expires_at_s"])
-                s_avail = int(r["seller_available_units"])
-                frz = int(r["frozen_units"])
-                can_list = is_seller and s_avail > 0 and frz == 0 and r["active_order_id"] is None and now_s < q_exp
-                if is_seller and (s_avail > 0 or r["active_order_status"] == "OPEN") and now_s < q_exp:
-                    own_seller_expiries.add(q_exp)
-                lots.append(
-                    PersonalLotView(
-                        lot_id=r["lot_id"],
-                        plan_id=r["plan_id"],
-                        contract_type=r["contract_type"],
-                        holding_role="PURCHASED" if is_buyer else "PRIMARY_SELLER",
-                        initial_units=int(r["initial_units"]),
-                        seller_available_units=s_avail,
-                        frozen_units=frz,
-                        buyer_available_units=int(r["buyer_available_units"]),
-                        consumed_units=int(r["consumed_units"]),
-                        expired_units=int(r["expired_units"]),
-                        quota_expires_at_s=q_exp,
-                        active_order_id=r["active_order_id"],
-                        active_order_status=r["active_order_status"],
-                        can_list=can_list,
+                if is_buyer:
+                    lots.append(
+                        PersonalLotView(
+                            lot_id=r["lot_id"],
+                            plan_id=r["plan_id"],
+                            contract_type=r["contract_type"],
+                            holding_role="PURCHASED",
+                            initial_units=int(r["initial_units"]),
+                            seller_available_units=0,
+                            frozen_units=0,
+                            buyer_available_units=int(r["buyer_available_units"]),
+                            consumed_units=int(r["buyer_consumed_units"]),
+                            expired_units=int(r["expired_units"]),
+                            quota_expires_at_s=q_exp,
+                            active_order_id=None,
+                            active_order_status=None,
+                            can_list=False,
+                        )
                     )
-                )
+                elif is_seller:
+                    s_avail = int(r["seller_available_units"])
+                    frz = int(r["frozen_units"])
+                    can_list = s_avail > 0 and frz == 0 and r["active_order_id"] is None and now_s < q_exp
+                    if (s_avail > 0 or r["active_order_status"] == "OPEN") and now_s < q_exp:
+                        own_seller_expiries.add(q_exp)
+                    lots.append(
+                        PersonalLotView(
+                            lot_id=r["lot_id"],
+                            plan_id=r["plan_id"],
+                            contract_type=r["contract_type"],
+                            holding_role="PRIMARY_SELLER",
+                            initial_units=int(r["initial_units"]),
+                            seller_available_units=s_avail,
+                            frozen_units=frz,
+                            buyer_available_units=0,
+                            consumed_units=int(r["seller_consumed_units"]),
+                            expired_units=int(r["expired_units"]),
+                            quota_expires_at_s=q_exp,
+                            active_order_id=r["active_order_id"],
+                            active_order_status=r["active_order_status"],
+                            can_list=can_list,
+                        )
+                    )
 
             # Personal open buy orders (with tiers)
             my_bid_rows = conn.execute(
@@ -247,7 +270,7 @@ class ExchangeSimAdapter:
                 for r in my_sell_rows
             )
 
-            # Personal pending settlements
+            # Personal pending settlements (strip counterparty IDs to isolate counterparty identity)
             pend_rows = conn.execute(
                 """
                 SELECT settlement_id, trade_id, order_id, lot_id, seller_user_id, buyer_user_id,
@@ -258,7 +281,20 @@ class ExchangeSimAdapter:
                 """,
                 (agent.agent_id, agent.agent_id),
             ).fetchall()
-            pending_settlements = tuple(dict(r) for r in pend_rows)
+            pending_settlements = tuple(
+                {
+                    "settlement_id": r["settlement_id"],
+                    "trade_id": r["trade_id"],
+                    "order_id": r["order_id"],
+                    "lot_id": r["lot_id"],
+                    "my_side": "BUYER" if r["buyer_user_id"] == agent.agent_id else "SELLER",
+                    "expected_quantity_units": int(r["expected_quantity_units"]),
+                    "price_fen": int(r["price_fen"]),
+                    "delivery_deadline_at_s": int(r["delivery_deadline_at_s"]),
+                    "expected_quota_expires_at_s": int(r["expected_quota_expires_at_s"]),
+                }
+                for r in pend_rows
+            )
 
             # Anonymous public OPEN asks (ONLY listed OPEN asks; strips seller ID & future markdown schedule!)
             ask_cands, _ = self.service._load_compatible_open_asks_in_tx(
@@ -364,7 +400,7 @@ class ExchangeSimAdapter:
             public_bids_by_expiry=public_bids_by_expiry,
             public_settled_trades=public_settled_trades,
             buyer_friction_fen=buyer_friction_fen,
-            strategy_params=strategy_params,
+            strategy_params=deepcopy(strategy_params),
         )
 
     def execute_intent(self, agent_id: str, now_s: int, intent: Intent) -> dict[str, Any]:

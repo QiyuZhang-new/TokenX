@@ -12,7 +12,7 @@ from tokenx.c2c.clock import format_beijing_display
 from tokenx.c2c.service import C2CExchangeService
 from tokenx.c2c.sim.accounting import reconcile_simulation_run
 from tokenx.c2c.sim.adapter import ExchangeSimAdapter, Intent, NotifiedTaskView, RealizedTaskView
-from tokenx.c2c.sim.rng import derive_seed
+from tokenx.c2c.sim.rng import ENGINE_VERSION, canonical_sha256, derive_seed
 from tokenx.c2c.sim.scenario import AgentProfile, TaskOpportunity, WorldBlueprint
 from tokenx.c2c.sim.workload import build_blueprint_seeder, sample_delivery_quality
 
@@ -119,7 +119,9 @@ class SimulationEngine:
         return derive_seed(self.blueprint.master_seed, self.blueprint.scenario_version, "agent_order", ts, agent_id)
 
     def _schedule_agent_decision(self, ts: int, agent_id: str, trigger: str) -> None:
-        if ts >= self.blueprint.end_time_s:
+        agent = self.agents_by_id[agent_id]
+        # Unified entry-time gate: NO decision before agent.entry_time_s (nor at/after end_time_s)
+        if ts < agent.entry_time_s or ts >= self.blueprint.end_time_s:
             return
         key = (int(ts), agent_id)
         if key in self._decision_scheduled_at:
@@ -342,21 +344,27 @@ class SimulationEngine:
         )
 
     def _handle_task_notice(self, ts: int, task: TaskOpportunity) -> None:
+        # Strip consumption outcome label from advance notice (prevent 50/100/200 bp leakage!)
+        public_category = "WEEKLY_TASK" if task.contract_type == "WEEKLY" else "FIXED_TASK"
         view = NotifiedTaskView(
             task_id=task.task_id,
             plan_id=task.plan_id,
             use_at=task.use_at,
             value_fen=task.value_fen,
-            category=task.category,
+            category=public_category,
         )
         self._notified_tasks[task.agent_id][task.task_id] = view
-        # Private notice triggers an extra decision opportunity at ts for this agent only!
+        # Private notice triggers an extra decision opportunity ONLY if ts >= agent.entry_time_s
         self._schedule_agent_decision(ts, task.agent_id, f"notice:{task.task_id}")
 
     def _handle_agent_decision(self, ts: int, agent_id: str, trigger: str) -> None:
         if self._draining or ts >= self.blueprint.end_time_s:
             return
         agent = self.agents_by_id[agent_id]
+        if ts < agent.entry_time_s:
+            raise AssertionError(
+                f"Entry-time violation: agent={agent_id} decision at {ts} < entry_time_s={agent.entry_time_s}"
+            )
         strat = self.strategies[agent_id]
 
         # Drop expired notices before building observation
@@ -388,6 +396,10 @@ class SimulationEngine:
 
         for intent in intents:
             if intent.action != "NOOP":
+                if ts < agent.entry_time_s:
+                    raise AssertionError(
+                        f"Early trade intent violation: agent={agent_id} action={intent.action} at {ts} < {agent.entry_time_s}"
+                    )
                 self._ensure_exchange_clock(ts)
             exec_res = self.adapter.execute_intent(agent_id, ts, intent)
             if exec_res.get("new_settlement"):
@@ -545,8 +557,10 @@ class SimulationEngine:
     def _record_snapshot(self, ts: int) -> None:
         with self.service.db.read_tx() as conn:
             wallets = {r["user_id"]: (int(r["initial_fen"]), int(r["available_fen"]), int(r["frozen_fen"])) for r in conn.execute("SELECT user_id, initial_fen, available_fen, frozen_fen FROM wallets").fetchall()}
-            settled_rows = conn.execute("SELECT buyer_user_id, COUNT(*) AS cnt FROM settlements WHERE status = 'SETTLED' GROUP BY buyer_user_id").fetchall()
-            settled_map = {r["buyer_user_id"]: int(r["cnt"]) for r in settled_rows}
+            buyer_settled_rows = conn.execute("SELECT buyer_user_id, COUNT(*) AS cnt FROM settlements WHERE status = 'SETTLED' GROUP BY buyer_user_id").fetchall()
+            seller_settled_rows = conn.execute("SELECT seller_user_id, COUNT(*) AS cnt FROM settlements WHERE status = 'SETTLED' GROUP BY seller_user_id").fetchall()
+            buyer_settled_map = {r["buyer_user_id"]: int(r["cnt"]) for r in buyer_settled_rows}
+            seller_settled_map = {r["seller_user_id"]: int(r["cnt"]) for r in seller_settled_rows}
             open_asks = int(conn.execute("SELECT COUNT(*) FROM sell_orders WHERE status = 'OPEN'").fetchone()[0])
             open_bids = int(conn.execute("SELECT COUNT(*) FROM buy_orders WHERE status = 'OPEN'").fetchone()[0])
             pending_st = int(conn.execute("SELECT COUNT(*) FROM settlements WHERE status = 'PENDING'").fetchone()[0])
@@ -559,7 +573,10 @@ class SimulationEngine:
         welfare_fen = 0
         agent_utilities: dict[str, int] = {}
         for aid, (init_f, avail_f, frz_f) in wallets.items():
-            fric = settled_map.get(aid, 0) * self.blueprint.buyer_friction_fen
+            fric = (
+                buyer_settled_map.get(aid, 0) * self.blueprint.buyer_friction_fen
+                + seller_settled_map.get(aid, 0) * self.blueprint.seller_friction_fen
+            )
             u = (avail_f + frz_f - init_f) + comp_val_by_agent.get(aid, 0) - fric
             agent_utilities[aid] = u
             welfare_fen += u
@@ -572,7 +589,7 @@ class SimulationEngine:
                 "open_asks": open_asks,
                 "open_bids": open_bids,
                 "pending_settlements": pending_st,
-                "settled_count": sum(settled_map.values()),
+                "settled_count": sum(buyer_settled_map.values()),
                 "tasks_completed": sum(1 for tr in self.task_records if tr["completed"]),
                 "agent_utilities": agent_utilities,
             }
@@ -597,45 +614,126 @@ class SimulationEngine:
         nxt = min(candidates)
         return nxt, (ext_ts is not None and ext_ts == nxt), (int_ts is not None and int_ts == nxt)
 
-    def step_next_event(self) -> dict[str, Any]:
-        """Advance and execute strictly the next scheduled internal or external event."""
+    def _execute_one_step(self, target_cap_s: int | None = None) -> dict[str, Any]:
+        """Execute strictly ONE atomic event (either 1 exchange internal batch OR 1 external heap event)."""
         if self._finished:
-            return {"finished": True, "sim_time_s": self._current_s, "events_processed": self._events_processed}
+            return {"advanced": False, "finished": True, "sim_time_s": self._current_s, "events_processed": self._events_processed}
 
-        nxt_ts, has_ext, has_int = self._next_event_timestamp(None)
+        nxt_ts, has_ext, has_int = self._next_event_timestamp(target_cap_s)
         if nxt_ts is None:
-            self._ensure_exchange_clock(self._current_s)
-            self._finished = True
-            if self._record_snapshots:
-                self._record_snapshot(self._current_s)
-            return {"finished": True, "sim_time_s": self._current_s, "events_processed": self._events_processed}
+            if target_cap_s is None:
+                self._ensure_exchange_clock(self._current_s)
+                self._finished = True
+                if self._record_snapshots:
+                    self._record_snapshot(self._current_s)
+            return {"advanced": False, "finished": self._finished, "sim_time_s": self._current_s, "events_processed": self._events_processed}
 
         self._current_s = nxt_ts
         if has_int:
-            # Phase 0: Advance exchange clock to nxt_ts and consume internal events at nxt_ts
+            # Phase 0: Consume strictly the exchange internal events at nxt_ts (counts as 1 atomic step)
             self._advance_exchange_to(nxt_ts)
             self._events_processed += 1
-            if not has_ext:
-                return {
-                    "finished": False,
-                    "sim_time_s": self._current_s,
-                    "kind": "EXCHANGE_INTERNAL",
-                    "events_processed": self._events_processed,
-                }
+            return {
+                "advanced": True,
+                "finished": False,
+                "sim_time_s": self._current_s,
+                "kind": "EXCHANGE_INTERNAL",
+                "events_processed": self._events_processed,
+            }
 
-        # Pop and execute one external event at nxt_ts
-        if self._heap and self._heap[0].timestamp_s == self._current_s:
+        if has_ext and self._heap and self._heap[0].timestamp_s == self._current_s:
             ev = heapq.heappop(self._heap)
             self._dispatch_event(ev)
             self._events_processed += 1
             return {
+                "advanced": True,
                 "finished": self._finished,
                 "sim_time_s": self._current_s,
                 "kind": ev.kind,
                 "events_processed": self._events_processed,
             }
 
-        return {"finished": self._finished, "sim_time_s": self._current_s, "events_processed": self._events_processed}
+        return {"advanced": False, "finished": self._finished, "sim_time_s": self._current_s, "events_processed": self._events_processed}
+
+    def step_next_event(self) -> dict[str, Any]:
+        """Advance and execute strictly the next scheduled internal or external event."""
+        res = self._execute_one_step(None)
+        return {
+            "finished": res["finished"],
+            "sim_time_s": res["sim_time_s"],
+            "kind": res.get("kind"),
+            "events_processed": res["events_processed"],
+        }
+
+    def advance_empty_gap_to(self, target_s: int) -> None:
+        """Advance clock across an event-free gap during exact checkpoint recovery (never skips any event!)."""
+        target_s = int(target_s)
+        if target_s < self._current_s:
+            raise ValueError(f"Cannot advance backwards: target={target_s} < current={self._current_s}")
+        if target_s == self._current_s:
+            return
+        nxt_ts, _, _ = self._next_event_timestamp(target_s)
+        if nxt_ts is not None:
+            raise AssertionError(
+                f"Cannot skip unprocessed event at {nxt_ts} when advancing empty gap to {target_s}"
+            )
+        self._accumulate_frozen_area(target_s)
+        self._current_s = target_s
+
+    def compute_state_digest(self) -> str:
+        """Compute canonical SHA-256 of exact engine + exchange state for lossless checkpoint verification."""
+        with self.service.db.read_tx() as conn:
+            wallets = [
+                (r["user_id"], int(r["available_fen"]), int(r["frozen_fen"]))
+                for r in conn.execute("SELECT user_id, available_fen, frozen_fen FROM wallets ORDER BY user_id").fetchall()
+            ]
+            sells = [
+                (r["order_id"], r["status"], int(r["ask_price_fen"]), int(r["markdown_count"]), int(r["priority_seq"]))
+                for r in conn.execute("SELECT order_id, status, ask_price_fen, markdown_count, priority_seq FROM sell_orders ORDER BY order_id").fetchall()
+            ]
+            buys = [
+                (r["buy_order_id"], r["status"], int(r["reserved_fen"]), int(r["priority_seq"]))
+                for r in conn.execute("SELECT buy_order_id, status, reserved_fen, priority_seq FROM buy_orders ORDER BY buy_order_id").fetchall()
+            ]
+            settlements = [
+                (r["settlement_id"], r["status"], int(r["price_fen"]), r["executed_at_s"])
+                for r in conn.execute("SELECT settlement_id, status, price_fen, executed_at_s FROM settlements ORDER BY settlement_id").fetchall()
+            ]
+            lots = [
+                (
+                    r["lot_id"],
+                    r["buyer_user_id"],
+                    int(r["seller_available_units"]),
+                    int(r["frozen_units"]),
+                    int(r["buyer_available_units"]),
+                    int(r["consumed_units"]),
+                    int(r["expired_units"]),
+                )
+                for r in conn.execute(
+                    "SELECT lot_id, buyer_user_id, seller_available_units, frozen_units, buyer_available_units, consumed_units, expired_units FROM quota_lots ORDER BY lot_id"
+                ).fetchall()
+            ]
+            seq_counter = int(conn.execute("SELECT seq_counter FROM market_state WHERE id = 1").fetchone()[0])
+
+        return canonical_sha256(
+            {
+                "engine_version": ENGINE_VERSION,
+                "sim_time_s": int(self._current_s),
+                "events_processed": int(self._events_processed),
+                "finished": bool(self._finished),
+                "draining": bool(self._draining),
+                "seq_counter": seq_counter,
+                "wallets": wallets,
+                "sells": sells,
+                "buys": buys,
+                "settlements": settlements,
+                "lots": lots,
+                "tasks_done": len(self.task_records),
+                "decisions_done": len(self.decision_records),
+                "receipts_done": len(self.receipt_records),
+                "frozen_area_fen_s": dict(sorted(self._frozen_area_fen_s.items())),
+            }
+        )
 
     def _dispatch_event(self, ev: ScheduledEvent) -> None:
         ts = ev.timestamp_s
@@ -678,49 +776,34 @@ class SimulationEngine:
         if target_s < self._current_s:
             raise ValueError("Cannot advance simulation backwards")
         while not self._finished:
-            nxt_ts, has_ext, has_int = self._next_event_timestamp(target_s)
-            if nxt_ts is None:
+            step = self._execute_one_step(target_cap_s=target_s)
+            if not step["advanced"]:
                 break
-            self._current_s = nxt_ts
-            if has_int:
-                self._advance_exchange_to(nxt_ts)
-                self._events_processed += 1
-            while self._heap and self._heap[0].timestamp_s == self._current_s:
-                ev = heapq.heappop(self._heap)
-                self._dispatch_event(ev)
-                self._events_processed += 1
 
         if self._current_s < target_s and not self._finished:
+            self._accumulate_frozen_area(target_s)
             self._current_s = target_s
-        if not self._finished:
-            self._ensure_exchange_clock(self._current_s)
+            if self.service.get_next_internal_event_time(target_s) is not None:
+                self._advance_exchange_to(target_s)
         return {"finished": self._finished, "sim_time_s": self._current_s, "events_processed": self._events_processed}
 
-    def run_to_end(self, *, should_pause: Callable[[], bool] | None = None) -> dict[str, Any]:
+    def run_to_end(
+        self,
+        *,
+        should_pause: Callable[[], bool] | None = None,
+        on_step: Callable[["SimulationEngine"], None] | None = None,
+    ) -> dict[str, Any]:
         """Run the entire simulation through terminal drain until OPEN=0, PENDING=0, frozen=0."""
         while not self._finished:
             if should_pause and should_pause():
                 self._paused = True
                 return {"finished": False, "paused": True, "sim_time_s": self._current_s, "events_processed": self._events_processed}
-            nxt_ts, has_ext, has_int = self._next_event_timestamp(None)
-            if nxt_ts is None:
-                self._ensure_exchange_clock(self._current_s)
-                self._finished = True
+            step = self._execute_one_step(None)
+            if on_step is not None and step["advanced"]:
+                on_step(self)
+            if not step["advanced"]:
                 break
-            self._current_s = nxt_ts
-            if has_int:
-                self._advance_exchange_to(nxt_ts)
-                self._events_processed += 1
-            while self._heap and self._heap[0].timestamp_s == self._current_s:
-                if should_pause and should_pause():
-                    self._paused = True
-                    return {"finished": False, "paused": True, "sim_time_s": self._current_s, "events_processed": self._events_processed}
-                ev = heapq.heappop(self._heap)
-                self._dispatch_event(ev)
-                self._events_processed += 1
 
-        if self._record_snapshots:
-            self._record_snapshot(self._current_s)
         return self.summarize(expect_drained=True)
 
     def summarize(self, *, expect_drained: bool | None = None) -> dict[str, Any]:

@@ -1466,6 +1466,34 @@ class C2CExchangeService:
             if cur.rowcount != 1:
                 continue
 
+            # Read-only projection of public resting bids at trigger time (for v0.3.1 markdown audit; zero matching change)
+            lot_meta = conn.execute(
+                "SELECT rule_version FROM quota_lots WHERE lot_id = ?",
+                (row["lot_id"],),
+            ).fetchone()
+            bid_cands_md, _, _ = self._load_compatible_open_bids_in_tx(
+                conn,
+                plan_id=row["plan_id"],
+                contract_type=row["contract_type"],
+                quantity_units=int(row["quantity_units"]),
+                rule_version=lot_meta["rule_version"] if lot_meta else "v2026.12",
+            )
+            proj_md = (
+                core.project_bids_for_expiry(now_s, int(row["quota_expires_at_s"]), bid_cands_md)
+                if bid_cands_md
+                else []
+            )
+            elig_md = [p for p in proj_md if p["eligible"] and p["buyer_user_id"] != row["seller_user_id"]]
+            best_bid_at_trigger = int(elig_md[0]["effective_bid_fen"]) if elig_md else 0
+            best_r_at_trigger = int(elig_md[0]["effective_remaining_s"]) if elig_md else max(0, int(row["quota_expires_at_s"]) - (now_s + 600))
+
+            match_out = self._try_match_ask_in_tx(
+                conn,
+                order_id=oid,
+                now_s=now_s,
+                match_mode="AUTO_MARKDOWN_TAKER",
+                actor_user_id="system",
+            )
             self._log_event(
                 conn,
                 event_type="ORDER_MARKDOWN_TRIGGERED",
@@ -1478,29 +1506,33 @@ class C2CExchangeService:
                 ),
                 payload={
                     "order_id": oid,
+                    "seller_user_id": row["seller_user_id"],
+                    "contract_type": row["contract_type"],
                     "original_ask_price_fen": int(row["original_ask_price_fen"]),
                     "previous_price_fen": old_price,
                     "new_price_fen": new_price,
                     "old_priority_seq": old_seq,
                     "new_priority_seq": new_seq,
+                    "quota_expires_at_s": int(row["quota_expires_at_s"]),
+                    "best_bid_at_trigger_fen": best_bid_at_trigger,
+                    "effective_remaining_at_trigger_s": best_r_at_trigger,
+                    "matched_immediately": bool(match_out["matched"]),
+                    "matched_price_fen": int(match_out["match"]["locked_price_fen"]) if (match_out["matched"] and match_out["match"]) else None,
+                    "unmatched_reason": str(match_out.get("unmatched_reason", "")),
                 },
                 sim_time_s=now_s,
-            )
-
-            match_out = self._try_match_ask_in_tx(
-                conn,
-                order_id=oid,
-                now_s=now_s,
-                match_mode="AUTO_MARKDOWN_TAKER",
-                actor_user_id="system",
             )
             triggered["triggered_markdowns"].append(
                 {
                     "order_id": oid,
+                    "seller_user_id": row["seller_user_id"],
                     "previous_price_fen": old_price,
                     "new_price_fen": new_price,
                     "new_priority_seq": new_seq,
+                    "best_bid_at_trigger_fen": best_bid_at_trigger,
+                    "effective_remaining_at_trigger_s": best_r_at_trigger,
                     "matched": match_out["matched"],
+                    "unmatched_reason": str(match_out.get("unmatched_reason", "")),
                     "match": match_out["match"],
                     "at_s": now_s,
                 }

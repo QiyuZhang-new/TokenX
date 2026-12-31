@@ -1,5 +1,5 @@
 /**
- * TokenX v0.3 — 「仿真与回测」交互式前端模块（零 CDN，纯读后端真实 API 结果）。
+ * TokenX v0.3.1 — 「仿真与回测」交互式前端模块（零 CDN，纯读后端真实 API 结果，防跨轮串数据与乱序响应）。
  */
 
 import { renderPairedDiffSvg, renderUtilityTimelineSvg } from "./chart.js";
@@ -24,9 +24,21 @@ function fmtSignedFen(fen) {
   return `${s}${Number.isInteger(n) ? n : n.toFixed(1)} 分`;
 }
 
-function fmtPct(v) {
-  if (v === null || v === undefined) return "null";
+function fmtPct(v, missingLabel = "不可用") {
+  if (v === null || v === undefined) return missingLabel;
   return `${(Number(v) * 100).toFixed(2)}%`;
+}
+
+function fmtRateOrReason(obj, legacyMissing = false) {
+  if (obj === undefined) {
+    return legacyMissing ? "不可用（旧版缺少该字段）" : "不可用";
+  }
+  if (obj === null) return "null";
+  if (typeof obj === "number") return fmtPct(obj);
+  if (obj.value === null || obj.value === undefined) {
+    return `null (${obj.null_reason || "无分母"})`;
+  }
+  return fmtPct(obj.value);
 }
 
 export function createSimController({ api, toast }) {
@@ -56,6 +68,12 @@ export function createSimController({ api, toast }) {
     pairedShock: "BASE",
     pairedComp: "SB_B2_minus_B1",
     pollTimer: null,
+    // Monotonic request generation counters to discard stale / out-of-order async responses!
+    runReqGen: 0,
+    agentReqGen: 0,
+    compareReqGen: 0,
+    expReqGen: 0,
+    eventsReqGen: 0,
   };
 
   function clearPoll() {
@@ -65,59 +83,127 @@ export function createSimController({ api, toast }) {
     }
   }
 
+  function invalidateRunDependentState() {
+    clearPoll();
+    state.agentReqGen += 1;
+    state.compareReqGen += 1;
+    state.eventsReqGen += 1;
+    state.eventsOffset = 0;
+    state.eventsPage = null;
+    state.agentDetail = null;
+    state.agentCompare = null;
+  }
+
   function schedulePollIfActive() {
     clearPoll();
     const runBusy = state.activeRun && state.activeRun.status === "RUNNING";
     const expBusy = state.activeExperiment && state.activeExperiment.status === "RUNNING";
     if (!runBusy && !expBusy) return;
+    const pollRunId = state.activeRunId;
+    const pollBatchId = state.activeBatchId;
     state.pollTimer = setTimeout(async () => {
       try {
-        if (runBusy && state.activeRunId) {
-          await loadActiveRun(state.activeRunId);
+        if (runBusy && pollRunId && state.activeRunId === pollRunId) {
+          await loadActiveRun(pollRunId, { preserveAgentCompare: true });
         }
-        if (expBusy && state.activeBatchId) {
-          await loadActiveExperiment(state.activeBatchId);
+        if (expBusy && pollBatchId && state.activeBatchId === pollBatchId) {
+          await loadActiveExperiment(pollBatchId);
         }
         render();
         schedulePollIfActive();
       } catch (_err) {
         clearPoll();
       }
-    }, 900);
+    }, 600);
   }
 
-  async function loadActiveRun(runId) {
+  async function loadActiveRun(runId, { preserveAgentCompare = false } = {}) {
+    const gen = ++state.runReqGen;
     if (!runId) {
+      state.activeRunId = "";
       state.activeRun = null;
-      state.eventsPage = null;
+      invalidateRunDependentState();
       return;
     }
+    const switchingRun = state.activeRunId !== runId;
     state.activeRunId = runId;
     localStorage.setItem("tokenx_sim_run_id", runId);
-    state.activeRun = await api.getSimRun(runId);
-    state.eventsPage = await api.getSimEvents(runId, {
-      stream: state.eventsStream,
-      offset: state.eventsOffset,
-      limit: state.eventsLimit,
-    });
-    const agents = (state.activeRun.summary && state.activeRun.summary.agents) || [];
+    if (switchingRun || !preserveAgentCompare) {
+      invalidateRunDependentState();
+    }
+
+    const [runData, evData] = await Promise.all([
+      api.getSimRun(runId),
+      api.getSimEvents(runId, {
+        stream: state.eventsStream,
+        offset: state.eventsOffset,
+        limit: state.eventsLimit,
+      }),
+    ]);
+
+    // Guard against stale / out-of-order run fetch
+    if (gen !== state.runReqGen || state.activeRunId !== runId) {
+      return;
+    }
+    state.activeRun = runData;
+    state.eventsPage = evData;
+
+    const agents = (runData.summary && runData.summary.agents) || [];
     if (agents.length && !agents.some((a) => a.agent_id === state.selectedAgentId)) {
       state.selectedAgentId = agents[0].agent_id;
+      state.agentDetail = null;
+      state.agentCompare = null;
+    }
+    if (state.agentCompare) {
+      const expectedDigest = runData.meta && runData.meta.input_digest;
+      if (
+        state.agentCompare.run_id !== runId ||
+        state.agentCompare.agent_id !== state.selectedAgentId ||
+        (expectedDigest && state.agentCompare.input_digest && state.agentCompare.input_digest !== expectedDigest)
+      ) {
+        state.agentCompare = null;
+      }
     }
     if (state.subView === "agent" && state.selectedAgentId) {
-      state.agentDetail = await api.getSimAgentDetail(runId, state.selectedAgentId);
+      await loadAgentDetail(runId, state.selectedAgentId);
     }
+  }
+
+  async function loadAgentDetail(runId, agentId) {
+    const gen = ++state.agentReqGen;
+    const expectedDigest = state.activeRun && state.activeRun.meta && state.activeRun.meta.input_digest;
+    const det = await api.getSimAgentDetail(runId, agentId);
+    if (
+      gen !== state.agentReqGen ||
+      state.activeRunId !== runId ||
+      state.selectedAgentId !== agentId ||
+      (expectedDigest && det.input_digest && det.input_digest !== expectedDigest)
+    ) {
+      return;
+    }
+    state.agentDetail = det;
   }
 
   async function loadActiveExperiment(batchId) {
+    const gen = ++state.expReqGen;
     if (!batchId) {
+      state.activeBatchId = "";
       state.activeExperiment = null;
       return;
     }
+    const switching = state.activeBatchId !== batchId;
     state.activeBatchId = batchId;
     localStorage.setItem("tokenx_sim_batch_id", batchId);
-    state.activeExperiment = await api.getSimExperiment(batchId);
-    const summ = state.activeExperiment && state.activeExperiment.summary;
+    if (switching) {
+      state.activeExperiment = null;
+    }
+    const expData = await api.getSimExperiment(batchId);
+    // Guard against out-of-order experiment response
+    if (gen !== state.expReqGen || state.activeBatchId !== batchId) {
+      return;
+    }
+    state.activeExperiment = expData;
+    const summ = expData && expData.summary;
     if (summ) {
       const shocks = summ.shocks || [];
       if (shocks.length && !shocks.includes(state.pairedShock)) {
@@ -131,6 +217,7 @@ export function createSimController({ api, toast }) {
   }
 
   async function load() {
+    clearPoll();
     const [opts, runsResp, expsResp] = await Promise.all([
       state.options ? Promise.resolve(state.options) : api.getSimOptions(),
       api.listSimRuns(),
@@ -164,11 +251,104 @@ export function createSimController({ api, toast }) {
     schedulePollIfActive();
   }
 
+  async function createRun(formOverride = null) {
+    const req = formOverride ? { ...state.form, ...formOverride } : { ...state.form };
+    clearPoll();
+    try {
+      const res = await api.createSimRun(req);
+      const newRunId = res.meta.run_id;
+      // Immediately drop stale run / agent compare / detail state from previous run!
+      invalidateRunDependentState();
+      state.selectedAgentId = "";
+      state.activeRunId = newRunId;
+      localStorage.setItem("tokenx_sim_run_id", newRunId);
+      toast(`已创建仿真 ${newRunId}${req.autoRun ? "（后台运行中）" : "（已暂停）"}`, "ok");
+      const runsResp = await api.listSimRuns();
+      state.runs = runsResp.runs || [];
+      await loadActiveRun(newRunId);
+      render();
+      schedulePollIfActive();
+      return res;
+    } catch (err) {
+      toast(err.message, "err");
+      throw err;
+    }
+  }
+
+  async function selectRun(runId) {
+    if (!runId) return;
+    invalidateRunDependentState();
+    await loadActiveRun(runId);
+    render();
+    schedulePollIfActive();
+  }
+
+  async function selectSubView(subView) {
+    state.subView = subView;
+    if (state.subView === "agent" && state.activeRunId && state.selectedAgentId) {
+      await loadAgentDetail(state.activeRunId, state.selectedAgentId);
+    }
+    render();
+  }
+
+  async function selectAgent(agentId) {
+    state.selectedAgentId = agentId;
+    state.agentCompare = null;
+    state.agentDetail = null;
+    state.compareReqGen += 1;
+    if (state.activeRunId && agentId) {
+      await loadAgentDetail(state.activeRunId, agentId);
+    }
+    render();
+  }
+
+  async function runAgentCompare() {
+    if (!state.activeRunId || !state.selectedAgentId) return null;
+    const reqRunId = state.activeRunId;
+    const reqAgentId = state.selectedAgentId;
+    const reqDigest = state.activeRun && state.activeRun.meta && state.activeRun.meta.input_digest;
+    const gen = ++state.compareReqGen;
+    try {
+      toast(`正在同场景下重跑 ${reqAgentId} 的全策略对照...`, "ok");
+      const cmp = await api.compareSimAgent(reqRunId, reqAgentId);
+      // Strict guard: verify generation + current run_id + current agent_id + current input_digest!
+      const curDigest = state.activeRun && state.activeRun.meta && state.activeRun.meta.input_digest;
+      if (
+        gen !== state.compareReqGen ||
+        state.activeRunId !== reqRunId ||
+        state.selectedAgentId !== reqAgentId ||
+        cmp.run_id !== state.activeRunId ||
+        cmp.agent_id !== state.selectedAgentId ||
+        (reqDigest && cmp.input_digest && cmp.input_digest !== reqDigest) ||
+        (curDigest && cmp.input_digest && cmp.input_digest !== curDigest)
+      ) {
+        return null;
+      }
+      state.agentCompare = cmp;
+      render();
+      return cmp;
+    } catch (err) {
+      if (gen === state.compareReqGen && state.activeRunId === reqRunId) {
+        toast(err.message, "err");
+      }
+      return null;
+    }
+  }
+
+  async function selectExperiment(batchId) {
+    if (!batchId) return;
+    clearPoll();
+    await loadActiveExperiment(batchId);
+    render();
+    schedulePollIfActive();
+  }
+
   function renderToolbar() {
     const opts = state.options || { presets: [], shocks: [], buyer_strategies: [], seller_strategies: [] };
     const f = state.form;
     const run = state.activeRun;
     const runStatus = run ? run.status : "NONE";
+    const isReadonly = runStatus === "LEGACY_READONLY";
 
     return `
       <div class="sim-toolbar">
@@ -204,14 +384,14 @@ export function createSimController({ api, toast }) {
           <button class="btn btn-primary btn-sm" id="sim-btn-create-run">一键运行</button>
           <button class="btn btn-sm" id="sim-btn-create-paused">新建并暂停</button>
         </div>
-        <div class="field" style="min-width:210px;margin-left:auto">
+        <div class="field" style="min-width:220px;margin-left:auto">
           <label>已保存仿真 (${state.runs.length})</label>
           <select id="sim-history-sel">
             <option value="">-- 选择历史运行 --</option>
             ${state.runs
               .map(
                 (r) =>
-                  `<option value="${esc(r.run_id)}" ${state.activeRunId === r.run_id ? "selected" : ""}>${esc(r.run_id)} [${esc(r.buyer_strategy)}+${esc(r.seller_strategy)} · ${esc(r.status)}]</option>`
+                  `<option value="${esc(r.run_id)}" ${state.activeRunId === r.run_id ? "selected" : ""}>${esc(r.run_id)} [${esc(r.buyer_strategy)}+${esc(r.seller_strategy)} · ${esc(r.engine_version || "旧版v0.3")} · ${esc(r.status)}]</option>`
               )
               .join("")}
           </select>
@@ -222,16 +402,17 @@ export function createSimController({ api, toast }) {
         <button class="btn btn-sm ${state.subView === "replay" ? "btn-primary" : ""}" data-sim-sub="replay">1. 市场回放</button>
         <button class="btn btn-sm ${state.subView === "agent" ? "btn-primary" : ""}" data-sim-sub="agent">2. 个人决策</button>
         <button class="btn btn-sm ${state.subView === "paired" ? "btn-primary" : ""}" data-sim-sub="paired">3. 配对比较与回测</button>
-        <span class="sim-badge-synthetic">模拟数据 · 真实撮合账本</span>
+        <span class="sim-badge-synthetic">模拟数据 · 真实撮合账本 (v0.3.1)</span>
         ${
           run
             ? `
           <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-            <span class="badge ${runStatus === "COMPLETED" ? "badge-pos" : runStatus === "RUNNING" ? "badge-warn" : "badge-weekly"}">${esc(runStatus)}</span>
-            <button class="btn btn-sm" id="sim-btn-step" ${runStatus === "RUNNING" || runStatus === "COMPLETED" ? "disabled" : ""}>单步</button>
-            <button class="btn btn-sm" id="sim-btn-step10" ${runStatus === "RUNNING" || runStatus === "COMPLETED" ? "disabled" : ""}>+10步</button>
-            <button class="btn btn-sm" id="sim-btn-adv30" ${runStatus === "RUNNING" || runStatus === "COMPLETED" ? "disabled" : ""}>快进+30m</button>
-            <button class="btn btn-sm btn-primary" id="sim-btn-runall" ${runStatus === "RUNNING" || runStatus === "COMPLETED" ? "disabled" : ""}>后台跑完</button>
+            <span class="badge ${runStatus === "COMPLETED" ? "badge-pos" : runStatus === "RUNNING" ? "badge-warn" : isReadonly ? "badge-muted" : "badge-weekly"}">${esc(runStatus)}</span>
+            ${run.snapshot_is_live_interim ? `<span class="badge badge-warn">运行中实时快照</span>` : ""}
+            <button class="btn btn-sm" id="sim-btn-step" ${runStatus === "RUNNING" || runStatus === "COMPLETED" || isReadonly ? "disabled" : ""}>单步</button>
+            <button class="btn btn-sm" id="sim-btn-step10" ${runStatus === "RUNNING" || runStatus === "COMPLETED" || isReadonly ? "disabled" : ""}>+10步</button>
+            <button class="btn btn-sm" id="sim-btn-adv30" ${runStatus === "RUNNING" || runStatus === "COMPLETED" || isReadonly ? "disabled" : ""}>快进+30m</button>
+            <button class="btn btn-sm btn-primary" id="sim-btn-runall" ${runStatus === "RUNNING" || runStatus === "COMPLETED" || isReadonly ? "disabled" : ""}>后台跑完</button>
             <button class="btn btn-sm btn-danger" id="sim-btn-pause" ${runStatus !== "RUNNING" ? "disabled" : ""}>暂停</button>
             <a class="btn btn-sm" href="/api/c2c/sim/runs/${encodeURIComponent(state.activeRunId)}/export" target="_blank">导出 JSON</a>
           </div>
@@ -326,17 +507,17 @@ export function createSimController({ api, toast }) {
         <div class="kpi-box">
           <div class="kpi-label">全市场总福利 W (模拟数据)</div>
           <div class="kpi-value mono text-pos">${fmtFen(summ.welfare_fen)}</div>
-          <div class="kpi-sub">任务价值 ${summ.completed_task_value_fen} − 摩擦 ${summ.friction_fen} · 守恒 ${summ.conservation_ok && summ.welfare_identity_ok ? "✓" : "✗"}</div>
+          <div class="kpi-sub">任务价值 ${summ.completed_task_value_fen} − 摩擦 ${summ.friction_fen} · 守恒 ${summ.conservation_ok && summ.welfare_identity_ok ? "✓" : "✗"} · 提前违规 ${summ.early_entry_violation_count ?? 0}</div>
         </div>
         <div class="kpi-box">
           <div class="kpi-label">成交 / 锁定 / 交割成功率</div>
-          <div class="kpi-value mono">${mm.settled_count || 0} / ${mm.locked_count || 0} (${fmtPct((mm.delivery_success_rate || {}).value)})</div>
+          <div class="kpi-value mono">${mm.settled_count || 0} / ${mm.locked_count || 0} (${fmtRateOrReason(mm.delivery_success_rate)})</div>
           <div class="kpi-sub">降价触发 ${mm.markdown_triggered_count || 0} · 买单 ${mm.buy_orders_submitted || 0} / 卖单 ${mm.sell_orders_submitted || 0}</div>
         </div>
         <div class="kpi-box">
           <div class="kpi-label">任务完成与过期浪费 (分合约)</div>
-          <div class="kpi-value mono">${mm.tasks_completed || 0}/${mm.tasks_total || 0} (${fmtPct((mm.task_completion_rate || {}).value)})</div>
-          <div class="kpi-sub">WEEKLY 过期 ${bw.expired_units || 0} bp (${fmtPct((bw.overall_expiry_rate || {}).value)}) · FIXED 过期 ${bf.expired_units || 0} 点</div>
+          <div class="kpi-value mono">${mm.tasks_completed || 0}/${mm.tasks_total || 0} (${fmtRateOrReason(mm.task_completion_rate)})</div>
+          <div class="kpi-sub">WEEKLY 过期 ${bw.expired_units || 0} bp (${fmtRateOrReason(bw.overall_expiry_rate)}) · FIXED 过期 ${bf.expired_units || 0} 点</div>
         </div>
       </div>
 
@@ -344,7 +525,7 @@ export function createSimController({ api, toast }) {
         <div class="panel">
           <div class="panel-header">
             <h3>实时盘口（按到期时刻分组）</h3>
-            <span class="mono text-sec">卖单 ${book.open_asks_count || 0} · 买单 ${book.open_bids_count || 0} · 待交割 ${book.pending_settlements_count || 0}</span>
+            <span class="mono text-sec">买${book.buyers_count || 0}/卖${book.sellers_count || 0} · 卖单 ${book.open_asks_count || 0} · 买单 ${book.open_bids_count || 0} · 待交割 ${book.pending_settlements_count || 0}</span>
           </div>
           <div class="panel-body">
             ${askHtml}
@@ -422,17 +603,25 @@ export function createSimController({ api, toast }) {
     if (!run || !run.summary) {
       return `<div class="panel"><div class="panel-body empty-state">请先创建或选择一轮仿真运行。</div></div>`;
     }
+    const meta = run.meta || {};
     const agents = run.summary.agents || [];
-    const det = state.agentDetail;
+    const det = state.agentDetail && state.agentDetail.run_id === state.activeRunId ? state.agentDetail : null;
     const ag = det && det.agent;
 
-    const cmp = state.agentCompare;
-    const cmpHtml =
-      cmp && cmp.agent_id === state.selectedAgentId
-        ? `
+    // Strictly validate agentCompare matches current run_id + agent_id + input_digest!
+    const cmp =
+      state.agentCompare &&
+      state.agentCompare.run_id === state.activeRunId &&
+      state.agentCompare.agent_id === state.selectedAgentId &&
+      (!meta.input_digest || !state.agentCompare.input_digest || state.agentCompare.input_digest === meta.input_digest)
+        ? state.agentCompare
+        : null;
+
+    const cmpHtml = cmp
+      ? `
       <div class="panel" style="margin-top:10px">
         <div class="panel-header">
-          <h3>同一主体跨策略对照（相同初始世界 seed=${cmp.master_seed}，零状态残留重跑）</h3>
+          <h3>同一主体跨策略对照（run=${esc(cmp.run_id)} · seed=${cmp.master_seed}，零状态残留重跑）</h3>
           <span class="mono text-muted">input_digest=${esc((cmp.input_digest || "").slice(0, 12))}</span>
         </div>
         <div class="panel-body">
@@ -460,7 +649,7 @@ export function createSimController({ api, toast }) {
         </div>
       </div>
     `
-        : "";
+      : "";
 
     const decRows = ((det && det.decisions) || [])
       .slice(0, 60)
@@ -496,7 +685,7 @@ export function createSimController({ api, toast }) {
     return `
       <div class="sim-toolbar">
         <div class="field" style="min-width:260px">
-          <label>选择主体（共 ${agents.length} 人）</label>
+          <label>选择主体（当前 run=${esc(state.activeRunId)} · seed=${esc(meta.master_seed)} · 共 ${agents.length} 人）</label>
           <select id="sim-agent-sel">
             ${agents
               .map(
@@ -575,7 +764,7 @@ export function createSimController({ api, toast }) {
             ${state.experiments
               .map(
                 (e) =>
-                  `<option value="${esc(e.batch_id)}" ${state.activeBatchId === e.batch_id ? "selected" : ""}>${esc(e.batch_id)} [${esc(e.mode || "?")} · ${esc(e.preset || "?")} · ${esc(e.status || "COMPLETED")}]</option>`
+                  `<option value="${esc(e.batch_id)}" ${state.activeBatchId === e.batch_id ? "selected" : ""}>${esc(e.batch_id)} [${esc(e.engine_version || "旧版v0.3")} · ${esc(e.mode || "?")} · ${esc(e.preset || "?")} · ${esc(e.status || "COMPLETED")}]</option>`
               )
               .join("")}
           </select>
@@ -593,12 +782,16 @@ export function createSimController({ api, toast }) {
     `;
 
     if (!exp) {
-      return `${headerBar}<div class="panel"><div class="panel-body empty-state">尚无已选配对回测批次。可点击上方按钮启动快速实验，或运行命令行 <code>make backtest-quick</code> / <code>make backtest</code> 后刷新本页。</div></div>`;
+      return `${headerBar}<div class="panel"><div class="panel-body empty-state">尚无已选配对回测批次。可点击上方按钮启动快速实验，或运行命令行后刷新本页。</div></div>`;
     }
     if (exp.status === "RUNNING" || !summ) {
       const prog = exp.progress || {};
       return `${headerBar}<div class="panel"><div class="panel-body"><div class="alert alert-info">配对回测批次 <strong>${esc(exp.batch_id)}</strong> 正在后台执行（状态：${esc(exp.status)}，已完成 ${prog.completed_count || 0}/${prog.total_jobs || "?"} 轮）... 页面将自动刷新。</div>${exp.error_message ? `<div class="alert alert-err">${esc(exp.error_message)}</div>` : ""}</div></div>`;
     }
+
+    const engineVer = summ.engine_version || (exp.manifest && exp.manifest.engine_version) || "";
+    const isLegacy = !engineVer || engineVer < "0.3.1";
+    const versionLabel = isLegacy ? `旧版报告 (${engineVer || "v0.3.0"})` : `v${engineVer}`;
 
     const shocks = summ.shocks || [];
     const compMap = (summ.paired_comparisons_by_shock || {})[state.pairedShock] || {};
@@ -607,6 +800,11 @@ export function createSimController({ api, toast }) {
     const activePairs = (summ.paired_rows || []).filter(
       (r) => r.shock_name === state.pairedShock && r.comparison === state.pairedComp
     );
+    const isMarketWideComp = state.pairedComp.startsWith("MW_");
+    const underperformLabel = isMarketWideComp ? "总福利低于对照比例" : "相对跑输率 (ΔU<0)";
+    const underperformVal = activeStats
+      ? (activeStats.underperform_rate ?? activeStats.loss_prob)
+      : null;
 
     const mwMap = (summ.market_wide_by_shock || {})[state.pairedShock] || {};
     const mwRows = Object.entries(mwMap)
@@ -616,11 +814,11 @@ export function createSimController({ api, toast }) {
         <td class="mono"><strong>${esc(combo)}</strong></td>
         <td class="num-col mono">${s.mean_welfare_fen.toFixed(1)}</td>
         <td class="num-col mono ${(s.delta_welfare_vs_no_trade_fen || 0) >= 0 ? "text-pos" : "text-neg"}">${fmtSignedFen(s.delta_welfare_vs_no_trade_fen || 0)}</td>
-        <td class="num-col mono">${s.mean_weekly_welfare_fen.toFixed(1)} / ${s.mean_fixed_welfare_fen.toFixed(1)}</td>
+        <td class="num-col mono">${s.mean_buyer_utility_fen !== undefined ? `${s.mean_buyer_utility_fen.toFixed(1)} / ${s.mean_seller_utility_fen.toFixed(1)}` : "不可用（旧版）"}</td>
+        <td class="num-col mono">${s.buyer_negative_utility_rate !== undefined ? fmtRateOrReason(s.buyer_negative_utility_rate, isLegacy) : "不可用（旧版）"}</td>
         <td class="num-col mono">${s.mean_tasks_completed.toFixed(1)}/${s.mean_tasks_total.toFixed(1)}</td>
-        <td class="num-col mono">${s.mean_settled_count.toFixed(2)} (${fmtPct(s.mean_delivery_success_rate)})</td>
-        <td class="num-col mono">${fmtPct(s.mean_weekly_expiry_rate)} / ${fmtPct(s.mean_weekly_purchased_utilization)}</td>
-        <td class="num-col mono">${fmtPct(s.mean_fixed_expiry_rate)}</td>
+        <td class="num-col mono">${s.mean_settled_count.toFixed(2)} (${fmtPct(s.mean_delivery_success_rate, "null")})</td>
+        <td class="num-col mono">${fmtPct(s.mean_weekly_expiry_rate)} / ${fmtPct(s.mean_weekly_purchased_utilization, "null")}</td>
       </tr>
     `
       )
@@ -638,7 +836,8 @@ export function createSimController({ api, toast }) {
         <td class="num-col mono">${s.mean_tasks_completed.toFixed(2)}/${s.mean_tasks_total.toFixed(2)}</td>
         <td class="num-col mono">${s.mean_expired_units.toFixed(1)} bp</td>
         <td class="num-col mono">${fmtPct(s.settled_buy_rate)}</td>
-        <td class="num-col mono">${s.mean_time_weighted_frozen_fen.toFixed(1)}</td>
+        <td class="num-col mono">${fmtRateOrReason(s.abs_negative_utility_rate, isLegacy)}</td>
+        <td class="num-col mono">${fmtRateOrReason(s.settled_negative_utility_rate, isLegacy)}</td>
       </tr>
     `
       )
@@ -656,6 +855,7 @@ export function createSimController({ api, toast }) {
         <td class="num-col mono">${s.mean_tasks_completed.toFixed(2)}</td>
         <td class="num-col mono">${s.mean_expired_units.toFixed(1)} bp</td>
         <td class="num-col mono">${fmtPct(s.settled_sell_rate)}</td>
+        <td class="num-col mono">${fmtRateOrReason(s.abs_negative_utility_rate, isLegacy)}</td>
       </tr>
     `
       )
@@ -664,11 +864,13 @@ export function createSimController({ api, toast }) {
     return `
       ${headerBar}
 
+      ${isLegacy ? `<div class="alert alert-err">提示：当前选中批次为 <strong>${esc(versionLabel)}</strong> 历史产物，部分 v0.3.1 新增指标（如买/卖人均分布、绝对负效用率与成交条件下负效用率）标注为「不可用」，不会按零填充。</div>` : ""}
+
       <div class="kpi-grid" style="margin-bottom:10px">
         <div class="kpi-box">
-          <div class="kpi-label">批次与模式标识</div>
+          <div class="kpi-label">批次与版本标识</div>
           <div class="kpi-value mono">${esc(summ.batch_id)}</div>
-          <div class="kpi-sub">${summ.is_quick_mode ? "⚠ 快速验收模式(开发种子)" : `正式模式 (${esc(summ.mode)})`} · preset=${esc(summ.preset)} · 模拟数据</div>
+          <div class="kpi-sub">${esc(versionLabel)} · ${summ.is_quick_mode ? "⚠ 快速模式(开发种子)" : `正式模式 (${esc(summ.mode)})`} · preset=${esc(summ.preset)} · 模拟数据</div>
         </div>
         <div class="kpi-box">
           <div class="kpi-label">样本规模与完成轮次</div>
@@ -681,8 +883,8 @@ export function createSimController({ api, toast }) {
           <div class="kpi-sub">${activeStats ? `95%CI [${activeStats.ci95_low}, ${activeStats.ci95_high}] · 胜/平/负 ${activeStats.win_count}/${activeStats.tie_count}/${activeStats.loss_count}` : "请选择对比项"}</div>
         </div>
         <div class="kpi-box">
-          <div class="kpi-label">亏损概率 / 最差样本</div>
-          <div class="kpi-value mono">${activeStats ? fmtPct(activeStats.loss_prob) : "—"}</div>
+          <div class="kpi-label">${esc(underperformLabel)} / 最差样本</div>
+          <div class="kpi-value mono">${activeStats ? fmtPct(underperformVal) : "—"}</div>
           <div class="kpi-sub">${activeStats && activeStats.worst_sample ? `seed=${activeStats.worst_sample.master_seed} (${activeStats.worst_sample.agent_id}): ${fmtSignedFen(activeStats.worst_sample.diff_fen)}` : "—"}</div>
         </div>
       </div>
@@ -711,10 +913,10 @@ export function createSimController({ api, toast }) {
         sbRows
           ? `
         <div class="panel" style="margin-bottom:10px">
-          <div class="panel-header"><h3>实验一：单买方替换指标（${esc(state.pairedShock)}，背景 B2/S2）</h3><span class="text-muted">单位：整数分 / bp</span></div>
+          <div class="panel-header"><h3>实验一：单买方替换指标（${esc(state.pairedShock)}，背景 B2/S2）</h3><span class="text-muted">单位：整数分 / bp · 严格区分三类分母</span></div>
           <div class="panel-body">
             <table class="data-table">
-              <thead><tr><th>策略</th><th class="num-col">样本数</th><th class="num-col">均值净效用(分)</th><th class="num-col">现金变化(分)</th><th class="num-col">任务完成</th><th class="num-col">过期(bp)</th><th class="num-col">成交率</th><th class="num-col">加权冻结(分)</th></tr></thead>
+              <thead><tr><th>策略</th><th class="num-col">样本数</th><th class="num-col">均值净效用(分)</th><th class="num-col">现金变化(分)</th><th class="num-col">任务完成</th><th class="num-col">含未成交人均过期</th><th class="num-col">成交率</th><th class="num-col">绝对负效用率(U&lt;0)</th><th class="num-col">成交条件下负效用率</th></tr></thead>
               <tbody>${sbRows}</tbody>
             </table>
           </div>
@@ -730,7 +932,7 @@ export function createSimController({ api, toast }) {
           <div class="panel-header"><h3>实验一：单卖方替换指标（${esc(state.pairedShock)}，背景 B2/S2）</h3><span class="text-muted">单位：整数分 / bp</span></div>
           <div class="panel-body">
             <table class="data-table">
-              <thead><tr><th>策略</th><th class="num-col">样本数</th><th class="num-col">均值净效用(分)</th><th class="num-col">现金变化(分)</th><th class="num-col">自用任务</th><th class="num-col">过期(bp)</th><th class="num-col">卖出率</th></tr></thead>
+              <thead><tr><th>策略</th><th class="num-col">样本数</th><th class="num-col">均值净效用(分)</th><th class="num-col">现金变化(分)</th><th class="num-col">自用任务</th><th class="num-col">人均过期(bp)</th><th class="num-col">卖出率</th><th class="num-col">绝对负效用率(U&lt;0)</th></tr></thead>
               <tbody>${ssRows}</tbody>
             </table>
           </div>
@@ -743,10 +945,10 @@ export function createSimController({ api, toast }) {
         mwRows
           ? `
         <div class="panel" style="margin-bottom:10px">
-          <div class="panel-header"><h3>实验二：全市场策略替换与福利分解（${esc(state.pairedShock)}）</h3><span class="text-muted">WEEKLY(bp) 与 FIXED(点) 分列</span></div>
+          <div class="panel-header"><h3>实验二：全市场策略替换与双侧福利分解（${esc(state.pairedShock)}）</h3><span class="text-muted">同批运行内统计 12 买方 / 12 卖方人均，不与单主体替换混淆</span></div>
           <div class="panel-body">
             <table class="data-table">
-              <thead><tr><th>策略组合</th><th class="num-col">总福利 W(分)</th><th class="num-col">ΔW vs 无交易</th><th class="num-col">WEEKLY / FIXED 福利</th><th class="num-col">任务完成</th><th class="num-col">成交(履约率)</th><th class="num-col">WEEKLY 过期/使用率</th><th class="num-col">FIXED 过期率</th></tr></thead>
+              <thead><tr><th>策略组合</th><th class="num-col">总福利 W(分)</th><th class="num-col">ΔW vs 无交易</th><th class="num-col">买方/卖方人均(分)</th><th class="num-col">买方负效用占比</th><th class="num-col">任务完成</th><th class="num-col">成交(履约率)</th><th class="num-col">WEEKLY 过期/已购使用率</th></tr></thead>
               <tbody>${mwRows}</tbody>
             </table>
           </div>
@@ -790,38 +992,23 @@ export function createSimController({ api, toast }) {
       if (ss) state.form.sellerStrategy = ss.value;
     };
 
-    const onCreate = async (autoRun) => {
+    document.getElementById("sim-btn-create-run")?.addEventListener("click", () => {
       syncForm();
-      try {
-        const res = await api.createSimRun({ ...state.form, autoRun });
-        toast(`已创建仿真 ${res.meta.run_id}${autoRun ? "（后台运行中）" : "（已暂停）"}`, "ok");
-        state.activeRunId = res.meta.run_id;
-        state.eventsOffset = 0;
-        await load();
-      } catch (err) {
-        toast(err.message, "err");
-      }
-    };
+      createRun({ ...state.form, autoRun: true }).catch(() => {});
+    });
+    document.getElementById("sim-btn-create-paused")?.addEventListener("click", () => {
+      syncForm();
+      createRun({ ...state.form, autoRun: false }).catch(() => {});
+    });
 
-    document.getElementById("sim-btn-create-run")?.addEventListener("click", () => onCreate(true));
-    document.getElementById("sim-btn-create-paused")?.addEventListener("click", () => onCreate(false));
-
-    document.getElementById("sim-history-sel")?.addEventListener("change", async (e) => {
+    document.getElementById("sim-history-sel")?.addEventListener("change", (e) => {
       if (!e.target.value) return;
-      state.eventsOffset = 0;
-      state.agentCompare = null;
-      await loadActiveRun(e.target.value);
-      render();
-      schedulePollIfActive();
+      selectRun(e.target.value).catch((err) => toast(err.message, "err"));
     });
 
     container.querySelectorAll("[data-sim-sub]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        state.subView = btn.dataset.simSub;
-        if (state.subView === "agent" && state.activeRunId && state.selectedAgentId) {
-          state.agentDetail = await api.getSimAgentDetail(state.activeRunId, state.selectedAgentId);
-        }
-        render();
+      btn.addEventListener("click", () => {
+        selectSubView(btn.dataset.simSub).catch((err) => toast(err.message, "err"));
       });
     });
 
@@ -858,7 +1045,7 @@ export function createSimController({ api, toast }) {
     document.getElementById("sim-btn-runall")?.addEventListener("click", async () => {
       try {
         await api.runSimAll(state.activeRunId);
-        await loadActiveRun(state.activeRunId);
+        await loadActiveRun(state.activeRunId, { preserveAgentCompare: true });
         render();
         schedulePollIfActive();
       } catch (err) {
@@ -878,70 +1065,67 @@ export function createSimController({ api, toast }) {
 
     container.querySelectorAll("[data-jump-agent]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        state.selectedAgentId = btn.dataset.jumpAgent;
         state.subView = "agent";
-        state.agentCompare = null;
-        state.agentDetail = await api.getSimAgentDetail(state.activeRunId, state.selectedAgentId);
-        render();
+        await selectAgent(btn.dataset.jumpAgent);
       });
     });
 
     container.querySelectorAll("[data-sim-stream]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const reqRunId = state.activeRunId;
+        const gen = ++state.eventsReqGen;
         state.eventsStream = btn.dataset.simStream;
         state.eventsOffset = 0;
-        state.eventsPage = await api.getSimEvents(state.activeRunId, {
+        const page = await api.getSimEvents(reqRunId, {
           stream: state.eventsStream,
           offset: state.eventsOffset,
           limit: state.eventsLimit,
         });
+        if (gen !== state.eventsReqGen || state.activeRunId !== reqRunId) return;
+        state.eventsPage = page;
         render();
       });
     });
 
     document.getElementById("sim-ev-prev")?.addEventListener("click", async () => {
+      const reqRunId = state.activeRunId;
+      const gen = ++state.eventsReqGen;
       state.eventsOffset = Math.max(0, state.eventsOffset - state.eventsLimit);
-      state.eventsPage = await api.getSimEvents(state.activeRunId, {
+      const page = await api.getSimEvents(reqRunId, {
         stream: state.eventsStream,
         offset: state.eventsOffset,
         limit: state.eventsLimit,
       });
+      if (gen !== state.eventsReqGen || state.activeRunId !== reqRunId) return;
+      state.eventsPage = page;
       render();
     });
 
     document.getElementById("sim-ev-next")?.addEventListener("click", async () => {
+      const reqRunId = state.activeRunId;
+      const gen = ++state.eventsReqGen;
       state.eventsOffset += state.eventsLimit;
-      state.eventsPage = await api.getSimEvents(state.activeRunId, {
+      const page = await api.getSimEvents(reqRunId, {
         stream: state.eventsStream,
         offset: state.eventsOffset,
         limit: state.eventsLimit,
       });
+      if (gen !== state.eventsReqGen || state.activeRunId !== reqRunId) return;
+      state.eventsPage = page;
       render();
     });
 
-    document.getElementById("sim-agent-sel")?.addEventListener("change", async (e) => {
-      state.selectedAgentId = e.target.value;
-      state.agentCompare = null;
-      state.agentDetail = await api.getSimAgentDetail(state.activeRunId, state.selectedAgentId);
-      render();
+    document.getElementById("sim-agent-sel")?.addEventListener("change", (e) => {
+      selectAgent(e.target.value).catch((err) => toast(err.message, "err"));
     });
 
-    document.getElementById("sim-btn-compare-agent")?.addEventListener("click", async () => {
-      if (!state.activeRunId || !state.selectedAgentId) return;
-      try {
-        toast(`正在同场景下重跑 ${state.selectedAgentId} 的全策略对照...`, "ok");
-        state.agentCompare = await api.compareSimAgent(state.activeRunId, state.selectedAgentId);
-        render();
-      } catch (err) {
-        toast(err.message, "err");
-      }
+    document.getElementById("sim-btn-compare-agent")?.addEventListener("click", () => {
+      runAgentCompare();
     });
 
-    document.getElementById("sim-exp-sel")?.addEventListener("change", async (e) => {
+    document.getElementById("sim-exp-sel")?.addEventListener("change", (e) => {
       if (!e.target.value) return;
-      await loadActiveExperiment(e.target.value);
-      render();
-      schedulePollIfActive();
+      selectExperiment(e.target.value).catch((err) => toast(err.message, "err"));
     });
 
     document.getElementById("sim-btn-run-quick-exp")?.addEventListener("click", async () => {
@@ -971,5 +1155,23 @@ export function createSimController({ api, toast }) {
     });
   }
 
-  return { load, clearPoll };
+  return {
+    load,
+    clearPoll,
+    createRun,
+    selectRun,
+    selectSubView,
+    selectAgent,
+    runAgentCompare,
+    selectExperiment,
+    _debugState: () => ({
+      subView: state.subView,
+      activeRunId: state.activeRunId,
+      selectedAgentId: state.selectedAgentId,
+      agentDetail: state.agentDetail,
+      agentCompare: state.agentCompare,
+      activeBatchId: state.activeBatchId,
+      activeExperiment: state.activeExperiment,
+    }),
+  };
 }

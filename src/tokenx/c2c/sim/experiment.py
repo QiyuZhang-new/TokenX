@@ -1,24 +1,30 @@
-"""Paired backtest runner, fixed-seed bootstrap inference, checkpoint/resume, and artifact export."""
+"""Paired backtest runner, fixed-seed bootstrap inference, code-fingerprinted checkpoint/resume, and full audit export."""
 
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
-import subprocess
 import tempfile
 import time
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from tokenx.c2c.sim.engine import SimulationEngine
-from tokenx.c2c.sim.rng import canonical_sha256, derive_seed, substream
-from tokenx.c2c.sim.scenario import (
-    load_scenarios_config,
-    load_strategy_params,
+from tokenx.c2c.sim.rng import (
+    ENGINE_VERSION,
+    atomic_write_text,
+    canonical_sha256,
+    compute_code_fingerprint,
+    derive_seed,
+    get_git_status_info,
+    substream,
 )
+from tokenx.c2c.sim.scenario import load_scenarios_config, load_strategy_params
 from tokenx.c2c.sim.strategies import build_strategy
 from tokenx.c2c.sim.workload import generate_world_blueprint
 
@@ -31,6 +37,12 @@ MARKET_WIDE_ARMS: tuple[tuple[str, str, str], ...] = (
     ("MW_B3_S2", "B3", "S2"),
     ("MW_B3_S3", "B3", "S3"),
 )
+
+
+def _safe_ratio(num: int | float, den: int | float, zero_reason: str) -> dict[str, Any]:
+    if den == 0:
+        return {"value": None, "numerator": num, "denominator": den, "null_reason": zero_reason}
+    return {"value": round(float(num) / float(den), 6), "numerator": num, "denominator": den, "null_reason": None}
 
 
 @dataclass(frozen=True)
@@ -52,15 +64,7 @@ class RunJob:
 
 
 def get_code_version() -> str:
-    try:
-        out = subprocess.check_output(
-            ["git", "rev-parse", "--short=12", "HEAD"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-        return out or "unknown"
-    except Exception:
-        return "unknown"
+    return str(get_git_status_info()["git_head"])
 
 
 def select_target_agents(preset: str, master_seed: int, scenarios_cfg: dict[str, Any] | None = None) -> tuple[str, str]:
@@ -97,8 +101,9 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
         out_dir = Path(job.artifact_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         db_path = out_dir / "sim.db"
-        if db_path.exists():
-            db_path.unlink()
+        for p_clean in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            if p_clean.exists():
+                p_clean.unlink()
         eng = SimulationEngine(
             db_path=db_path,
             blueprint=bp,
@@ -109,10 +114,11 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
         try:
             summary = eng.run_to_end()
             eng.export_jsonl_logs(out_dir)
-            # Save input manifest without private machine paths
-            (out_dir / "input_manifest.json").write_text(
+            atomic_write_text(
+                out_dir / "input_manifest.json",
                 json.dumps(
                     {
+                        "engine_version": ENGINE_VERSION,
                         "run_key": job.run_key,
                         "preset": bp.preset,
                         "shock_name": bp.shock_name,
@@ -130,7 +136,6 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
                     ensure_ascii=False,
                     indent=2,
                 ),
-                encoding="utf-8",
             )
         finally:
             eng.close()
@@ -149,8 +154,8 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
                 eng.close()
 
     elapsed_s = round(time.perf_counter() - t0, 4)
-    # Strip verbose conservation dict & timeline when not keeping artifacts to keep memory/checkpoint small
     return {
+        "engine_version": ENGINE_VERSION,
         "run_key": job.run_key,
         "experiment": job.experiment,
         "shock_name": job.shock_name,
@@ -170,11 +175,15 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
         "friction_fen": summary["friction_fen"],
         "welfare_identity_ok": summary["welfare_identity_ok"],
         "conservation_ok": summary["conservation_ok"],
+        "early_entry_violation_count": summary["early_entry_violation_count"],
+        "terminal_drain": summary["terminal_drain"],
+        "by_side": summary["by_side"],
         "market_metrics": summary["market_metrics"],
         "by_contract": summary["by_contract"],
         "agents": summary["agents"],
+        "trades": summary["trades"],
         "trades_count": len(summary["trades"]),
-        "trades_sample": summary["trades"][:25] if job.keep_artifacts else [],
+        "markdown_events": summary["markdown_events"],
         "timeline": summary["timeline"] if job.keep_artifacts else [],
         "elapsed_s": elapsed_s,
         "has_saved_artifacts": bool(job.keep_artifacts and job.artifact_dir),
@@ -192,6 +201,7 @@ def paired_bootstrap_summary(
     metric_key: str = "diff_fen",
     n_resamples: int = 2000,
     bootstrap_seed: int = 20261231,
+    rate_label: str = "相对跑输率 (ΔU<0)",
 ) -> dict[str, Any]:
     """Fixed-seed paired bootstrap resampling over independent `seed` units (NEVER orders/agents!)."""
     n = len(pairs)
@@ -204,7 +214,10 @@ def paired_bootstrap_summary(
             "tie_count": 0,
             "loss_count": 0,
             "win_rate": None,
+            "tie_rate": None,
+            "underperform_rate": None,
             "loss_prob": None,
+            "rate_label": rate_label,
             "p10": None,
             "worst_sample": None,
             "best_sample": None,
@@ -255,6 +268,7 @@ def paired_bootstrap_summary(
     else:
         note = f"95% 配对自助法置信区间 [{ci_lo}, {ci_hi}] 分严格小于零（模拟数据，不得外推为真实收益保证）。"
 
+    underperform = round(losses / n, 4)
     return {
         "n_seeds": n,
         "mean": round(mean_v, 2),
@@ -264,7 +278,9 @@ def paired_bootstrap_summary(
         "loss_count": losses,
         "win_rate": round(wins / n, 4),
         "tie_rate": round(ties / n, 4),
-        "loss_prob": round(losses / n, 4),
+        "underperform_rate": underperform,
+        "loss_prob": underperform,  # legacy alias: explicitly means relative underperform rate (ΔU < 0)
+        "rate_label": rate_label,
         "p10": p10_v,
         "worst_sample": {
             "master_seed": worst_row["master_seed"],
@@ -353,7 +369,7 @@ def build_experiment_jobs(
 
             is_rep = (seed == sample_seed and shock == sample_shock)
 
-            # Reference world B2+S2 (used by single_buyer, single_seller, market_wide, primary)
+            # Reference world B2+S2 (shared across single_buyer, single_seller, market_wide, primary)
             add_job("REF_B2_S2", "reference", "B2", "S2", rep_sample=is_rep)
 
             if "primary" in experiments:
@@ -397,7 +413,7 @@ def run_backtest_batch(
     scenarios_cfg: dict[str, Any] | None = None,
     strategy_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run a checkpointed paired backtest batch and emit all required CSV/JSON/Markdown artifacts."""
+    """Run a code-fingerprinted, atomically checkpointed paired backtest batch with strict integrity guards."""
     from tokenx.c2c.sim.report import render_backtest_markdown
 
     t_start = time.perf_counter()
@@ -416,16 +432,33 @@ def run_backtest_batch(
     if experiments is None:
         if mode == "primary":
             experiments = ["primary"]
-        elif mode == "quick":
-            experiments = ["single_buyer", "single_seller", "market_wide"]
         else:
             experiments = ["single_buyer", "single_seller", "market_wide"]
+
+    # Reject duplicate seeds, duplicate shocks, or duplicate experiments (prevents false sample expansion!)
+    if len(seeds) == 0:
+        raise ValueError("seeds 不能为空")
+    if len(set(seeds)) != len(seeds):
+        raise ValueError(f"检测到重复种子（禁止虚假扩张样本）：{seeds}")
+    if len(set(shocks)) != len(shocks):
+        raise ValueError(f"检测到重复冲击场景：{shocks}")
+    if len(set(experiments)) != len(experiments):
+        raise ValueError(f"检测到重复实验组合：{experiments}")
+    for sh in shocks:
+        if sh not in scenarios_cfg["shocks"]:
+            raise ValueError(f"未知冲击场景: {sh}")
+    if preset not in scenarios_cfg["presets"]:
+        raise ValueError(f"未知市场规模预设: {preset}")
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    config_snapshot = {
-        "batch_id": batch_id,
+    code_fingerprint = compute_code_fingerprint()
+    git_info = get_git_status_info()
+
+    # Pure economic config snapshot (excludes batch_id, output path, wall-clock, worker count!)
+    economic_config_payload = {
+        "engine_version": ENGINE_VERSION,
         "mode": mode,
         "preset": preset,
         "shocks": list(shocks),
@@ -438,20 +471,8 @@ def run_backtest_batch(
         "scenarios_config": scenarios_cfg,
         "strategy_params": strategy_params,
     }
-    config_digest = canonical_sha256(config_snapshot)
-
-    progress_file = out_path / "progress.json"
-    results_by_key: dict[str, dict[str, Any]] = {}
-    failed_runs: dict[str, str] = {}
-
-    if resume and progress_file.exists():
-        saved = json.loads(progress_file.read_text(encoding="utf-8"))
-        if saved.get("config_digest") != config_digest:
-            raise ValueError(
-                f"Checkpoint config_digest mismatch on resume: saved={saved.get('config_digest')}, current={config_digest}"
-            )
-        results_by_key = dict(saved.get("completed_runs", {}))
-        failed_runs = dict(saved.get("failed_runs", {}))
+    config_digest = canonical_sha256(economic_config_payload)
+    config_snapshot = {"batch_id": batch_id, **economic_config_payload}
 
     jobs, targets_by_shock_seed = build_experiment_jobs(
         mode=mode,
@@ -463,14 +484,51 @@ def run_backtest_batch(
         out_dir=out_path,
         scenarios_cfg=scenarios_cfg,
     )
+    planned_keys = sorted(j.run_key for j in jobs)
+
+    progress_file = out_path / "progress.json"
+    results_by_key: dict[str, dict[str, Any]] = {}
+    failed_runs: dict[str, str] = {}
+
+    if resume and progress_file.exists():
+        try:
+            saved = json.loads(progress_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"断点检查点 progress.json 损坏，拒绝续跑（旧产物已保留）：{exc}") from exc
+
+        mismatches: list[str] = []
+        if saved.get("engine_version") != ENGINE_VERSION:
+            mismatches.append(f"engine_version: saved={saved.get('engine_version')} != current={ENGINE_VERSION}")
+        if saved.get("code_fingerprint") != code_fingerprint:
+            mismatches.append(f"code_fingerprint: saved={str(saved.get('code_fingerprint'))[:12]} != current={code_fingerprint[:12]}")
+        if saved.get("config_digest") != config_digest:
+            mismatches.append(f"config_digest: saved={str(saved.get('config_digest'))[:12]} != current={config_digest[:12]}")
+        if saved.get("planned_run_keys") != planned_keys:
+            mismatches.append("planned_run_keys 不一致")
+        if mismatches:
+            raise ValueError(
+                f"断点校验失败，禁止混用不同代码或配置的新旧结果（旧产物已保留，请新建批次目录）：{'; '.join(mismatches)}"
+            )
+
+        raw_completed = saved.get("completed_runs")
+        if not isinstance(raw_completed, dict):
+            raise ValueError("progress.json 缺少有效的 completed_runs 字典")
+        # Only keep keys belonging to planned_keys
+        results_by_key = {k: v for k, v in raw_completed.items() if k in set(planned_keys)}
+        failed_runs = dict(saved.get("failed_runs", {}))
+
     pending_jobs = [j for j in jobs if j.run_key not in results_by_key]
 
     def _save_progress() -> None:
-        progress_file.write_text(
+        atomic_write_text(
+            progress_file,
             json.dumps(
                 {
                     "batch_id": batch_id,
+                    "engine_version": ENGINE_VERSION,
+                    "code_fingerprint": code_fingerprint,
                     "config_digest": config_digest,
+                    "planned_run_keys": planned_keys,
                     "total_jobs": len(jobs),
                     "completed_count": len(results_by_key),
                     "failed_count": len(failed_runs),
@@ -479,7 +537,6 @@ def run_backtest_batch(
                 },
                 ensure_ascii=False,
             ),
-            encoding="utf-8",
         )
 
     workers = max(1, min(int(max_workers), len(pending_jobs) or 1))
@@ -513,7 +570,30 @@ def run_backtest_batch(
     else:
         _save_progress()
 
-    # Aggregate results, paired comparisons, bootstrap CIs, and worst/negative cases
+    # Strict key-set, failure, early-entry, and conservation verification
+    planned_set = set(planned_keys)
+    completed_set = set(results_by_key.keys())
+    missing_keys = sorted(planned_set - completed_set)
+    extra_keys = sorted(completed_set - planned_set)
+    early_entry_total = sum(int(r.get("early_entry_violation_count", 0)) for r in results_by_key.values())
+    conservation_failures = sorted(k for k, r in results_by_key.items() if not r.get("conservation_ok"))
+    welfare_failures = sorted(k for k, r in results_by_key.items() if not r.get("welfare_identity_ok"))
+
+    validation_errors: list[str] = []
+    if failed_runs:
+        validation_errors.append(f"存在 {len(failed_runs)} 轮失败仿真")
+    if missing_keys:
+        validation_errors.append(f"存在 {len(missing_keys)} 个计划缺项")
+    if extra_keys:
+        validation_errors.append(f"存在 {len(extra_keys)} 个多余运行键")
+    if early_entry_total > 0:
+        validation_errors.append(f"检测到 {early_entry_total} 次早于入场时间的交易违规")
+    if conservation_failures:
+        validation_errors.append(f"守恒核验失败: {conservation_failures[:5]}")
+    if welfare_failures:
+        validation_errors.append(f"福利恒等式失败: {welfare_failures[:5]}")
+    validation_ok = len(validation_errors) == 0
+
     summary = _aggregate_batch_results(
         batch_id=batch_id,
         mode=mode,
@@ -525,33 +605,40 @@ def run_backtest_batch(
         targets_by_shock_seed=targets_by_shock_seed,
         results_by_key=results_by_key,
         failed_runs=failed_runs,
+        missing_keys=missing_keys,
+        early_entry_violation_total=early_entry_total,
+        validation_ok=validation_ok,
+        validation_errors=validation_errors,
         bootstrap_resamples=bootstrap_resamples,
         config_digest=config_digest,
+        code_fingerprint=code_fingerprint,
+        git_info=git_info,
         elapsed_total_s=round(time.perf_counter() - t_start, 3),
         scenarios_cfg=scenarios_cfg,
         strategy_params=strategy_params,
     )
 
-    # Write all required artifacts cleanly (NO private machine paths!)
-    (out_path / "config_snapshot.json").write_text(
-        json.dumps(config_snapshot, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    (out_path / "summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    # Atomic writes for all batch artifacts (ZERO partial files, ZERO machine paths!)
+    atomic_write_text(out_path / "config_snapshot.json", json.dumps(config_snapshot, ensure_ascii=False, indent=2))
+    atomic_write_text(out_path / "summary.json", json.dumps(summary, ensure_ascii=False, indent=2))
 
     _write_runs_csv(out_path / "runs.csv", jobs, results_by_key)
     _write_agents_csv(out_path / "agents.csv", jobs, results_by_key)
+    _write_trades_csv(out_path / "trades.csv", jobs, results_by_key)
+    _write_markdown_events_csv(out_path / "markdown_events.csv", jobs, results_by_key)
     _write_paired_diffs_csv(out_path / "paired_diffs.csv", summary["paired_rows"])
 
     report_md = render_backtest_markdown(summary)
-    (out_path / "report.md").write_text(report_md, encoding="utf-8")
+    atomic_write_text(out_path / "report.md", report_md)
 
     manifest = {
         "synthetic_data": True,
+        "engine_version": ENGINE_VERSION,
         "batch_id": batch_id,
         "mode": mode,
-        "code_version": get_code_version(),
+        "code_version": git_info["git_head"],
+        "git_dirty": git_info["git_dirty"],
+        "code_fingerprint": code_fingerprint,
         "scenario_version": scenarios_cfg.get("config_version", "sim-scenarios-v1.0"),
         "strategy_params_version": strategy_params.get("params_version", "strategy-params-v1.0-frozen"),
         "config_digest": config_digest,
@@ -563,6 +650,10 @@ def run_backtest_batch(
         "total_jobs": len(jobs),
         "completed_jobs": len(results_by_key),
         "failed_jobs": len(failed_runs),
+        "missing_jobs": len(missing_keys),
+        "early_entry_violation_total": early_entry_total,
+        "validation_ok": validation_ok,
+        "validation_errors": validation_errors,
         "elapsed_total_s": summary["elapsed_total_s"],
         "files": [
             "manifest.json",
@@ -570,16 +661,21 @@ def run_backtest_batch(
             "progress.json",
             "runs.csv",
             "agents.csv",
+            "trades.csv",
+            "markdown_events.csv",
             "paired_diffs.csv",
             "summary.json",
             "report.md",
         ],
         "sample_runs": sorted(j.run_key for j in jobs if j.keep_artifacts and j.run_key in results_by_key),
     }
-    (out_path / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    atomic_write_text(out_path / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     return summary
+
+
+def _term_label(hours: float) -> str:
+    h = int(round(hours))
+    return f"{h}h"
 
 
 def _aggregate_batch_results(
@@ -594,8 +690,14 @@ def _aggregate_batch_results(
     targets_by_shock_seed: dict[tuple[str, int], tuple[str, str]],
     results_by_key: dict[str, dict[str, Any]],
     failed_runs: dict[str, str],
+    missing_keys: list[str],
+    early_entry_violation_total: int,
+    validation_ok: bool,
+    validation_errors: list[str],
     bootstrap_resamples: int,
     config_digest: str,
+    code_fingerprint: str,
+    git_info: dict[str, Any],
     elapsed_total_s: float,
     scenarios_cfg: dict[str, Any],
     strategy_params: dict[str, Any],
@@ -605,6 +707,8 @@ def _aggregate_batch_results(
     single_seller_summary: dict[str, dict[str, Any]] = {}
     market_wide_summary: dict[str, dict[str, Any]] = {}
     comparisons_by_shock: dict[str, dict[str, Any]] = {}
+    markdown_diagnostics_by_shock: dict[str, dict[str, Any]] = {}
+    primary_decomp_rows: list[dict[str, Any]] = []
 
     def get_run(shock: str, seed: int, arm_id: str) -> dict[str, Any] | None:
         return results_by_key.get(f"{shock}__s{seed}__{arm_id}")
@@ -650,24 +754,50 @@ def _aggregate_batch_results(
 
             sb_stats: dict[str, dict[str, Any]] = {}
             for bcode, arm_id in b_arms:
-                rows_a = []
+                rows_a: list[tuple[int, dict[str, Any], list[dict[str, Any]]]] = []
                 for seed in seeds:
                     r = get_run(shock, seed, arm_id)
                     if r is None:
                         continue
                     tb, _ = targets_by_shock_seed[(shock, seed)]
-                    rows_a.append((seed, _agent_row(r, tb)))
+                    ag = _agent_row(r, tb)
+                    my_settled_buys = [
+                        t for t in r.get("trades", []) if t["buyer_user_id"] == tb and t["status"] == "SETTLED"
+                    ]
+                    rows_a.append((seed, ag, my_settled_buys))
                 if rows_a:
+                    n_s = len(rows_a)
+                    all_settled_trades = [t for _, _, trs in rows_a for t in trs]
+                    settled_agents = [a for _, a, _ in rows_a if a["settled_buys"] > 0]
+                    neg_all = sum(1 for _, a, _ in rows_a if a["net_utility_fen"] < 0)
+                    neg_settled = sum(1 for a in settled_agents if a["net_utility_fen"] < 0)
+                    tot_purch_units = sum(int(a["purchased_units"]) for _, a, _ in rows_a)
+                    tot_purch_exp = sum(int(a.get("purchased_expired_units", a["expired_units"])) for _, a, _ in rows_a)
+                    term_counts = Counter(_term_label(t["initial_term_hours"]) for t in all_settled_trades)
+                    short_cnt = int(term_counts.get("3h", 0))
+                    r_vals = [int(t["effective_remaining_s"]) for t in all_settled_trades]
+
                     sb_stats[bcode] = {
-                        "n_seeds": len(rows_a),
-                        "mean_net_utility_fen": round(sum(a["net_utility_fen"] for _, a in rows_a) / len(rows_a), 2),
-                        "mean_cash_delta_fen": round(sum(a["cash_delta_fen"] for _, a in rows_a) / len(rows_a), 2),
-                        "mean_completed_task_value_fen": round(sum(a["completed_task_value_fen"] for _, a in rows_a) / len(rows_a), 2),
-                        "mean_tasks_completed": round(sum(a["tasks_completed"] for _, a in rows_a) / len(rows_a), 2),
-                        "mean_tasks_total": round(sum(a["tasks_total"] for _, a in rows_a) / len(rows_a), 2),
-                        "mean_expired_units": round(sum(a["expired_units"] for _, a in rows_a) / len(rows_a), 2),
-                        "mean_time_weighted_frozen_fen": round(sum(a["time_weighted_frozen_fen"] for _, a in rows_a) / len(rows_a), 2),
-                        "settled_buy_rate": round(sum(1 for _, a in rows_a if a["settled_buys"] > 0) / len(rows_a), 4),
+                        "n_seeds": n_s,
+                        "mean_net_utility_fen": round(sum(a["net_utility_fen"] for _, a, _ in rows_a) / n_s, 2),
+                        "mean_cash_delta_fen": round(sum(a["cash_delta_fen"] for _, a, _ in rows_a) / n_s, 2),
+                        "mean_completed_task_value_fen": round(sum(a["completed_task_value_fen"] for _, a, _ in rows_a) / n_s, 2),
+                        "mean_friction_fen": round(sum(a["friction_fen"] for _, a, _ in rows_a) / n_s, 2),
+                        "mean_tasks_completed": round(sum(a["tasks_completed"] for _, a, _ in rows_a) / n_s, 2),
+                        "mean_tasks_total": round(sum(a["tasks_total"] for _, a, _ in rows_a) / n_s, 2),
+                        # Explicitly separate all-sample mean expiry vs purchased expiry ratio!
+                        "mean_expired_units": round(sum(a["expired_units"] for _, a, _ in rows_a) / n_s, 2),
+                        "purchased_expiry_rate": _safe_ratio(tot_purch_exp, tot_purch_units, "无实际买入量"),
+                        "mean_time_weighted_frozen_fen": round(sum(a["time_weighted_frozen_fen"] for _, a, _ in rows_a) / n_s, 2),
+                        "settled_buy_agent_count": len(settled_agents),
+                        "settled_buy_rate": round(len(settled_agents) / n_s, 4),
+                        "settled_buy_trade_count": len(all_settled_trades),
+                        "initial_term_counts": {k: int(term_counts.get(k, 0)) for k in ("3h", "5h", "9h")},
+                        "short_package_buy_rate": _safe_ratio(short_cnt, len(all_settled_trades), "无成功买入成交"),
+                        "mean_effective_r_s": round(sum(r_vals) / len(r_vals), 1) if r_vals else None,
+                        # Explicit 2 denominators for negative utility: all samples vs settled-only!
+                        "abs_negative_utility_rate": _safe_ratio(neg_all, n_s, "无有效样本"),
+                        "settled_negative_utility_rate": _safe_ratio(neg_settled, len(settled_agents), "无成功成交样本"),
                     }
             single_buyer_summary[shock] = sb_stats
 
@@ -680,16 +810,59 @@ def _aggregate_batch_results(
                 r_b3l0 = get_run(shock, seed, "SB_B3_L0")
                 if r_b2 and r_b1:
                     a2, a1 = _agent_row(r_b2, tb), _agent_row(r_b1, tb)
+                    cash_saving = int(a2["cash_delta_fen"]) - int(a1["cash_delta_fen"])
+                    fric_saving = -(int(a2["friction_fen"]) - int(a1["friction_fen"]))
+                    task_val_delta = int(a2["completed_task_value_fen"]) - int(a1["completed_task_value_fen"])
+                    diff_u = int(a2["net_utility_fen"]) - int(a1["net_utility_fen"])
+                    if cash_saving + fric_saving + task_val_delta != diff_u:
+                        raise AssertionError(f"Primary B2-B1 decomposition mismatch on {shock} seed={seed}")
+
                     add_pair(
-                        "SB_B2_minus_B1", "single_buyer", seed, tb, "B2", "B1",
-                        a2["net_utility_fen"], a1["net_utility_fen"],
+                        "SB_B2_minus_B1",
+                        "single_buyer",
+                        seed,
+                        tb,
+                        "B2",
+                        "B1",
+                        a2["net_utility_fen"],
+                        a1["net_utility_fen"],
                         {
-                            "a_tasks": a2["tasks_completed"], "b_tasks": a1["tasks_completed"],
-                            "a_cash_delta_fen": a2["cash_delta_fen"], "b_cash_delta_fen": a1["cash_delta_fen"],
-                            "a_expired_units": a2["expired_units"], "b_expired_units": a1["expired_units"],
-                            "a_settled": a2["settled_buys"], "b_settled": a1["settled_buys"],
+                            "target_role": a2["role"],
+                            "a_tasks": a2["tasks_completed"],
+                            "b_tasks": a1["tasks_completed"],
+                            "extra_tasks": int(a2["tasks_completed"]) - int(a1["tasks_completed"]),
+                            "a_cash_delta_fen": a2["cash_delta_fen"],
+                            "b_cash_delta_fen": a1["cash_delta_fen"],
+                            "cash_payment_saving_fen": cash_saving,
+                            "friction_saving_fen": fric_saving,
+                            "task_value_delta_fen": task_val_delta,
+                            "a_expired_units": a2["expired_units"],
+                            "b_expired_units": a1["expired_units"],
+                            "a_settled": a2["settled_buys"],
+                            "b_settled": a1["settled_buys"],
                         },
                     )
+                    if shock == "BASE":
+                        t2s = [t for t in r_b2.get("trades", []) if t["buyer_user_id"] == tb and t["status"] == "SETTLED"]
+                        t1s = [t for t in r_b1.get("trades", []) if t["buyer_user_id"] == tb and t["status"] == "SETTLED"]
+                        primary_decomp_rows.append(
+                            {
+                                "master_seed": seed,
+                                "agent_id": tb,
+                                "role": a2["role"],
+                                "b2_utility_fen": int(a2["net_utility_fen"]),
+                                "b1_utility_fen": int(a1["net_utility_fen"]),
+                                "diff_fen": diff_u,
+                                "cash_payment_saving_fen": cash_saving,
+                                "friction_saving_fen": fric_saving,
+                                "task_value_delta_fen": task_val_delta,
+                                "extra_tasks": int(a2["tasks_completed"]) - int(a1["tasks_completed"]),
+                                "b2_settled_buys": len(t2s),
+                                "b1_settled_buys": len(t1s),
+                                "b2_terms_h": [t["initial_term_hours"] for t in t2s],
+                                "b1_terms_h": [t["initial_term_hours"] for t in t1s],
+                            }
+                        )
                 if r_b2 and r_b0:
                     a2, a0 = _agent_row(r_b2, tb), _agent_row(r_b0, tb)
                     add_pair("SB_B2_minus_B0", "single_buyer", seed, tb, "B2", "B0", a2["net_utility_fen"], a0["net_utility_fen"])
@@ -699,8 +872,14 @@ def _aggregate_batch_results(
                 if r_b3 and r_b2:
                     a3, a2 = _agent_row(r_b3, tb), _agent_row(r_b2, tb)
                     add_pair(
-                        "SB_B3_minus_B2", "single_buyer", seed, tb, "B3", "B2",
-                        a3["net_utility_fen"], a2["net_utility_fen"],
+                        "SB_B3_minus_B2",
+                        "single_buyer",
+                        seed,
+                        tb,
+                        "B3",
+                        "B2",
+                        a3["net_utility_fen"],
+                        a2["net_utility_fen"],
                         {"a_tasks": a3["tasks_completed"], "b_tasks": a2["tasks_completed"], "a_settled": a3["settled_buys"], "b_settled": a2["settled_buys"]},
                     )
                 if r_b3 and r_b1:
@@ -716,25 +895,46 @@ def _aggregate_batch_results(
             if include_ablations:
                 s_arms.append(("S2_D60", "SS_S2_D60"))
             ss_stats: dict[str, dict[str, Any]] = {}
+            md_diag: dict[str, Any] = {}
             for scode, arm_id in s_arms:
-                rows_a = []
+                rows_a_s: list[tuple[int, dict[str, Any], list[dict[str, Any]]]] = []
                 for seed in seeds:
                     r = get_run(shock, seed, arm_id)
                     if r is None:
                         continue
                     _, ts = targets_by_shock_seed[(shock, seed)]
-                    rows_a.append((seed, _agent_row(r, ts)))
-                if rows_a:
+                    ag = _agent_row(r, ts)
+                    my_md = [m for m in r.get("markdown_events", []) if m.get("seller_user_id") == ts]
+                    rows_a_s.append((seed, ag, my_md))
+                if rows_a_s:
+                    n_s = len(rows_a_s)
+                    settled_s = [a for _, a, _ in rows_a_s if a["settled_sells"] > 0]
+                    neg_all = sum(1 for _, a, _ in rows_a_s if a["net_utility_fen"] < 0)
+                    neg_settled = sum(1 for a in settled_s if a["net_utility_fen"] < 0)
                     ss_stats[scode] = {
-                        "n_seeds": len(rows_a),
-                        "mean_net_utility_fen": round(sum(a["net_utility_fen"] for _, a in rows_a) / len(rows_a), 2),
-                        "mean_cash_delta_fen": round(sum(a["cash_delta_fen"] for _, a in rows_a) / len(rows_a), 2),
-                        "mean_completed_task_value_fen": round(sum(a["completed_task_value_fen"] for _, a in rows_a) / len(rows_a), 2),
-                        "mean_tasks_completed": round(sum(a["tasks_completed"] for _, a in rows_a) / len(rows_a), 2),
-                        "mean_expired_units": round(sum(a["expired_units"] for _, a in rows_a) / len(rows_a), 2),
-                        "settled_sell_rate": round(sum(1 for _, a in rows_a if a["settled_sells"] > 0) / len(rows_a), 4),
+                        "n_seeds": n_s,
+                        "mean_net_utility_fen": round(sum(a["net_utility_fen"] for _, a, _ in rows_a_s) / n_s, 2),
+                        "mean_cash_delta_fen": round(sum(a["cash_delta_fen"] for _, a, _ in rows_a_s) / n_s, 2),
+                        "mean_completed_task_value_fen": round(sum(a["completed_task_value_fen"] for _, a, _ in rows_a_s) / n_s, 2),
+                        "mean_tasks_completed": round(sum(a["tasks_completed"] for _, a, _ in rows_a_s) / n_s, 2),
+                        "mean_expired_units": round(sum(a["expired_units"] for _, a, _ in rows_a_s) / n_s, 2),
+                        "settled_sell_rate": round(len(settled_s) / n_s, 4),
+                        "abs_negative_utility_rate": _safe_ratio(neg_all, n_s, "无有效样本"),
+                        "settled_negative_utility_rate": _safe_ratio(neg_settled, len(settled_s), "无成功卖出样本"),
                     }
+                    if scode in ("S2", "S2_D60"):
+                        all_md = [m for _, _, mds in rows_a_s for m in mds]
+                        md_diag[scode] = {
+                            "target_markdown_triggered_count": len(all_md),
+                            "matched_immediately_count": sum(1 for m in all_md if m.get("matched_immediately")),
+                            "initial_ask_distribution_fen": dict(sorted(Counter(m.get("original_ask_price_fen") for m in all_md).items())),
+                            "new_price_distribution_fen": dict(sorted(Counter(m.get("new_price_fen") for m in all_md).items())),
+                            "best_bid_at_listing_distribution_fen": dict(sorted(Counter(m.get("best_bid_at_listing_fen") for m in all_md).items(), key=lambda kv: (-1 if kv[0] is None else kv[0]))),
+                            "best_bid_at_trigger_distribution_fen": dict(sorted(Counter(m.get("best_bid_at_trigger_fen") for m in all_md).items(), key=lambda kv: (-1 if kv[0] is None else kv[0]))),
+                            "unmatched_reasons": dict(Counter(m.get("unmatched_reason") for m in all_md if not m.get("matched_immediately"))),
+                        }
             single_seller_summary[shock] = ss_stats
+            markdown_diagnostics_by_shock[shock] = md_diag
 
             for seed in seeds:
                 _, ts = targets_by_shock_seed[(shock, seed)]
@@ -754,43 +954,128 @@ def _aggregate_batch_results(
                     if ra and rb:
                         aa, ab = _agent_row(ra, ts), _agent_row(rb, ts)
                         add_pair(
-                            cid, "single_seller", seed, ts, sa, sb,
-                            aa["net_utility_fen"], ab["net_utility_fen"],
+                            cid,
+                            "single_seller",
+                            seed,
+                            ts,
+                            sa,
+                            sb,
+                            aa["net_utility_fen"],
+                            ab["net_utility_fen"],
                             {"a_cash_delta_fen": aa["cash_delta_fen"], "b_cash_delta_fen": ab["cash_delta_fen"], "a_tasks": aa["tasks_completed"], "b_tasks": ab["tasks_completed"]},
                         )
 
-        # ---- Exp 2: Market-Wide Replacement ----
+        # ---- Exp 2: Market-Wide Replacement (Strict per-run integer buyer+seller==W aggregation!) ----
         if "market_wide" in experiments:
             mw_stats: dict[str, dict[str, Any]] = {}
+            no_trade_by_seed = {seed: get_run(shock, seed, "MW_B0_S0") for seed in seeds}
+
             for mw_arm, mb, ms in MARKET_WIDE_ARMS:
                 lookup_arm = "REF_B2_S2" if mw_arm == "MW_B2_S2" else mw_arm
-                runs = [get_run(shock, seed, lookup_arm) for seed in seeds]
-                runs = [r for r in runs if r is not None]
+                runs = [(seed, get_run(shock, seed, lookup_arm)) for seed in seeds]
+                runs = [(seed, r) for seed, r in runs if r is not None]
                 if not runs:
                     continue
                 n = len(runs)
-                w_util_vals = [r["by_contract"]["WEEKLY"]["purchased_utilization"]["value"] for r in runs if r["by_contract"]["WEEKLY"]["purchased_utilization"]["value"] is not None]
-                f_util_vals = [r["by_contract"]["FIXED"]["purchased_utilization"]["value"] for r in runs if r["by_contract"]["FIXED"]["purchased_utilization"]["value"] is not None]
-                dsr_vals = [r["market_metrics"]["delivery_success_rate"]["value"] for r in runs if r["market_metrics"]["delivery_success_rate"]["value"] is not None]
+
+                # Sum in exact integers per run first, verify buyer_sum + seller_sum == W!
+                buyer_sum_all = 0
+                seller_sum_all = 0
+                buyer_person_runs = 0
+                seller_person_runs = 0
+                buyer_neg_runs = 0
+                seller_neg_runs = 0
+                buyer_settled_person_runs = 0
+                buyer_settled_neg_runs = 0
+                seller_settled_person_runs = 0
+                seller_settled_neg_runs = 0
+                buyer_worse_nt = 0
+                seller_worse_nt = 0
+
+                w_term_counts: Counter[str] = Counter()
+                w_delivered_total = 0
+                w_purch_exp_total = 0
+                f_delivered_total = 0
+                f_purch_exp_total = 0
+
+                for seed, r in runs:
+                    b_sum_r = int(r["by_side"]["BUYER"]["utility_sum_fen"])
+                    s_sum_r = int(r["by_side"]["SELLER"]["utility_sum_fen"])
+                    if b_sum_r + s_sum_r != int(r["welfare_fen"]):
+                        raise AssertionError(f"Market-wide two-sided sum mismatch on {r['run_key']}")
+                    buyer_sum_all += b_sum_r
+                    seller_sum_all += s_sum_r
+                    buyer_person_runs += int(r["by_side"]["BUYER"]["agent_count"])
+                    seller_person_runs += int(r["by_side"]["SELLER"]["agent_count"])
+                    buyer_neg_runs += int(r["by_side"]["BUYER"]["negative_utility_count"])
+                    seller_neg_runs += int(r["by_side"]["SELLER"]["negative_utility_count"])
+                    buyer_settled_person_runs += int(r["by_side"]["BUYER"]["settled_agent_count"])
+                    buyer_settled_neg_runs += int(r["by_side"]["BUYER"]["settled_negative_utility_count"])
+                    seller_settled_person_runs += int(r["by_side"]["SELLER"]["settled_agent_count"])
+                    seller_settled_neg_runs += int(r["by_side"]["SELLER"]["settled_negative_utility_count"])
+
+                    # Compare exact same agent against no-trade baseline B0+S0 in same seed!
+                    r_nt = no_trade_by_seed.get(seed)
+                    if r_nt is not None:
+                        nt_u = {a["agent_id"]: int(a["net_utility_fen"]) for a in r_nt["agents"]}
+                        for a in r["agents"]:
+                            if int(a["net_utility_fen"]) < nt_u.get(a["agent_id"], 0):
+                                if a["side"] == "BUYER":
+                                    buyer_worse_nt += 1
+                                else:
+                                    seller_worse_nt += 1
+
+                    w_delivered_total += int(r["by_contract"]["WEEKLY"]["delivered_units"])
+                    w_purch_exp_total += int(r["by_contract"]["WEEKLY"].get("purchased_expired_units", 0))
+                    f_delivered_total += int(r["by_contract"]["FIXED"]["delivered_units"])
+                    f_purch_exp_total += int(r["by_contract"]["FIXED"].get("purchased_expired_units", 0))
+                    for t in r.get("trades", []):
+                        if t["status"] == "SETTLED" and t["contract_type"] == "WEEKLY":
+                            w_term_counts[_term_label(t["initial_term_hours"])] += 1
+
+                w_util_vals = [r["by_contract"]["WEEKLY"]["purchased_utilization"]["value"] for _, r in runs if r["by_contract"]["WEEKLY"]["purchased_utilization"]["value"] is not None]
+                f_util_vals = [r["by_contract"]["FIXED"]["purchased_utilization"]["value"] for _, r in runs if r["by_contract"]["FIXED"]["purchased_utilization"]["value"] is not None]
+                dsr_vals = [r["market_metrics"]["delivery_success_rate"]["value"] for _, r in runs if r["market_metrics"]["delivery_success_rate"]["value"] is not None]
+
                 mw_stats[f"{mb}+{ms}"] = {
                     "n_seeds": n,
-                    "mean_welfare_fen": round(sum(r["welfare_fen"] for r in runs) / n, 2),
-                    "mean_weekly_welfare_fen": round(sum(r["by_contract"]["WEEKLY"]["welfare_fen"] for r in runs) / n, 2),
-                    "mean_fixed_welfare_fen": round(sum(r["by_contract"]["FIXED"]["welfare_fen"] for r in runs) / n, 2),
-                    "mean_tasks_completed": round(sum(r["market_metrics"]["tasks_completed"] for r in runs) / n, 2),
-                    "mean_tasks_total": round(sum(r["market_metrics"]["tasks_total"] for r in runs) / n, 2),
-                    "mean_settled_count": round(sum(r["market_metrics"]["settled_count"] for r in runs) / n, 2),
-                    "mean_locked_count": round(sum(r["market_metrics"]["locked_count"] for r in runs) / n, 2),
+                    "mean_welfare_fen": round(sum(r["welfare_fen"] for _, r in runs) / n, 2),
+                    "mean_completed_task_value_fen": round(sum(r["completed_task_value_fen"] for _, r in runs) / n, 2),
+                    "mean_friction_fen": round(sum(r["friction_fen"] for _, r in runs) / n, 2),
+                    "mean_weekly_welfare_fen": round(sum(r["by_contract"]["WEEKLY"]["welfare_fen"] for _, r in runs) / n, 2),
+                    "mean_fixed_welfare_fen": round(sum(r["by_contract"]["FIXED"]["welfare_fen"] for _, r in runs) / n, 2),
+                    # Two-sided per-capita & distributional counts strictly from THIS combo's own runs!
+                    "mean_buyer_total_utility_fen": round(buyer_sum_all / n, 2),
+                    "mean_seller_total_utility_fen": round(seller_sum_all / n, 2),
+                    "mean_buyer_utility_fen": round(buyer_sum_all / max(1, buyer_person_runs), 2),
+                    "mean_seller_utility_fen": round(seller_sum_all / max(1, seller_person_runs), 2),
+                    "buyer_total_person_runs": buyer_person_runs,
+                    "seller_total_person_runs": seller_person_runs,
+                    "buyer_negative_count": buyer_neg_runs,
+                    "buyer_negative_utility_rate": _safe_ratio(buyer_neg_runs, buyer_person_runs, "无买方样本"),
+                    "buyer_settled_negative_utility_rate": _safe_ratio(buyer_settled_neg_runs, buyer_settled_person_runs, "无成交买方样本"),
+                    "seller_negative_count": seller_neg_runs,
+                    "seller_negative_utility_rate": _safe_ratio(seller_neg_runs, seller_person_runs, "无卖方样本"),
+                    "buyer_worse_than_no_trade_count": buyer_worse_nt,
+                    "buyer_worse_than_no_trade_rate": _safe_ratio(buyer_worse_nt, buyer_person_runs, "无买方样本"),
+                    "seller_worse_than_no_trade_count": seller_worse_nt,
+                    "seller_worse_than_no_trade_rate": _safe_ratio(seller_worse_nt, seller_person_runs, "无卖方样本"),
+                    "mean_tasks_completed": round(sum(r["market_metrics"]["tasks_completed"] for _, r in runs) / n, 2),
+                    "mean_tasks_total": round(sum(r["market_metrics"]["tasks_total"] for _, r in runs) / n, 2),
+                    "mean_settled_count": round(sum(r["market_metrics"]["settled_count"] for _, r in runs) / n, 2),
+                    "mean_locked_count": round(sum(r["market_metrics"]["locked_count"] for _, r in runs) / n, 2),
                     "mean_delivery_success_rate": round(sum(dsr_vals) / len(dsr_vals), 4) if dsr_vals else None,
-                    "mean_weekly_expired_bp": round(sum(r["by_contract"]["WEEKLY"]["expired_units"] for r in runs) / n, 2),
-                    "mean_weekly_expiry_rate": round(sum(r["by_contract"]["WEEKLY"]["overall_expiry_rate"]["value"] or 0.0 for r in runs) / n, 4),
+                    "mean_weekly_expired_bp": round(sum(r["by_contract"]["WEEKLY"]["expired_units"] for _, r in runs) / n, 2),
+                    "mean_weekly_expiry_rate": round(sum(r["by_contract"]["WEEKLY"]["overall_expiry_rate"]["value"] or 0.0 for _, r in runs) / n, 4),
+                    "weekly_purchased_expiry_rate": _safe_ratio(w_purch_exp_total, w_delivered_total, "无已交割WEEKLY批次"),
                     "mean_weekly_purchased_utilization": round(sum(w_util_vals) / len(w_util_vals), 4) if w_util_vals else None,
-                    "mean_fixed_expired_pts": round(sum(r["by_contract"]["FIXED"]["expired_units"] for r in runs) / n, 2),
-                    "mean_fixed_expiry_rate": round(sum(r["by_contract"]["FIXED"]["overall_expiry_rate"]["value"] or 0.0 for r in runs) / n, 4),
+                    "weekly_initial_term_counts": {k: int(w_term_counts.get(k, 0)) for k in ("3h", "5h", "9h")},
+                    "mean_fixed_expired_pts": round(sum(r["by_contract"]["FIXED"]["expired_units"] for _, r in runs) / n, 2),
+                    "mean_fixed_expiry_rate": round(sum(r["by_contract"]["FIXED"]["overall_expiry_rate"]["value"] or 0.0 for _, r in runs) / n, 4),
+                    "fixed_purchased_expiry_rate": _safe_ratio(f_purch_exp_total, f_delivered_total, "无已交割FIXED批次"),
                     "mean_fixed_purchased_utilization": round(sum(f_util_vals) / len(f_util_vals), 4) if f_util_vals else None,
-                    "zero_trade_runs": sum(1 for r in runs if r["market_metrics"]["settled_count"] == 0),
+                    "zero_trade_runs": sum(1 for _, r in runs if r["market_metrics"]["settled_count"] == 0),
                 }
-            # Attach W - W_no_trade relative to B0+S0
             if "B0+S0" in mw_stats:
                 base_w = mw_stats["B0+S0"]["mean_welfare_fen"]
                 base_tasks = mw_stats["B0+S0"]["mean_tasks_completed"]
@@ -824,17 +1109,21 @@ def _aggregate_batch_results(
                 rows,
                 n_resamples=bootstrap_resamples,
                 bootstrap_seed=derive_seed(20261231, shock, cid),
+                rate_label=("总福利低于对照比例" if cid.startswith("MW_") else "相对跑输率 (ΔU<0)"),
             )
             for cid, rows in comp_map.items()
         }
 
-    # Extract prespecified primary test: BASE single-buyer B2 - B1
+    # Primary test decomposition & exploratory Regular vs Rush subgroups
+    primary_decomposition = _summarize_primary_decomposition(primary_decomp_rows, bootstrap_resamples)
+
+    # Direct same-seed Shock minus BASE Paired Difference-in-Differences (Section 四.6!)
+    shock_vs_base_did = _build_shock_vs_base_did(shocks, paired_rows, bootstrap_resamples)
+
     primary_test = comparisons_by_shock.get("BASE", {}).get("SB_B2_minus_B1")
     primary_pairs = [
         r for r in paired_rows if r["shock_name"] == "BASE" and r["comparison"] == "SB_B2_minus_B1"
     ]
-
-    # Identify concrete negative/worst case across primary or any buyer/seller comparison
     worst_case_detail = None
     if primary_pairs:
         worst_p = min(primary_pairs, key=lambda r: (r["diff_fen"], r["master_seed"]))
@@ -844,11 +1133,14 @@ def _aggregate_batch_results(
             "is_negative": worst_p["diff_fen"] < 0,
         }
 
-    # Stress impact diagnosis across shocks (relative to BASE)
     stress_diagnosis = _build_stress_diagnosis(shocks, comparisons_by_shock, market_wide_summary)
 
     return {
         "synthetic_data": True,
+        "engine_version": ENGINE_VERSION,
+        "code_version": git_info["git_head"],
+        "git_dirty": git_info["git_dirty"],
+        "code_fingerprint": code_fingerprint,
         "batch_id": batch_id,
         "mode": mode,
         "is_quick_mode": (mode == "quick"),
@@ -863,17 +1155,122 @@ def _aggregate_batch_results(
         "include_ablations": bool(include_ablations),
         "completed_runs": len(results_by_key),
         "failed_runs": failed_runs,
+        "missing_keys": missing_keys,
+        "early_entry_violation_total": early_entry_violation_total,
+        "validation_ok": validation_ok,
+        "validation_errors": validation_errors,
         "elapsed_total_s": elapsed_total_s,
         "primary_test_b2_vs_b1_base": primary_test,
         "primary_pairs": primary_pairs,
+        "primary_decomposition": primary_decomposition,
         "worst_case_detail": worst_case_detail,
         "single_buyer_by_shock": single_buyer_summary,
         "single_seller_by_shock": single_seller_summary,
         "market_wide_by_shock": market_wide_summary,
         "paired_comparisons_by_shock": comparisons_by_shock,
+        "markdown_diagnostics_by_shock": markdown_diagnostics_by_shock,
+        "shock_vs_base_did": shock_vs_base_did,
         "stress_diagnosis": stress_diagnosis,
         "paired_rows": paired_rows,
     }
+
+
+def _summarize_primary_decomposition(rows: list[dict[str, Any]], bootstrap_resamples: int) -> dict[str, Any]:
+    if not rows:
+        return {"available": False}
+    n = len(rows)
+    mean_diff = round(sum(r["diff_fen"] for r in rows) / n, 2)
+    mean_cash = round(sum(r["cash_payment_saving_fen"] for r in rows) / n, 2)
+    mean_fric = round(sum(r["friction_saving_fen"] for r in rows) / n, 2)
+    mean_tval = round(sum(r["task_value_delta_fen"] for r in rows) / n, 2)
+    mean_extra_tasks = round(sum(r["extra_tasks"] for r in rows) / n, 2)
+
+    subgroups: dict[str, Any] = {}
+    for role in ("WEEKLY_REGULAR_BUYER", "WEEKLY_RUSH_BUYER"):
+        sub = [r for r in rows if r["role"] == role]
+        if sub:
+            k = len(sub)
+            bs = paired_bootstrap_summary(
+                sub,
+                metric_key="diff_fen",
+                n_resamples=bootstrap_resamples,
+                bootstrap_seed=derive_seed(20261231, "subgroup", role),
+            )
+            subgroups[role] = {
+                "exploratory": True,
+                "n_seeds": k,
+                "mean_diff_fen": bs["mean"],
+                "median_diff_fen": bs["median"],
+                "ci95_low": bs["ci95_low"],
+                "ci95_high": bs["ci95_high"],
+                "win_tie_loss": [bs["win_count"], bs["tie_count"], bs["loss_count"]],
+                "mean_cash_payment_saving_fen": round(sum(r["cash_payment_saving_fen"] for r in sub) / k, 2),
+                "mean_friction_saving_fen": round(sum(r["friction_saving_fen"] for r in sub) / k, 2),
+                "mean_task_value_delta_fen": round(sum(r["task_value_delta_fen"] for r in sub) / k, 2),
+                "mean_extra_tasks": round(sum(r["extra_tasks"] for r in sub) / k, 2),
+            }
+
+    return {
+        "available": True,
+        "n_seeds": n,
+        "mean_diff_fen": mean_diff,
+        "mean_cash_payment_saving_fen": mean_cash,
+        "mean_friction_saving_fen": mean_fric,
+        "mean_task_value_delta_fen": mean_tval,
+        "mean_extra_tasks": mean_extra_tasks,
+        "subgroups_exploratory": subgroups,
+        "per_seed": rows,
+    }
+
+
+def _build_shock_vs_base_did(
+    shocks: list[str], paired_rows: list[dict[str, Any]], bootstrap_resamples: int
+) -> dict[str, dict[str, Any]]:
+    if "BASE" not in shocks or len(shocks) <= 1:
+        return {}
+    by_key: dict[tuple[str, str, int], dict[str, Any]] = {
+        (r["shock_name"], r["comparison"], int(r["master_seed"])): r for r in paired_rows
+    }
+    target_comps = (
+        "SB_B2_minus_B1",
+        "SB_B3_minus_B2",
+        "SS_S2_minus_S1",
+        "SS_S3_minus_S2",
+        "SS_S2_minus_S0",
+        "MW_B2S2_minus_B0S0",
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for sh in shocks:
+        if sh == "BASE":
+            continue
+        sh_map: dict[str, Any] = {}
+        for cid in target_comps:
+            did_pairs: list[dict[str, Any]] = []
+            seeds_base = sorted(
+                seed for (s, c, seed) in by_key.keys() if s == "BASE" and c == cid and (sh, cid, seed) in by_key
+            )
+            for seed in seeds_base:
+                rb = by_key[("BASE", cid, seed)]
+                rs = by_key[(sh, cid, seed)]
+                did_pairs.append(
+                    {
+                        "master_seed": seed,
+                        "agent_id": rs.get("agent_id"),
+                        "a_utility_fen": int(rs["diff_fen"]),
+                        "b_utility_fen": int(rb["diff_fen"]),
+                        "diff_fen": int(rs["diff_fen"]) - int(rb["diff_fen"]),
+                    }
+                )
+            if did_pairs:
+                sh_map[cid] = paired_bootstrap_summary(
+                    did_pairs,
+                    metric_key="diff_fen",
+                    n_resamples=bootstrap_resamples,
+                    bootstrap_seed=derive_seed(20261231, "did", sh, cid),
+                    rate_label="冲击下差值低于BASE比例",
+                )
+        out[sh] = sh_map
+    return out
 
 
 def _build_stress_diagnosis(
@@ -920,125 +1317,200 @@ def _build_stress_diagnosis(
     return {"available": True, "shocks_vs_base": rows}
 
 
+def _atomic_write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, Any]]) -> None:
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+    w.writeheader()
+    for row in rows:
+        w.writerow(row)
+    atomic_write_text(path, buf.getvalue())
+
+
 def _write_runs_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, dict[str, Any]]) -> None:
     fields = [
         "run_key", "experiment", "shock_name", "master_seed", "preset", "arm_id",
         "bg_buyer", "bg_seller", "target_buyer_id", "target_buyer_strategy",
         "target_seller_id", "target_seller_strategy",
         "welfare_fen", "completed_task_value_fen", "friction_fen",
+        "buyer_utility_sum_fen", "seller_utility_sum_fen",
+        "buyer_negative_count", "seller_negative_count",
         "weekly_welfare_fen", "fixed_welfare_fen",
         "settled_count", "locked_count", "settled_volume_fen", "delivery_success_rate",
         "tasks_completed", "tasks_total",
-        "weekly_expired_bp", "weekly_expiry_rate", "weekly_purchased_utilization",
-        "fixed_expired_pts", "fixed_expiry_rate", "fixed_purchased_utilization",
+        "weekly_initial_native_bp", "weekly_seller_self_bp", "weekly_buyer_task_bp",
+        "weekly_shortage_loss_bp", "weekly_expired_bp", "weekly_purchased_expired_bp",
+        "weekly_delivered_bp", "weekly_expiry_rate", "weekly_purchased_utilization",
+        "fixed_initial_native_pts", "fixed_seller_self_pts", "fixed_buyer_task_pts",
+        "fixed_shortage_loss_pts", "fixed_expired_pts", "fixed_purchased_expired_pts",
+        "fixed_delivered_pts", "fixed_expiry_rate", "fixed_purchased_utilization",
+        "open_sell_orders_end", "open_buy_orders_end", "pending_settlements_end", "total_frozen_fen_end",
+        "early_entry_violation_count",
         "conservation_ok", "welfare_identity_ok", "input_digest", "result_digest", "elapsed_s",
     ]
-    with path.open("w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=fields)
-        w.writeheader()
-        for job in jobs:
-            r = results_by_key.get(job.run_key)
-            if not r:
-                continue
-            mm = r["market_metrics"]
-            bw = r["by_contract"]["WEEKLY"]
-            bf = r["by_contract"]["FIXED"]
-            w.writerow(
-                {
-                    "run_key": r["run_key"],
-                    "experiment": r["experiment"],
-                    "shock_name": r["shock_name"],
-                    "master_seed": r["master_seed"],
-                    "preset": r["preset"],
-                    "arm_id": r["arm_id"],
-                    "bg_buyer": r["bg_buyer"],
-                    "bg_seller": r["bg_seller"],
-                    "target_buyer_id": r["target_buyer_id"] or "",
-                    "target_buyer_strategy": r["target_buyer_strategy"] or "",
-                    "target_seller_id": r["target_seller_id"] or "",
-                    "target_seller_strategy": r["target_seller_strategy"] or "",
-                    "welfare_fen": r["welfare_fen"],
-                    "completed_task_value_fen": r["completed_task_value_fen"],
-                    "friction_fen": r["friction_fen"],
-                    "weekly_welfare_fen": bw["welfare_fen"],
-                    "fixed_welfare_fen": bf["welfare_fen"],
-                    "settled_count": mm["settled_count"],
-                    "locked_count": mm["locked_count"],
-                    "settled_volume_fen": mm["settled_volume_fen"],
-                    "delivery_success_rate": mm["delivery_success_rate"]["value"],
-                    "tasks_completed": mm["tasks_completed"],
-                    "tasks_total": mm["tasks_total"],
-                    "weekly_expired_bp": bw["expired_units"],
-                    "weekly_expiry_rate": bw["overall_expiry_rate"]["value"],
-                    "weekly_purchased_utilization": bw["purchased_utilization"]["value"],
-                    "fixed_expired_pts": bf["expired_units"],
-                    "fixed_expiry_rate": bf["overall_expiry_rate"]["value"],
-                    "fixed_purchased_utilization": bf["purchased_utilization"]["value"],
-                    "conservation_ok": r["conservation_ok"],
-                    "welfare_identity_ok": r["welfare_identity_ok"],
-                    "input_digest": r["input_digest"],
-                    "result_digest": r["result_digest"],
-                    "elapsed_s": r["elapsed_s"],
-                }
-            )
+    out_rows = []
+    for job in jobs:
+        r = results_by_key.get(job.run_key)
+        if not r:
+            continue
+        mm = r["market_metrics"]
+        bw = r["by_contract"]["WEEKLY"]
+        bf = r["by_contract"]["FIXED"]
+        bs = r["by_side"]
+        td = r["terminal_drain"]
+        out_rows.append(
+            {
+                "run_key": r["run_key"],
+                "experiment": r["experiment"],
+                "shock_name": r["shock_name"],
+                "master_seed": r["master_seed"],
+                "preset": r["preset"],
+                "arm_id": r["arm_id"],
+                "bg_buyer": r["bg_buyer"],
+                "bg_seller": r["bg_seller"],
+                "target_buyer_id": r["target_buyer_id"] or "",
+                "target_buyer_strategy": r["target_buyer_strategy"] or "",
+                "target_seller_id": r["target_seller_id"] or "",
+                "target_seller_strategy": r["target_seller_strategy"] or "",
+                "welfare_fen": r["welfare_fen"],
+                "completed_task_value_fen": r["completed_task_value_fen"],
+                "friction_fen": r["friction_fen"],
+                "buyer_utility_sum_fen": bs["BUYER"]["utility_sum_fen"],
+                "seller_utility_sum_fen": bs["SELLER"]["utility_sum_fen"],
+                "buyer_negative_count": bs["BUYER"]["negative_utility_count"],
+                "seller_negative_count": bs["SELLER"]["negative_utility_count"],
+                "weekly_welfare_fen": bw["welfare_fen"],
+                "fixed_welfare_fen": bf["welfare_fen"],
+                "settled_count": mm["settled_count"],
+                "locked_count": mm["locked_count"],
+                "settled_volume_fen": mm["settled_volume_fen"],
+                "delivery_success_rate": mm["delivery_success_rate"]["value"],
+                "tasks_completed": mm["tasks_completed"],
+                "tasks_total": mm["tasks_total"],
+                "weekly_initial_native_bp": bw["initial_native_units"],
+                "weekly_seller_self_bp": bw["seller_self_consumed_units"],
+                "weekly_buyer_task_bp": bw["buyer_task_consumed_units"],
+                "weekly_shortage_loss_bp": bw["shortage_external_loss_units"],
+                "weekly_expired_bp": bw["expired_units"],
+                "weekly_purchased_expired_bp": bw.get("purchased_expired_units", 0),
+                "weekly_delivered_bp": bw["delivered_units"],
+                "weekly_expiry_rate": bw["overall_expiry_rate"]["value"],
+                "weekly_purchased_utilization": bw["purchased_utilization"]["value"],
+                "fixed_initial_native_pts": bf["initial_native_units"],
+                "fixed_seller_self_pts": bf["seller_self_consumed_units"],
+                "fixed_buyer_task_pts": bf["buyer_task_consumed_units"],
+                "fixed_shortage_loss_pts": bf["shortage_external_loss_units"],
+                "fixed_expired_pts": bf["expired_units"],
+                "fixed_purchased_expired_pts": bf.get("purchased_expired_units", 0),
+                "fixed_delivered_pts": bf["delivered_units"],
+                "fixed_expiry_rate": bf["overall_expiry_rate"]["value"],
+                "fixed_purchased_utilization": bf["purchased_utilization"]["value"],
+                "open_sell_orders_end": td["open_sell_orders_end"],
+                "open_buy_orders_end": td["open_buy_orders_end"],
+                "pending_settlements_end": td["pending_settlements_end"],
+                "total_frozen_fen_end": td["total_frozen_fen_end"],
+                "early_entry_violation_count": r["early_entry_violation_count"],
+                "conservation_ok": r["conservation_ok"],
+                "welfare_identity_ok": r["welfare_identity_ok"],
+                "input_digest": r["input_digest"],
+                "result_digest": r["result_digest"],
+                "elapsed_s": r["elapsed_s"],
+            }
+        )
+    _atomic_write_csv(path, fields, out_rows)
 
 
 def _write_agents_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, dict[str, Any]]) -> None:
     fields = [
         "run_key", "experiment", "shock_name", "master_seed", "arm_id",
         "agent_id", "side", "role", "contract_type", "strategy",
-        "initial_cash_fen", "final_available_fen", "cash_delta_fen",
+        "initial_cash_fen", "final_available_fen", "final_frozen_fen", "cash_delta_fen",
         "completed_task_value_fen", "friction_fen", "net_utility_fen",
         "tasks_completed", "tasks_total", "task_consumed_units",
-        "purchased_units", "purchased_consumed_units", "expired_units",
+        "purchased_units", "purchased_consumed_units", "purchased_expired_units", "expired_units",
         "settled_buys", "settled_sells", "time_weighted_frozen_fen",
+        "entry_time_s", "first_decision_s", "first_trade_action_s", "early_action_violations",
     ]
-    with path.open("w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=fields)
-        w.writeheader()
-        for job in jobs:
-            r = results_by_key.get(job.run_key)
-            if not r:
-                continue
-            for a in r["agents"]:
-                w.writerow(
-                    {
-                        "run_key": r["run_key"],
-                        "experiment": r["experiment"],
-                        "shock_name": r["shock_name"],
-                        "master_seed": r["master_seed"],
-                        "arm_id": r["arm_id"],
-                        "agent_id": a["agent_id"],
-                        "side": a["side"],
-                        "role": a["role"],
-                        "contract_type": a["contract_type"],
-                        "strategy": a["strategy"],
-                        "initial_cash_fen": a["initial_cash_fen"],
-                        "final_available_fen": a["final_available_fen"],
-                        "cash_delta_fen": a["cash_delta_fen"],
-                        "completed_task_value_fen": a["completed_task_value_fen"],
-                        "friction_fen": a["friction_fen"],
-                        "net_utility_fen": a["net_utility_fen"],
-                        "tasks_completed": a["tasks_completed"],
-                        "tasks_total": a["tasks_total"],
-                        "task_consumed_units": a["task_consumed_units"],
-                        "purchased_units": a["purchased_units"],
-                        "purchased_consumed_units": a["purchased_consumed_units"],
-                        "expired_units": a["expired_units"],
-                        "settled_buys": a["settled_buys"],
-                        "settled_sells": a["settled_sells"],
-                        "time_weighted_frozen_fen": a["time_weighted_frozen_fen"],
-                    }
-                )
+    out_rows = []
+    for job in jobs:
+        r = results_by_key.get(job.run_key)
+        if not r:
+            continue
+        for a in r["agents"]:
+            out_rows.append(
+                {
+                    "run_key": r["run_key"],
+                    "experiment": r["experiment"],
+                    "shock_name": r["shock_name"],
+                    "master_seed": r["master_seed"],
+                    "arm_id": r["arm_id"],
+                    **a,
+                }
+            )
+    _atomic_write_csv(path, fields, out_rows)
+
+
+def _write_trades_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, dict[str, Any]]) -> None:
+    fields = [
+        "run_key", "shock_name", "master_seed", "arm_id",
+        "trade_id", "settlement_id", "sell_order_id", "buy_order_id", "lot_id",
+        "plan_id", "contract_type", "seller_user_id", "buyer_user_id",
+        "quantity_units", "price_fen", "seller_original_ask_fen", "markdown_triggered",
+        "buyer_friction_fen", "matched_tier_index",
+        "market_start_s", "quota_expires_at_s", "initial_term_s", "initial_term_hours",
+        "effective_remaining_s", "match_mode", "locked_at_s", "delivery_deadline_at_s",
+        "executed_at_s", "status", "failure_code",
+        "buyer_task_consumed_units", "buyer_task_value_fen", "expired_units",
+    ]
+    out_rows = []
+    for job in jobs:
+        r = results_by_key.get(job.run_key)
+        if not r:
+            continue
+        for t in r.get("trades", []):
+            out_rows.append(
+                {
+                    "run_key": r["run_key"],
+                    "shock_name": r["shock_name"],
+                    "master_seed": r["master_seed"],
+                    "arm_id": r["arm_id"],
+                    **t,
+                }
+            )
+    _atomic_write_csv(path, fields, out_rows)
+
+
+def _write_markdown_events_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, dict[str, Any]]) -> None:
+    fields = [
+        "run_key", "shock_name", "master_seed", "arm_id",
+        "order_id", "lot_id", "seller_user_id", "contract_type",
+        "triggered_at_s", "quota_expires_at_s",
+        "original_ask_price_fen", "previous_price_fen", "new_price_fen",
+        "best_bid_at_listing_fen", "best_bid_at_trigger_fen",
+        "effective_remaining_at_trigger_s", "matched_immediately",
+        "matched_price_fen", "unmatched_reason", "final_order_status",
+    ]
+    out_rows = []
+    for job in jobs:
+        r = results_by_key.get(job.run_key)
+        if not r:
+            continue
+        for m in r.get("markdown_events", []):
+            out_rows.append(
+                {
+                    "run_key": r["run_key"],
+                    "shock_name": r["shock_name"],
+                    "master_seed": r["master_seed"],
+                    "arm_id": r["arm_id"],
+                    **m,
+                }
+            )
+    _atomic_write_csv(path, fields, out_rows)
 
 
 def _write_paired_diffs_csv(path: Path, paired_rows: list[dict[str, Any]]) -> None:
     fields = [
         "shock_name", "experiment", "comparison", "master_seed", "agent_id",
         "strategy_a", "strategy_b", "a_utility_fen", "b_utility_fen", "diff_fen",
+        "cash_payment_saving_fen", "friction_saving_fen", "task_value_delta_fen", "extra_tasks",
     ]
-    with path.open("w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
-        w.writeheader()
-        for row in paired_rows:
-            w.writerow(row)
+    _atomic_write_csv(path, fields, paired_rows)

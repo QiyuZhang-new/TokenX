@@ -1,12 +1,13 @@
-"""Strict integer economic accounting, welfare identity verification, and ledger reconciliation."""
+"""Strict integer economic accounting, welfare identity verification, two-sided audit, and ledger reconciliation."""
 
 from __future__ import annotations
 
+import json
 from collections import Counter, defaultdict
 from typing import Any
 
 from tokenx.c2c.service import C2CExchangeService
-from tokenx.c2c.sim.rng import canonical_sha256
+from tokenx.c2c.sim.rng import ENGINE_VERSION, canonical_sha256
 from tokenx.c2c.sim.scenario import WorldBlueprint
 
 
@@ -39,7 +40,7 @@ def reconcile_simulation_run(
     duration_s: int,
     expect_drained: bool = True,
 ) -> dict[str, Any]:
-    """Reconcile full unbounded SQLite audit tables with task/decision logs and assert integer welfare identity."""
+    """Reconcile full unbounded SQLite audit tables with task/decision logs and assert exact integer identities."""
     audit = service.export_full_audit()
     conservation = audit["conservation"]
     if not conservation["ok"]:
@@ -55,15 +56,16 @@ def reconcile_simulation_run(
     ledger_entries = audit["ledger_entries"]
     market_events = audit["market_events"]
 
+    open_sells_end = sum(1 for o in sell_orders if o["status"] == "OPEN")
+    open_buys_end = sum(1 for b in buy_orders if b["status"] == "OPEN")
+    pending_settlements_end = sum(1 for s in settlements if s["status"] == "PENDING")
+    total_frozen_fen_end = sum(int(w["frozen_fen"]) for w in audit["wallets"])
+
     if expect_drained:
-        open_sells = [o for o in sell_orders if o["status"] == "OPEN"]
-        open_buys = [b for b in buy_orders if b["status"] == "OPEN"]
-        pend_st = [s for s in settlements if s["status"] == "PENDING"]
-        total_frz = sum(int(w["frozen_fen"]) for w in audit["wallets"])
-        if open_sells or open_buys or pend_st or total_frz != 0:
+        if open_sells_end or open_buys_end or pending_settlements_end or total_frozen_fen_end != 0:
             raise AssertionError(
-                f"Terminal drain incomplete: open_sells={len(open_sells)}, open_buys={len(open_buys)}, "
-                f"pending_settlements={len(pend_st)}, total_frozen_fen={total_frz}"
+                f"Terminal drain incomplete: open_sells={open_sells_end}, open_buys={open_buys_end}, "
+                f"pending_settlements={pending_settlements_end}, total_frozen_fen={total_frozen_fen_end}"
             )
 
     # Verify external SHORTAGE consumption vs task consumption cleanly from ledger_entries
@@ -72,7 +74,7 @@ def reconcile_simulation_run(
         if le["entry_type"] == "QUOTA" and le["action"] == "SIMULATED_EXTERNAL_CONSUMPTION":
             shortage_loss_by_lot[str(le["lot_id"])] += int(le["delta_consumed"])
 
-    # Per-agent task stats
+    # Per-agent & per-lot task stats
     agent_tasks_total: Counter[str] = Counter()
     agent_tasks_completed: Counter[str] = Counter()
     agent_task_value_total: Counter[str] = Counter()
@@ -80,6 +82,7 @@ def reconcile_simulation_run(
     agent_task_consumed_units: Counter[str] = Counter()
     agent_miss_reasons: dict[str, Counter[str]] = defaultdict(Counter)
     lot_buyer_task_consumed: Counter[str] = Counter()
+    lot_buyer_task_value: Counter[str] = Counter()
     lot_seller_task_consumed: Counter[str] = Counter()
 
     for tr in task_records:
@@ -94,12 +97,13 @@ def reconcile_simulation_run(
             if lid and lid in lots_by_id:
                 if lots_by_id[lid]["buyer_user_id"] == aid:
                     lot_buyer_task_consumed[lid] += int(tr["required_units"])
+                    lot_buyer_task_value[lid] += int(tr["value_fen"])
                 else:
                     lot_seller_task_consumed[lid] += int(tr["required_units"])
         else:
             agent_miss_reasons[aid][str(tr["miss_reason"])] += 1
 
-    # Per-agent settlement & friction stats (friction charged ONLY on settled buy!)
+    # Per-agent settlement & friction stats (friction charged ONLY on settled trades!)
     buyer_settled_count: Counter[str] = Counter()
     seller_settled_count: Counter[str] = Counter()
     buyer_settled_spent_fen: Counter[str] = Counter()
@@ -114,8 +118,50 @@ def reconcile_simulation_run(
         buyer_settled_spent_fen[bid] += int(s["price_fen"])
         seller_settled_rev_fen[sid] += int(s["price_fen"])
 
+    # Audit entry-time compliance across BOTH decision_records AND actual SQLite orders
+    agent_first_decision: dict[str, int] = {}
+    agent_first_trade_action: dict[str, int] = {}
+    agent_early_violations: Counter[str] = Counter()
+    entry_by_id = {a.agent_id: int(a.entry_time_s) for a in blueprint.agents}
+
+    # Track best_bid at listing time per sell_order / lot from decision_records
+    best_bid_at_listing_by_lot: dict[str, int | None] = {}
+    for d in decision_records:
+        aid = d["agent_id"]
+        ts = int(d["sim_time_s"])
+        if aid not in agent_first_decision or ts < agent_first_decision[aid]:
+            agent_first_decision[aid] = ts
+        if d.get("action") != "NOOP":
+            if aid not in agent_first_trade_action or ts < agent_first_trade_action[aid]:
+                agent_first_trade_action[aid] = ts
+            if d.get("action") == "PLACE_SELL" and d.get("ok"):
+                q = d.get("quote") or {}
+                pred = d.get("prediction") or {}
+                lid = q.get("lot_id")
+                if lid and lid not in best_bid_at_listing_by_lot:
+                    best_bid_at_listing_by_lot[str(lid)] = pred.get("public_best_bid_at_e_fen")
+        if aid in entry_by_id and ts < entry_by_id[aid]:
+            agent_early_violations[aid] += 1
+
+    for o in sell_orders:
+        sid = o["seller_user_id"]
+        cts = int(o["created_at_ms"]) // 1000
+        if sid not in agent_first_trade_action or cts < agent_first_trade_action[sid]:
+            agent_first_trade_action[sid] = cts
+        if sid in entry_by_id and cts < entry_by_id[sid]:
+            agent_early_violations[sid] += 1
+
+    for b in buy_orders:
+        bid = b["buyer_user_id"]
+        cts = int(b["created_at_s"])
+        if bid not in agent_first_trade_action or cts < agent_first_trade_action[bid]:
+            agent_first_trade_action[bid] = cts
+        if bid in entry_by_id and cts < entry_by_id[bid]:
+            agent_early_violations[bid] += 1
+
+    total_early_violations = int(sum(agent_early_violations.values()))
+
     # Compute per-agent realized net utility U_i (integer fen!)
-    # U_i = (final_wallet_total - initial_wallet_total) + completed_task_value - friction
     agent_metrics: list[dict[str, Any]] = []
     total_welfare_fen = 0
     total_completed_value_fen = 0
@@ -124,7 +170,33 @@ def reconcile_simulation_run(
     contract_completed_value: dict[str, int] = {"WEEKLY": 0, "FIXED": 0}
     contract_friction: dict[str, int] = {"WEEKLY": 0, "FIXED": 0}
 
-    agent_by_id = {a.agent_id: a for a in blueprint.agents}
+    side_totals: dict[str, dict[str, int]] = {
+        "BUYER": {
+            "agent_count": 0,
+            "utility_sum_fen": 0,
+            "cash_delta_sum_fen": 0,
+            "completed_task_value_sum_fen": 0,
+            "friction_sum_fen": 0,
+            "tasks_completed_sum": 0,
+            "tasks_total_sum": 0,
+            "negative_utility_count": 0,
+            "settled_agent_count": 0,
+            "settled_negative_utility_count": 0,
+        },
+        "SELLER": {
+            "agent_count": 0,
+            "utility_sum_fen": 0,
+            "cash_delta_sum_fen": 0,
+            "completed_task_value_sum_fen": 0,
+            "friction_sum_fen": 0,
+            "tasks_completed_sum": 0,
+            "tasks_total_sum": 0,
+            "negative_utility_count": 0,
+            "settled_agent_count": 0,
+            "settled_negative_utility_count": 0,
+        },
+    }
+
     for agent in blueprint.agents:
         aid = agent.agent_id
         w = wallets_by_id[aid]
@@ -148,14 +220,32 @@ def reconcile_simulation_run(
         contract_completed_value[agent.contract_type] += comp_val
         contract_friction[agent.contract_type] += fric
 
-        # Personal lot expiry / idle accounting
+        st_side = side_totals[agent.side]
+        st_side["agent_count"] += 1
+        st_side["utility_sum_fen"] += net_utility
+        st_side["cash_delta_sum_fen"] += cash_delta
+        st_side["completed_task_value_sum_fen"] += comp_val
+        st_side["friction_sum_fen"] += fric
+        st_side["tasks_completed_sum"] += int(agent_tasks_completed[aid])
+        st_side["tasks_total_sum"] += int(agent_tasks_total[aid])
+        if net_utility < 0:
+            st_side["negative_utility_count"] += 1
+        traded = (buyer_settled_count[aid] + seller_settled_count[aid]) > 0
+        if traded:
+            st_side["settled_agent_count"] += 1
+            if net_utility < 0:
+                st_side["settled_negative_utility_count"] += 1
+
+        # Personal lot expiry / purchased expiry accounting
         my_expired = 0
         my_purchased_units = 0
         my_purchased_consumed = 0
+        my_purchased_expired = 0
         for lot in audit["quota_lots"]:
             if lot["buyer_user_id"] == aid:
                 my_purchased_units += int(lot["initial_units"])
                 my_purchased_consumed += int(lot_buyer_task_consumed[lot["lot_id"]])
+                my_purchased_expired += int(lot["expired_units"])
                 my_expired += int(lot["expired_units"])
             elif lot["seller_user_id"] == aid and lot["buyer_user_id"] is None:
                 my_expired += int(lot["expired_units"])
@@ -188,23 +278,30 @@ def reconcile_simulation_run(
                 "task_consumed_units": int(agent_task_consumed_units[aid]),
                 "purchased_units": my_purchased_units,
                 "purchased_consumed_units": my_purchased_consumed,
+                "purchased_expired_units": my_purchased_expired,
                 "expired_units": my_expired,
                 "settled_buys": int(buyer_settled_count[aid]),
                 "settled_sells": int(seller_settled_count[aid]),
                 "settled_spent_fen": int(buyer_settled_spent_fen[aid]),
                 "settled_revenue_fen": int(seller_settled_rev_fen[aid]),
                 "time_weighted_frozen_fen": tw_frozen,
+                "entry_time_s": int(agent.entry_time_s),
+                "first_decision_s": agent_first_decision.get(aid),
+                "first_trade_action_s": agent_first_trade_action.get(aid),
+                "early_action_violations": int(agent_early_violations[aid]),
                 "miss_reasons": dict(agent_miss_reasons[aid]),
             }
         )
 
-    # STRICT INTEGER WELFARE IDENTITY ASSERTION (Section 七.3)
+    # STRICT INTEGER WELFARE & TWO-SIDED SUM IDENTITIES
     expected_welfare_fen = total_completed_value_fen - total_friction_fen
     if total_welfare_fen != expected_welfare_fen:
         raise AssertionError(
             f"Welfare identity violated: sum(U_i)={total_welfare_fen} != "
             f"completed_task_value({total_completed_value_fen}) - friction({total_friction_fen}) = {expected_welfare_fen}"
         )
+    if side_totals["BUYER"]["utility_sum_fen"] + side_totals["SELLER"]["utility_sum_fen"] != total_welfare_fen:
+        raise AssertionError("Two-sided utility sum does not equal total market welfare W")
 
     # Order, matching, settlement, latency, and price-by-R metrics
     locked_count = len(settlements)
@@ -212,7 +309,6 @@ def reconcile_simulation_run(
     settled_volume_fen = sum(int(s["price_fen"]) for s in settled_settlements)
     failure_reasons = Counter(s["failure_code"] for s in settlements if s["status"] != "SETTLED")
 
-    # Wait times (order created -> matched) and delivery latency (accepted -> executed)
     match_wait_s_list: list[int] = []
     delivery_latency_s_list: list[int] = []
     prices_by_r_bucket: dict[str, dict[str, list[int]]] = {
@@ -260,6 +356,7 @@ def reconcile_simulation_run(
 
         init_units = sum(int(l["initial_units"]) for l in c_lots)
         expired_units = sum(int(l["expired_units"]) for l in c_lots)
+        purchased_expired_units = sum(int(l["expired_units"]) for l in c_lots if l["buyer_user_id"] is not None)
         seller_self_units = sum(int(lot_seller_task_consumed[l["lot_id"]]) for l in c_lots)
         buyer_task_units = sum(int(lot_buyer_task_consumed[l["lot_id"]]) for l in c_lots)
         shortage_units = sum(int(shortage_loss_by_lot[l["lot_id"]]) for l in c_lots)
@@ -273,8 +370,6 @@ def reconcile_simulation_run(
         unique_buy_filled = sum(1 for b in c_buys if b["status"] == "SETTLED")
         unique_sell_filled = sum(1 for o in c_sells if o["status"] == "SETTLED")
 
-        # Conservation check on task consumption vs lot ledger consumption:
-        # lot.consumed_units == seller_task_units + buyer_task_units + shortage_units
         lot_ledger_consumed = sum(int(l["consumed_units"]) for l in c_lots)
         if lot_ledger_consumed != seller_self_units + buyer_task_units + shortage_units:
             raise AssertionError(
@@ -289,8 +384,10 @@ def reconcile_simulation_run(
             "buyer_task_consumed_units": buyer_task_units,
             "shortage_external_loss_units": shortage_units,
             "expired_units": expired_units,
+            "purchased_expired_units": purchased_expired_units,
             "delivered_units": delivered_units,
             "purchased_utilization": _safe_ratio(buyer_task_units, delivered_units, "无已交割成交批次"),
+            "purchased_expiry_rate": _safe_ratio(purchased_expired_units, delivered_units, "无已交割成交批次"),
             "overall_expiry_rate": _safe_ratio(expired_units, init_units, "无初始原生批次"),
             "tasks_completed": tasks_comp,
             "tasks_total": tasks_tot,
@@ -310,19 +407,52 @@ def reconcile_simulation_run(
             "prices_by_r_bucket": _summarize_r_prices(prices_by_r_bucket[ctype]),
         }
 
-    # Diagnostic counters (listing rate, zero-trade diagnostics, markdown stats)
+    # Diagnostic counters + full markdown trigger audit (distinguishing best_bid at listing vs trigger!)
     sellers = [a for a in blueprint.agents if a.side == "SELLER"]
     listed_sellers = {o["seller_user_id"] for o in sell_orders}
-    markdown_events = [e for e in market_events if e["event_type"] == "ORDER_MARKDOWN_TRIGGERED"]
+    markdown_events_raw = [e for e in market_events if e["event_type"] == "ORDER_MARKDOWN_TRIGGERED"]
+    markdown_events_audit: list[dict[str, Any]] = []
+    for me in markdown_events_raw:
+        try:
+            pl = json.loads(me["payload_json"])
+        except Exception:
+            pl = {}
+        lid = me["lot_id"] or ""
+        ord_row = sell_by_id.get(me["order_id"], {})
+        markdown_events_audit.append(
+            {
+                "order_id": me["order_id"],
+                "lot_id": lid,
+                "seller_user_id": pl.get("seller_user_id") or ord_row.get("seller_user_id", ""),
+                "contract_type": pl.get("contract_type") or ord_row.get("contract_type", ""),
+                "triggered_at_s": int(me["sim_time_epoch_s"]),
+                "quota_expires_at_s": pl.get("quota_expires_at_s") or ord_row.get("quota_expires_at_s"),
+                "original_ask_price_fen": pl.get("original_ask_price_fen", ord_row.get("original_ask_price_fen")),
+                "previous_price_fen": pl.get("previous_price_fen"),
+                "new_price_fen": pl.get("new_price_fen"),
+                "best_bid_at_listing_fen": best_bid_at_listing_by_lot.get(lid),
+                "best_bid_at_trigger_fen": pl.get("best_bid_at_trigger_fen"),
+                "effective_remaining_at_trigger_s": pl.get("effective_remaining_at_trigger_s"),
+                "matched_immediately": bool(pl.get("matched_immediately", False)),
+                "matched_price_fen": pl.get("matched_price_fen"),
+                "unmatched_reason": pl.get("unmatched_reason", ""),
+                "final_order_status": ord_row.get("status", ""),
+            }
+        )
+
     miss_summary = Counter(tr["miss_reason"] for tr in task_records if not tr["completed"])
     noop_reasons = Counter(d["reason"] for d in decision_records if d["action"] == "NOOP")
 
-    # Traceable trade table (keyed by trade_id / lot_id / buy_order_id / sell_order_id)
+    # Full traceable trade table (with initial term E - market_start_s AND R at lock!)
     traceable_trades = []
     for s in settlements:
         t = trades_by_id[s["trade_id"]]
         m = tmd_by_trade.get(s["trade_id"])
         lot = lots_by_id[s["lot_id"]]
+        s_ord = sell_by_id.get(s["order_id"], {})
+        q_exp = int(t["quota_expires_at_s"])
+        init_term_s = max(0, q_exp - int(blueprint.start_time_s))
+        is_settled = s["status"] == "SETTLED"
         traceable_trades.append(
             {
                 "trade_id": s["trade_id"],
@@ -334,9 +464,17 @@ def reconcile_simulation_run(
                 "contract_type": lot["contract_type"],
                 "seller_user_id": s["seller_user_id"],
                 "buyer_user_id": s["buyer_user_id"],
+                "quantity_units": int(s["expected_quantity_units"]),
                 "price_fen": int(s["price_fen"]),
+                "seller_original_ask_fen": int(s_ord["original_ask_price_fen"]) if s_ord else int(s["price_fen"]),
+                "markdown_triggered": bool(int(s_ord.get("markdown_count", 0)) > 0) if s_ord else False,
+                "buyer_friction_fen": int(blueprint.buyer_friction_fen) if is_settled else 0,
                 "matched_tier_index": m["matched_tier_index"] if m else None,
-                "effective_remaining_s": int(m["effective_remaining_s"]) if m else (int(t["quota_expires_at_s"]) - int(t["delivery_deadline_at_s"])),
+                "market_start_s": int(blueprint.start_time_s),
+                "quota_expires_at_s": q_exp,
+                "initial_term_s": init_term_s,
+                "initial_term_hours": round(init_term_s / 3600.0, 2),
+                "effective_remaining_s": int(m["effective_remaining_s"]) if m else (q_exp - int(t["delivery_deadline_at_s"])),
                 "match_mode": m["match_mode"] if m else "MANUAL_BUY",
                 "locked_at_s": int(t["accepted_at_s"]),
                 "delivery_deadline_at_s": int(s["delivery_deadline_at_s"]),
@@ -344,6 +482,7 @@ def reconcile_simulation_run(
                 "status": s["status"],
                 "failure_code": s["failure_code"],
                 "buyer_task_consumed_units": int(lot_buyer_task_consumed[s["lot_id"]]),
+                "buyer_task_value_fen": int(lot_buyer_task_value[s["lot_id"]]),
                 "expired_units": int(lot["expired_units"]),
             }
         )
@@ -355,7 +494,9 @@ def reconcile_simulation_run(
         1 for o in sell_orders if o["status"] == "SETTLED"
     )
 
-    canonical_summary = {
+    # Pure canonical economic payload for result_digest (excludes wall-clock, paths, and empty-clock noise!)
+    canonical_economic = {
+        "engine_version": ENGINE_VERSION,
         "synthetic_data": True,
         "scenario_version": blueprint.scenario_version,
         "preset": blueprint.preset,
@@ -368,42 +509,53 @@ def reconcile_simulation_run(
         "friction_fen": total_friction_fen,
         "welfare_identity_ok": (total_welfare_fen == expected_welfare_fen),
         "conservation_ok": bool(conservation["ok"]),
-        "market_metrics": {
-            "agent_count": len(blueprint.agents),
-            "seller_listing_rate": _safe_ratio(len(listed_sellers), len(sellers), "无卖方主体"),
-            "buy_orders_submitted": len(buy_orders),
-            "sell_orders_submitted": len(sell_orders),
-            "unique_order_settled_rate": _safe_ratio(unique_settled_orders, total_orders, "无挂单"),
-            "locked_count": locked_count,
-            "settled_count": settled_count,
-            "settled_volume_fen": settled_volume_fen,
-            "delivery_success_rate": _safe_ratio(settled_count, locked_count, "无锁定成交"),
-            "failure_reasons": dict(failure_reasons),
-            "markdown_triggered_count": len(markdown_events),
-            "mean_match_wait_s": round(sum(match_wait_s_list) / len(match_wait_s_list), 2) if match_wait_s_list else None,
-            "mean_delivery_latency_s": round(sum(delivery_latency_s_list) / len(delivery_latency_s_list), 2) if delivery_latency_s_list else None,
-            "tasks_completed": completed_tasks,
-            "tasks_total": total_tasks,
-            "task_completion_rate": _safe_ratio(completed_tasks, total_tasks, "无到期任务"),
-            "mean_agent_utility_fen": round(total_welfare_fen / max(1, len(blueprint.agents)), 2),
-            "market_events_count": len(market_events),
-            "ledger_entries_count": len(ledger_entries),
-            "task_miss_reasons": dict(miss_summary),
-            "top_noop_reasons": dict(noop_reasons.most_common(8)),
-            "zero_trade_diagnosis": (
-                "零成交：查看 task_miss_reasons / top_noop_reasons（可能为全体 PASS/HOLD、价格不相交、有效剩余时长不足或预算约束）"
-                if settled_count == 0
-                else None
-            ),
+        "early_entry_violation_count": total_early_violations,
+        "terminal_drain": {
+            "open_sell_orders_end": open_sells_end,
+            "open_buy_orders_end": open_buys_end,
+            "pending_settlements_end": pending_settlements_end,
+            "total_frozen_fen_end": total_frozen_fen_end,
         },
+        "by_side": side_totals,
         "by_contract": by_contract,
         "agents": agent_metrics,
         "trades": traceable_trades,
     }
-    result_digest = canonical_sha256(canonical_summary)
+    result_digest = canonical_sha256(canonical_economic)
+
+    market_metrics = {
+        "agent_count": len(blueprint.agents),
+        "seller_listing_rate": _safe_ratio(len(listed_sellers), len(sellers), "无卖方主体"),
+        "buy_orders_submitted": len(buy_orders),
+        "sell_orders_submitted": len(sell_orders),
+        "unique_order_settled_rate": _safe_ratio(unique_settled_orders, total_orders, "无挂单"),
+        "locked_count": locked_count,
+        "settled_count": settled_count,
+        "settled_volume_fen": settled_volume_fen,
+        "delivery_success_rate": _safe_ratio(settled_count, locked_count, "无锁定成交"),
+        "failure_reasons": dict(failure_reasons),
+        "markdown_triggered_count": len(markdown_events_raw),
+        "mean_match_wait_s": round(sum(match_wait_s_list) / len(match_wait_s_list), 2) if match_wait_s_list else None,
+        "mean_delivery_latency_s": round(sum(delivery_latency_s_list) / len(delivery_latency_s_list), 2) if delivery_latency_s_list else None,
+        "tasks_completed": completed_tasks,
+        "tasks_total": total_tasks,
+        "task_completion_rate": _safe_ratio(completed_tasks, total_tasks, "无到期任务"),
+        "mean_agent_utility_fen": round(total_welfare_fen / max(1, len(blueprint.agents)), 2),
+        "market_events_count": len(market_events),
+        "ledger_entries_count": len(ledger_entries),
+        "task_miss_reasons": dict(miss_summary),
+        "top_noop_reasons": dict(noop_reasons.most_common(8)),
+        "zero_trade_diagnosis": (
+            "零成交：查看 task_miss_reasons / top_noop_reasons（可能为全体 PASS/HOLD、价格不相交、有效剩余时长不足或预算约束）"
+            if settled_count == 0
+            else None
+        ),
+    }
 
     return {
-        **canonical_summary,
+        **canonical_economic,
+        "market_metrics": market_metrics,
+        "markdown_events": markdown_events_audit,
         "result_digest": result_digest,
         "conservation": conservation,
         "timeline": timeline,

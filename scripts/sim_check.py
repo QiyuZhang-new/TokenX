@@ -85,11 +85,13 @@ def run_sim_checks() -> None:
     demo_db = Path("data/c2c/tokenx_c2c.db")
     fp_before = _file_fingerprint(demo_db)
 
-    # 1. Run deterministic Cases A, B, B-ext, C, D, E + experiment/checkpoint unit tests
+    # 1. Run deterministic Cases A, B, B-ext, C, D, E + v0.3.1 A-F & checkpoint/API unit tests
     for mod in (
         "tests.c2c.test_v03_deterministic_cases",
         "tests.c2c.test_v03_sim_isolation_and_multiagent",
         "tests.c2c.test_v03_experiment_and_api",
+        "tests.c2c.test_v031_fixes_a_b",
+        "tests.c2c.test_v031_fixes_c_d_e_f",
     ):
         rc = subprocess.run(
             [sys.executable, "-m", "unittest", mod],
@@ -97,7 +99,7 @@ def run_sim_checks() -> None:
             check=False,
         )
         _assert(rc.returncode == 0, f"Test module failed: {mod}")
-    print("[PASS] 1. Deterministic Cases A/B/B-ext/C, Isolation/Repeatability/Anti-leakage (D), Multi-agent (E) & Checkpoint/Resume")
+    print("[PASS] 1. Deterministic Cases A-E, v0.3.1 Fixes A-F (entry, isolation, concurrency, UI, exact resume, checkpoints)")
 
     # 2. Real local HTTP end-to-end simulation verification + SQLite ledger reconciliation
     with tempfile.TemporaryDirectory(prefix="tokenx_sim_check_") as td:
@@ -171,6 +173,7 @@ def run_sim_checks() -> None:
                 summ = final_run["summary"]
                 _assert(summ["conservation_ok"] is True, "HTTP run conservation failed")
                 _assert(summ["welfare_identity_ok"] is True, "HTTP run welfare identity failed")
+                _assert(summ.get("early_entry_violation_count", 0) == 0, "HTTP run early entry violation detected")
                 _assert(summ["by_contract"]["WEEKLY"]["settled_count"] >= 2, "Expected >=2 WEEKLY settled trades")
                 _assert(summ["by_contract"]["FIXED"]["settled_count"] >= 1, "Expected >=1 FIXED settled trades")
                 print(
