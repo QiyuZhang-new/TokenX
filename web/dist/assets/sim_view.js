@@ -1,5 +1,5 @@
 /**
- * TokenX v0.3.1 — 「仿真与回测」交互式前端模块（零 CDN，纯读后端真实 API 结果，防跨轮串数据与乱序响应）。
+ * TokenX v0.3.2 — 「仿真与回测」交互式前端模块（零 CDN，纯读后端真实 API 结果，防跨轮串数据、连续创建乱序与旧版缺失标明）。
  */
 
 import { renderPairedDiffSvg, renderUtilityTimelineSvg } from "./chart.js";
@@ -68,7 +68,8 @@ export function createSimController({ api, toast }) {
     pairedShock: "BASE",
     pairedComp: "SB_B2_minus_B1",
     pollTimer: null,
-    // Monotonic request generation counters to discard stale / out-of-order async responses!
+    // Unified user-intent & per-resource request generation counters to discard stale / out-of-order async responses!
+    userIntentGen: 0,
     runReqGen: 0,
     agentReqGen: 0,
     compareReqGen: 0,
@@ -101,24 +102,28 @@ export function createSimController({ api, toast }) {
     if (!runBusy && !expBusy) return;
     const pollRunId = state.activeRunId;
     const pollBatchId = state.activeBatchId;
+    const pollIntentGen = state.userIntentGen;
     state.pollTimer = setTimeout(async () => {
       try {
-        if (runBusy && pollRunId && state.activeRunId === pollRunId) {
-          await loadActiveRun(pollRunId, { preserveAgentCompare: true });
+        if (runBusy && pollRunId && state.activeRunId === pollRunId && state.userIntentGen === pollIntentGen) {
+          await loadActiveRun(pollRunId, { preserveAgentCompare: true, expectedIntentGen: pollIntentGen });
         }
         if (expBusy && pollBatchId && state.activeBatchId === pollBatchId) {
           await loadActiveExperiment(pollBatchId);
         }
-        render();
-        schedulePollIfActive();
+        if (state.userIntentGen === pollIntentGen) {
+          render();
+          schedulePollIfActive();
+        }
       } catch (_err) {
         clearPoll();
       }
     }, 600);
   }
 
-  async function loadActiveRun(runId, { preserveAgentCompare = false } = {}) {
+  async function loadActiveRun(runId, { preserveAgentCompare = false, expectedIntentGen } = {}) {
     const gen = ++state.runReqGen;
+    const intentGen = expectedIntentGen !== undefined ? expectedIntentGen : state.userIntentGen;
     if (!runId) {
       state.activeRunId = "";
       state.activeRun = null;
@@ -141,8 +146,8 @@ export function createSimController({ api, toast }) {
       }),
     ]);
 
-    // Guard against stale / out-of-order run fetch
-    if (gen !== state.runReqGen || state.activeRunId !== runId) {
+    // Guard against stale / out-of-order run fetch or newer createRun/selectRun user intent
+    if (gen !== state.runReqGen || intentGen !== state.userIntentGen || state.activeRunId !== runId) {
       return;
     }
     state.activeRun = runData;
@@ -253,32 +258,51 @@ export function createSimController({ api, toast }) {
 
   async function createRun(formOverride = null) {
     const req = formOverride ? { ...state.form, ...formOverride } : { ...state.form };
+    // Allocate monotonic user-intent generation BEFORE async request so consecutive createRun calls never reorder!
+    const intentGen = ++state.userIntentGen;
+    state.runReqGen += 1;
     clearPoll();
     try {
       const res = await api.createSimRun(req);
       const newRunId = res.meta.run_id;
-      // Immediately drop stale run / agent compare / detail state from previous run!
+
+      // Always refresh history list so backend-created runs remain selectable even if superseded!
+      const runsResp = await api.listSimRuns();
+      state.runs = runsResp.runs || [];
+
+      if (intentGen !== state.userIntentGen) {
+        // Superseded by a newer createRun or selectRun: keep active run / localStorage untouched, only refresh history UI!
+        render();
+        return res;
+      }
+
+      // Latest user intent: drop stale run/compare state, commit new activeRunId & localStorage, load & render.
       invalidateRunDependentState();
       state.selectedAgentId = "";
       state.activeRunId = newRunId;
       localStorage.setItem("tokenx_sim_run_id", newRunId);
       toast(`已创建仿真 ${newRunId}${req.autoRun ? "（后台运行中）" : "（已暂停）"}`, "ok");
-      const runsResp = await api.listSimRuns();
-      state.runs = runsResp.runs || [];
-      await loadActiveRun(newRunId);
+      await loadActiveRun(newRunId, { expectedIntentGen: intentGen });
+      if (intentGen !== state.userIntentGen) {
+        return res;
+      }
       render();
       schedulePollIfActive();
       return res;
     } catch (err) {
-      toast(err.message, "err");
+      if (intentGen === state.userIntentGen) {
+        toast(err.message, "err");
+      }
       throw err;
     }
   }
 
   async function selectRun(runId) {
     if (!runId) return;
+    const intentGen = ++state.userIntentGen;
     invalidateRunDependentState();
-    await loadActiveRun(runId);
+    await loadActiveRun(runId, { expectedIntentGen: intentGen });
+    if (intentGen !== state.userIntentGen) return;
     render();
     schedulePollIfActive();
   }
@@ -402,7 +426,7 @@ export function createSimController({ api, toast }) {
         <button class="btn btn-sm ${state.subView === "replay" ? "btn-primary" : ""}" data-sim-sub="replay">1. 市场回放</button>
         <button class="btn btn-sm ${state.subView === "agent" ? "btn-primary" : ""}" data-sim-sub="agent">2. 个人决策</button>
         <button class="btn btn-sm ${state.subView === "paired" ? "btn-primary" : ""}" data-sim-sub="paired">3. 配对比较与回测</button>
-        <span class="sim-badge-synthetic">模拟数据 · 真实撮合账本 (v0.3.1)</span>
+        <span class="sim-badge-synthetic">模拟数据 · 真实撮合账本 (v0.3.2)</span>
         ${
           run
             ? `
@@ -475,10 +499,10 @@ export function createSimController({ api, toast }) {
         <td><span class="badge ${t.contract_type === "WEEKLY" ? "badge-weekly" : "badge-fixed"}">${esc(t.contract_type)}</span></td>
         <td class="mono"><button class="sim-link-btn" data-jump-agent="${esc(t.buyer_user_id)}">${esc(t.buyer_user_id)}</button></td>
         <td class="mono"><button class="sim-link-btn" data-jump-agent="${esc(t.seller_user_id)}">${esc(t.seller_user_id)}</button></td>
-        <td class="num-col mono">${t.price_fen} 分</td>
+        <td class="num-col mono">${t.status === "SETTLED" ? `${t.actual_paid_fen ?? t.price_fen} 分` : `0 分 (锁 ${t.price_fen})`}</td>
         <td class="num-col mono">${t.matched_tier_index !== null && t.matched_tier_index !== undefined ? `T${t.matched_tier_index}` : "-"} / ${Math.round((t.effective_remaining_s || 0) / 60)}m</td>
         <td><span class="badge ${t.status === "SETTLED" ? "badge-pos" : t.status === "PENDING" ? "badge-warn" : "badge-neg"}">${esc(t.status)}</span> ${t.failure_code ? `<span class="text-muted">${esc(t.failure_code)}</span>` : ""}</td>
-        <td class="num-col mono">${t.buyer_task_consumed_units} / ${t.expired_units}</td>
+        <td class="num-col mono">${t.status === "SETTLED" ? `${t.buyer_task_consumed_units} / ${t.buyer_expired_units ?? t.expired_units}` : "0 / 0"}</td>
       </tr>
     `
       )
@@ -790,8 +814,8 @@ export function createSimController({ api, toast }) {
     }
 
     const engineVer = summ.engine_version || (exp.manifest && exp.manifest.engine_version) || "";
-    const isLegacy = !engineVer || engineVer < "0.3.1";
-    const versionLabel = isLegacy ? `旧版报告 (${engineVer || "v0.3.0"})` : `v${engineVer}`;
+    const isLegacy = !engineVer || engineVer < "0.3.2";
+    const versionLabel = isLegacy ? `旧版报告 (${engineVer ? `v${engineVer}` : "v0.3.0"})` : `v${engineVer}`;
 
     const shocks = summ.shocks || [];
     const compMap = (summ.paired_comparisons_by_shock || {})[state.pairedShock] || {};
@@ -864,7 +888,7 @@ export function createSimController({ api, toast }) {
     return `
       ${headerBar}
 
-      ${isLegacy ? `<div class="alert alert-err">提示：当前选中批次为 <strong>${esc(versionLabel)}</strong> 历史产物，部分 v0.3.1 新增指标（如买/卖人均分布、绝对负效用率与成交条件下负效用率）标注为「不可用」，不会按零填充。</div>` : ""}
+      ${isLegacy ? `<div class="alert alert-err">提示：当前选中批次为 <strong>${esc(versionLabel)}</strong> 历史产物，部分新版本指标（如买/卖人均分布、批次账本、合并履约率或绝对/成交条件负效用率）在旧版缺失时标注为「不可用」，不会按零填充。</div>` : ""}
 
       <div class="kpi-grid" style="margin-bottom:10px">
         <div class="kpi-box">

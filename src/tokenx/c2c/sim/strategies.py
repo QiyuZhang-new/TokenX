@@ -2,11 +2,48 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import math
 from typing import Any
 
 from tokenx.c2c.sim.adapter import Intent, Observation
 from tokenx.c2c.valuation import ValuationInput, evaluate_quota
+
+
+def parse_ratio_bps(value: Any, *, allow_one: bool = False) -> int:
+    """Convert a decimal ratio (e.g. 0.70, '0.60', Decimal('0.85')) into exact integer basis points (1..9999 or 10000)."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"非法比例配置（不可为布尔或空）: {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"非法比例配置（非有限数值）: {value!r}")
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError(f"无法将比例解析为精确十进制数: {value!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"非法比例配置（非有限十进制数）: {value!r}")
+    scaled = dec * Decimal("10000")
+    if scaled != scaled.to_integral_value():
+        raise ValueError(f"比例配置超过 1 bp (0.0001) 精度上限: {value!r}")
+    bps = int(scaled)
+    upper = 10000 if allow_one else 9999
+    if bps < 1 or bps > upper:
+        raise ValueError(f"比例基点超出合法范围 [1, {upper}]: {value!r} -> {bps} bps")
+    return bps
+
+
+def parse_discount_bps(value: Any) -> int:
+    """Parse a markdown discount ratio strictly into integer basis points in [1, 9999]."""
+    return parse_ratio_bps(value, allow_one=False)
+
+
+def apply_discount_fen(init_price_fen: int, discount_bps: int) -> int:
+    """Compute exact fixed-point floor-discounted price in integer fen (minimum 1 fen)."""
+    if isinstance(init_price_fen, bool) or not isinstance(init_price_fen, int) or init_price_fen < 1:
+        raise ValueError(f"初始价格必须为正整数分: {init_price_fen!r}")
+    if isinstance(discount_bps, bool) or not isinstance(discount_bps, int) or not (1 <= discount_bps <= 9999):
+        raise ValueError(f"折扣基点必须为 [1, 9999] 整数: {discount_bps!r}")
+    return max(1, (init_price_fen * discount_bps) // 10000)
 
 
 def _merge_and_clean_tiers(raw_tiers: list[tuple[int, int]], *, max_cap_fen: int) -> list[dict[str, int]]:
@@ -208,8 +245,8 @@ class _BuyerStaticGridBase(BaseStrategy):
     def _budget_cap(self, obs: Observation, available_plus_own_bid: int) -> int:
         if "disable_budget_ratio" in self.overrides and self.overrides["disable_budget_ratio"]:
             return available_plus_own_bid
-        ratio = float(obs.strategy_params.get("buyer_budget_ratio", 0.85))
-        return int(math.floor(available_plus_own_bid * ratio))
+        ratio_bps = parse_ratio_bps(obs.strategy_params.get("buyer_budget_ratio", 0.85), allow_one=True)
+        return (int(available_plus_own_bid) * ratio_bps) // 10000
 
     def _raw_model_max_bid(self, obs: Observation, duration_s: int) -> int:
         p = obs.strategy_params
@@ -515,11 +552,16 @@ class SellerMarkdownStrategy(BaseStrategy):
 
     name = "S2_MARKDOWN"
 
-    def __init__(self, *, discount_ratio: float | None = None, overrides: dict[str, Any] | None = None) -> None:
+    def __init__(self, *, discount_ratio: float | str | None = None, overrides: dict[str, Any] | None = None) -> None:
         super().__init__(overrides=overrides)
-        self._discount_override = discount_ratio
-        if discount_ratio is not None and abs(discount_ratio - 0.60) < 1e-6:
-            self.name = "S2_MARKDOWN_D60"
+        self._discount_bps_override: int | None = None
+        if discount_ratio is not None:
+            self._discount_bps_override = parse_discount_bps(discount_ratio)
+            if self._discount_bps_override == 6000:
+                self.name = "S2_MARKDOWN_D60"
+        if "discount_ratio" in self.overrides:
+            # Eagerly validate override precision & range
+            parse_discount_bps(self.overrides["discount_ratio"])
 
     def decide(self, obs: Observation) -> tuple[list[Intent], dict[str, Any]]:
         if obs.open_sell_orders or obs.pending_settlements:
@@ -530,10 +572,15 @@ class SellerMarkdownStrategy(BaseStrategy):
 
         md_cfg = obs.strategy_params["s2_markdown"]
         lead_s = int(self.overrides.get("lead_seconds", md_cfg["lead_seconds"]))
-        disc = float(md_cfg["discount_ratio"] if self._discount_override is None else self._discount_override)
+        if "discount_ratio" in self.overrides:
+            disc_bps = parse_discount_bps(self.overrides["discount_ratio"])
+        elif self._discount_bps_override is not None:
+            disc_bps = self._discount_bps_override
+        else:
+            disc_bps = parse_discount_bps(md_cfg["discount_ratio"])
 
         init_price = int(self.overrides.get("ask_price_fen", _seller_anchor_price(obs)))
-        md_price = max(1, int(math.floor(init_price * disc)))
+        md_price = apply_discount_fen(init_price, disc_bps)
         e_s = lot.quota_expires_at_s
         ls_s = e_s
         trigger_t = e_s - lead_s
@@ -544,7 +591,8 @@ class SellerMarkdownStrategy(BaseStrategy):
         pred = {
             "init_price_fen": init_price,
             "markdown_price_fen": md_price,
-            "discount_ratio": disc,
+            "discount_bps": disc_bps,
+            "discount_ratio": round(disc_bps / 10000.0, 4),
             "trigger_at_s": trigger_t,
             "public_best_bid_at_e_fen": best_bid,
             "spread_vs_init_fen": init_price - best_bid if best_bid > 0 else None,

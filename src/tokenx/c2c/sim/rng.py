@@ -11,9 +11,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-ENGINE_VERSION = "0.3.1"
+ENGINE_VERSION = "0.3.2"
 
-# Source files that directly determine simulation economics, matching, strategies, and accounting.
+# Source files that directly determine simulation economics, matching, strategies, accounting, and checkpoint recovery.
 # Intentionally excludes docs/, README.md, web/, report.py wording, output paths, and worker counts.
 _CODE_FINGERPRINT_RELPATHS: tuple[str, ...] = (
     "core/include/tokenx_c2c/matching_engine.hpp",
@@ -36,6 +36,7 @@ _CODE_FINGERPRINT_RELPATHS: tuple[str, ...] = (
     "src/tokenx/c2c/sim/rng.py",
     "src/tokenx/c2c/sim/scenario.py",
     "src/tokenx/c2c/sim/strategies.py",
+    "src/tokenx/c2c/sim/web_api.py",
     "src/tokenx/c2c/sim/workload.py",
     "src/tokenx/c2c/sim/configs/scenarios_v1.json",
     "src/tokenx/c2c/sim/configs/strategy_params_v1.json",

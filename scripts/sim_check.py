@@ -85,13 +85,16 @@ def run_sim_checks() -> None:
     demo_db = Path("data/c2c/tokenx_c2c.db")
     fp_before = _file_fingerprint(demo_db)
 
-    # 1. Run deterministic Cases A, B, B-ext, C, D, E + v0.3.1 A-F & checkpoint/API unit tests
+    # 1. Run deterministic Cases A, B, B-ext, C, D, E + v0.3.1 A-F + v0.3.2 A-E & verifier negative tests
     for mod in (
         "tests.c2c.test_v03_deterministic_cases",
         "tests.c2c.test_v03_sim_isolation_and_multiagent",
         "tests.c2c.test_v03_experiment_and_api",
         "tests.c2c.test_v031_fixes_a_b",
         "tests.c2c.test_v031_fixes_c_d_e_f",
+        "tests.c2c.test_v032_fixes_a_b",
+        "tests.c2c.test_v032_fixes_c_d_e",
+        "tests.c2c.test_v032_verifier_negative",
     ):
         rc = subprocess.run(
             [sys.executable, "-m", "unittest", mod],
@@ -99,7 +102,7 @@ def run_sim_checks() -> None:
             check=False,
         )
         _assert(rc.returncode == 0, f"Test module failed: {mod}")
-    print("[PASS] 1. Deterministic Cases A-E, v0.3.1 Fixes A-F (entry, isolation, concurrency, UI, exact resume, checkpoints)")
+    print("[PASS] 1. Deterministic Cases A-E, v0.3.1 A-F, and v0.3.2 A-E + verifier negative tests")
 
     # 2. Real local HTTP end-to-end simulation verification + SQLite ledger reconciliation
     with tempfile.TemporaryDirectory(prefix="tokenx_sim_check_") as td:
@@ -232,7 +235,7 @@ def run_sim_checks() -> None:
     fp_after = _file_fingerprint(demo_db)
     _assert(fp_before == fp_after, "Original data/c2c/tokenx_c2c.db was modified during sim-check!")
     print("[PASS] 6. Original demo ledger data/c2c/tokenx_c2c.db completely untouched")
-    print("\nALL TokenX v0.3 sim-check VERIFICATIONS PASSED (6/6)!")
+    print("\nALL TokenX v0.3.2 sim-check VERIFICATIONS PASSED (6/6)!")
 
 
 if __name__ == "__main__":

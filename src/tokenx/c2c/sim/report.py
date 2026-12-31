@@ -1,4 +1,4 @@
-"""Chinese Markdown report generator grounded strictly in actual v0.3.1 backtest execution results."""
+"""Chinese Markdown report generator grounded strictly in actual v0.3.2 backtest execution results."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def _fmt_ratio(obj: dict[str, Any] | None) -> str:
 def render_backtest_markdown(summary: dict[str, Any]) -> str:
     """Render a reproducible Chinese backtest report strictly from real summary.json data."""
     lines: list[str] = []
-    ver = summary.get("engine_version", "0.3.1")
+    ver = summary.get("engine_version", "0.3.2")
     mode_tag = (
         "快速验收模式（开发种子，不做显著性推断）"
         if summary.get("is_quick_mode")

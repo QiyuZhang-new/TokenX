@@ -4,12 +4,19 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+import hashlib
 from typing import Any
 
 from tokenx.c2c import _tokenx_c2c_core as core
 from tokenx.c2c.errors import TokenXError
 from tokenx.c2c.service import C2CExchangeService
 from tokenx.c2c.sim.scenario import AgentProfile
+
+
+def make_opaque_local_lot_id(agent_id: str, internal_lot_id: str) -> str:
+    """Stable, counterparty-free per-agent local lot identifier (never exposes seller/buyer IDs)."""
+    digest = hashlib.sha256(f"tokenx-v032-local-lot|{agent_id}|{internal_lot_id}".encode("utf-8")).hexdigest()[:10].upper()
+    return f"LOT-{digest}"
 
 
 @dataclass(frozen=True)
@@ -125,6 +132,16 @@ class ExchangeSimAdapter:
     def __init__(self, service: C2CExchangeService) -> None:
         self.service = service
         self._idem_counter = 0
+        # Per-agent opaque local lot alias <-> internal lot_id mapping (keeps internal IDs & PRNG untouched!)
+        self._alias_to_internal: dict[tuple[str, str], str] = {}
+
+    def _alias_lot(self, agent_id: str, internal_lot_id: str) -> str:
+        alias = make_opaque_local_lot_id(agent_id, internal_lot_id)
+        self._alias_to_internal[(agent_id, alias)] = internal_lot_id
+        return alias
+
+    def resolve_internal_lot_id(self, agent_id: str, lot_id_or_alias: str) -> str:
+        return self._alias_to_internal.get((agent_id, lot_id_or_alias), lot_id_or_alias)
 
     def _next_idem(self, prefix: str, agent_id: str, now_s: int) -> str:
         self._idem_counter += 1
@@ -175,7 +192,7 @@ class ExchangeSimAdapter:
                 if is_buyer:
                     lots.append(
                         PersonalLotView(
-                            lot_id=r["lot_id"],
+                            lot_id=self._alias_lot(agent.agent_id, r["lot_id"]),
                             plan_id=r["plan_id"],
                             contract_type=r["contract_type"],
                             holding_role="PURCHASED",
@@ -199,7 +216,7 @@ class ExchangeSimAdapter:
                         own_seller_expiries.add(q_exp)
                     lots.append(
                         PersonalLotView(
-                            lot_id=r["lot_id"],
+                            lot_id=self._alias_lot(agent.agent_id, r["lot_id"]),
                             plan_id=r["plan_id"],
                             contract_type=r["contract_type"],
                             holding_role="PRIMARY_SELLER",
@@ -255,7 +272,7 @@ class ExchangeSimAdapter:
             open_sell_orders = tuple(
                 {
                     "order_id": r["order_id"],
-                    "lot_id": r["lot_id"],
+                    "lot_id": self._alias_lot(agent.agent_id, r["lot_id"]),
                     "plan_id": r["plan_id"],
                     "quantity_units": int(r["quantity_units"]),
                     "ask_price_fen": int(r["ask_price_fen"]),
@@ -270,7 +287,7 @@ class ExchangeSimAdapter:
                 for r in my_sell_rows
             )
 
-            # Personal pending settlements (strip counterparty IDs to isolate counterparty identity)
+            # Personal pending settlements (strip counterparty IDs AND anonymize lot_id!)
             pend_rows = conn.execute(
                 """
                 SELECT settlement_id, trade_id, order_id, lot_id, seller_user_id, buyer_user_id,
@@ -286,7 +303,7 @@ class ExchangeSimAdapter:
                     "settlement_id": r["settlement_id"],
                     "trade_id": r["trade_id"],
                     "order_id": r["order_id"],
-                    "lot_id": r["lot_id"],
+                    "lot_id": self._alias_lot(agent.agent_id, r["lot_id"]),
                     "my_side": "BUYER" if r["buyer_user_id"] == agent.agent_id else "SELLER",
                     "expected_quantity_units": int(r["expected_quantity_units"]),
                     "price_fen": int(r["price_fen"]),
@@ -452,9 +469,10 @@ class ExchangeSimAdapter:
                 return {"ok": True, "action": act, "response": res, "new_settlement": new_st}
 
             if act == "PLACE_SELL":
+                internal_lot_id = self.resolve_internal_lot_id(agent_id, str(p["lot_id"]))
                 _, res, _ = self.service.create_sell_order(
                     actor_user_id=agent_id,
-                    lot_id=str(p["lot_id"]),
+                    lot_id=internal_lot_id,
                     ask_price_fen=int(p["ask_price_fen"]),
                     listing_expires_at=int(p["listing_expires_at_s"]),
                     auto_markdown_lead_s=p.get("auto_markdown_lead_s"),
@@ -474,7 +492,7 @@ class ExchangeSimAdapter:
                         "delivery_deadline_at_s": m["delivery_deadline_at_s"],
                         "matched_at_s": now_s,
                     }
-                return {"ok": True, "action": act, "response": res, "new_settlement": new_st}
+                return {"ok": True, "action": act, "response": res, "new_settlement": new_st, "internal_lot_id": internal_lot_id}
 
             return {"ok": False, "action": act, "error_code": "UNKNOWN_INTENT", "error_message": f"Unknown intent {act}", "new_settlement": None}
         except TokenXError as exc:

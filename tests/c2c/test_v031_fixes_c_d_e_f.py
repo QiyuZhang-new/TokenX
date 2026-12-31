@@ -19,6 +19,7 @@ from tokenx.c2c.clock import parse_beijing_time
 from tokenx.c2c.sim.cli import main as sim_cli_main
 from tokenx.c2c.sim.engine import SimulationEngine
 from tokenx.c2c.sim.experiment import run_backtest_batch
+from tokenx.c2c.sim.rng import ENGINE_VERSION
 from tokenx.c2c.sim.scenario import load_strategy_params
 from tokenx.c2c.sim.strategies import build_strategy
 from tokenx.c2c.sim.web_api import SimManager
@@ -285,9 +286,12 @@ class TestV031FixesCDEF(unittest.TestCase):
 
             run_dir = root / "runs3" / tid
             db_bytes_before = (run_dir / "sim.db").read_bytes()
-            ckpt_file = run_dir / "checkpoint.json"
+            ptr_file = run_dir / "current.json"
+            gen_dir = run_dir / json.loads(ptr_file.read_text(encoding="utf-8"))["dir"] if ptr_file.exists() else run_dir
+            ckpt_file = gen_dir / "checkpoint.json"
             self.assertTrue(ckpt_file.exists())
-            ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            ckpt_orig_text = ckpt_file.read_text(encoding="utf-8")
+            ckpt = json.loads(ckpt_orig_text)
             ckpt["state_digest"] = "0000tampered0000"
             ckpt_file.write_text(json.dumps(ckpt), encoding="utf-8")
 
@@ -298,13 +302,25 @@ class TestV031FixesCDEF(unittest.TestCase):
             self.assertEqual((run_dir / "sim.db").read_bytes(), db_bytes_before)
 
             # Orphan RUNNING status on disk after crash MUST recover as PAUSED (not stuck RUNNING!)
-            ckpt_ok = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            from tokenx.c2c.sim.web_api import _compute_checkpoint_integrity_digest, _sha256_text
+
+            ckpt_ok = json.loads(ckpt_orig_text)
             ckpt_ok["status"] = "RUNNING"
-            ckpt_file.write_text(json.dumps(ckpt_ok), encoding="utf-8")
-            meta_f = run_dir / "meta.json"
+            ckpt_ok["checkpoint_integrity_digest"] = _compute_checkpoint_integrity_digest(ckpt_ok)
+            ckpt_ok_text = json.dumps(ckpt_ok)
+            ckpt_file.write_text(ckpt_ok_text, encoding="utf-8")
+            meta_f = gen_dir / "meta.json"
             meta_d = json.loads(meta_f.read_text(encoding="utf-8"))
             meta_d["status"] = "RUNNING"
-            meta_f.write_text(json.dumps(meta_d), encoding="utf-8")
+            meta_text = json.dumps(meta_d)
+            meta_f.write_text(meta_text, encoding="utf-8")
+            if ptr_file.exists():
+                ptr_d = json.loads(ptr_file.read_text(encoding="utf-8"))
+                ptr_d["status"] = "RUNNING"
+                ptr_d["checkpoint_integrity_digest"] = ckpt_ok["checkpoint_integrity_digest"]
+                ptr_d["checkpoint_sha256"] = _sha256_text(ckpt_ok_text)
+                ptr_d["meta_sha256"] = _sha256_text(meta_text)
+                ptr_file.write_text(json.dumps(ptr_d), encoding="utf-8")
             mgr5 = SimManager(sim_runs_dir=root / "runs3", backtests_dir=root / "bt3")
             st_rec = mgr5.get_run_state(tid)
             self.assertEqual(st_rec["status"], "PAUSED")
@@ -329,7 +345,7 @@ class TestV031FixesCDEF(unittest.TestCase):
             manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertIn("code_fingerprint", manifest)
             self.assertEqual(len(manifest["code_fingerprint"]), 64)
-            self.assertEqual(manifest.get("engine_version"), "0.3.1")
+            self.assertEqual(manifest.get("engine_version"), ENGINE_VERSION)
 
             # Tampering code_fingerprint in progress.json MUST block --resume!
             prog_f = out_dir / "progress.json"

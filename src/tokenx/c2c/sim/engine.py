@@ -420,6 +420,7 @@ class SimulationEngine:
                 "frozen_fen": obs.frozen_fen,
                 "prediction": trace.get("prediction"),
                 "quote": intent.payload if intent.action != "NOOP" else None,
+                "internal_lot_id": exec_res.get("internal_lot_id"),
                 "constraints": trace.get("constraints"),
                 "matched": bool(exec_res.get("new_settlement")),
                 "settlement_id": exec_res["new_settlement"]["settlement_id"] if exec_res.get("new_settlement") else None,
@@ -715,11 +716,41 @@ class SimulationEngine:
             ]
             seq_counter = int(conn.execute("SELECT seq_counter FROM market_state WHERE id = 1").fetchone()[0])
 
+        next_heap_cursor = (
+            [
+                int(self._heap[0].timestamp_s),
+                int(self._heap[0].priority),
+                int(self._heap[0].tie_key),
+                int(self._heap[0].seq),
+                str(self._heap[0].kind),
+            ]
+            if self._heap
+            else None
+        )
+        strategy_internal_state = {
+            aid: {
+                "name": self.strategy_names.get(aid, ""),
+                "last_action_s": getattr(strat, "_last_action_s", None),
+                "cancel_count": getattr(strat, "_cancel_count", None),
+            }
+            for aid, strat in sorted(self.strategies.items())
+        }
+
         return canonical_sha256(
             {
                 "engine_version": ENGINE_VERSION,
+                "scenario_version": self.blueprint.scenario_version,
+                "preset": self.blueprint.preset,
+                "shock_name": self.blueprint.shock_name,
+                "master_seed": int(self.blueprint.master_seed),
+                "input_digest": self.blueprint.input_digest,
+                "strategy_params_digest": canonical_sha256(self.strategy_params),
+                "strategy_map": dict(sorted(self.strategy_names.items())),
+                "strategy_internal_state": strategy_internal_state,
                 "sim_time_s": int(self._current_s),
+                "exchange_s": int(self._exchange_s),
                 "events_processed": int(self._events_processed),
+                "next_heap_cursor": next_heap_cursor,
                 "finished": bool(self._finished),
                 "draining": bool(self._draining),
                 "seq_counter": seq_counter,
@@ -779,6 +810,13 @@ class SimulationEngine:
             step = self._execute_one_step(target_cap_s=target_s)
             if not step["advanced"]:
                 break
+
+        if not self._finished and self._next_event_timestamp(None)[0] is None:
+            self._ensure_exchange_clock(self._current_s)
+            self._finished = True
+            if self._record_snapshots:
+                self._record_snapshot(self._current_s)
+            return {"finished": self._finished, "sim_time_s": self._current_s, "events_processed": self._events_processed}
 
         if self._current_s < target_s and not self._finished:
             self._accumulate_frozen_area(target_s)

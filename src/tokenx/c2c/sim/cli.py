@@ -1,4 +1,4 @@
-"""Command-line interface for TokenX v0.3.1 simulation, paired backtesting, replay, and demo server."""
+"""Command-line interface for TokenX v0.3.2 simulation, paired backtesting, replay, and demo server."""
 
 from __future__ import annotations
 

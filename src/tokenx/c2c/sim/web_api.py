@@ -34,9 +34,21 @@ from tokenx.c2c.sim.scenario import load_scenarios_config, load_strategy_params
 from tokenx.c2c.sim.strategies import BUYER_STRATEGIES, SELLER_STRATEGIES, build_strategy
 from tokenx.c2c.sim.workload import generate_world_blueprint
 
-CHECKPOINT_VERSION = "v0.3.1-ckpt-1"
+CHECKPOINT_VERSION = "v0.3.2-ckpt-1"
 VALID_BUYERS = tuple(BUYER_STRATEGIES)
 VALID_SELLERS = tuple(SELLER_STRATEGIES)
+
+
+def _compute_checkpoint_integrity_digest(payload: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 over all checkpoint fields (excluding checkpoint_integrity_digest)."""
+    cleaned = {k: v for k, v in payload.items() if k != "checkpoint_integrity_digest"}
+    return canonical_sha256(cleaned)
+
+
+def _sha256_text(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass
@@ -55,6 +67,7 @@ class ManagedRun:
     # Snapshot-published immutable views (read/written ONLY under state_lock)
     status: str = "PAUSED"  # PAUSED | RUNNING | COMPLETED | FAILED | LEGACY_READONLY
     error_message: str = ""
+    generation: int = 0
     meta: dict[str, Any] = field(default_factory=dict)
     live_book: dict[str, Any] = field(default_factory=dict)
     summary: dict[str, Any] | None = None
@@ -89,6 +102,7 @@ class SimManager:
         self.backtests_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._runs: dict[str, ManagedRun] = {}
+        self._run_load_locks: dict[str, threading.Lock] = {}
         self._experiments: dict[str, ManagedExperiment] = {}
         self._step_hook: Callable[[str, int], None] | None = None
         self._idem_path = self.sim_runs_dir / "_idempotency.json"
@@ -300,6 +314,42 @@ class SimManager:
             mrun.receipts_snapshot = list(eng.receipt_records)
             return dict(meta), deepcopy(live_book), deepcopy(summary) if summary is not None else None
 
+    def _read_active_generation_checkpoint(self, run_dir: Path) -> tuple[Path | None, dict[str, Any] | None, dict[str, Any] | None]:
+        """Resolve verified generational snapshot via atomic current.json pointer (never mixes generations)."""
+        cur_ptr_file = run_dir / "current.json"
+        if not cur_ptr_file.exists():
+            return None, None, None
+        try:
+            ptr = json.loads(cur_ptr_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ConflictError("CORRUPT_CHECKPOINT", f"原子快照清单 current.json 损坏：{exc}") from exc
+        if not isinstance(ptr, dict) or not ptr.get("dir"):
+            raise ConflictError("CORRUPT_CHECKPOINT", "原子快照清单 current.json 缺少有效 dir 指针")
+        gen_dir = run_dir / str(ptr["dir"])
+        ckpt_file = gen_dir / "checkpoint.json"
+        meta_file = gen_dir / "meta.json"
+        summ_file = gen_dir / "summary.json"
+        if not ckpt_file.exists() or not meta_file.exists():
+            raise ConflictError("CORRUPT_CHECKPOINT", f"当前快照代 {ptr.get('dir')} 缺少必要文件")
+
+        ckpt_raw = ckpt_file.read_text(encoding="utf-8")
+        meta_raw = meta_file.read_text(encoding="utf-8")
+        if ptr.get("checkpoint_sha256") and _sha256_text(ckpt_raw) != ptr["checkpoint_sha256"]:
+            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "检查点文件校验和与 current.json 不一致（已保留原数据）")
+        if ptr.get("meta_sha256") and _sha256_text(meta_raw) != ptr["meta_sha256"]:
+            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "元数据文件校验和与 current.json 不一致（已保留原数据）")
+        if summ_file.exists() and ptr.get("summary_sha256"):
+            summ_raw = summ_file.read_text(encoding="utf-8")
+            if _sha256_text(summ_raw) != ptr["summary_sha256"]:
+                raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "摘要文件校验和与 current.json 不一致（已保留原数据）")
+        try:
+            ckpt = json.loads(ckpt_raw)
+        except Exception as exc:
+            raise ConflictError("CORRUPT_CHECKPOINT", f"检查点 JSON 损坏：{exc}") from exc
+        if ckpt.get("checkpoint_integrity_digest") != _compute_checkpoint_integrity_digest(ckpt):
+            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "检查点内部完整性摘要不匹配（已保留原数据）")
+        return gen_dir, ptr, ckpt
+
     def _persist_run_checkpoint(
         self,
         mrun: ManagedRun,
@@ -310,7 +360,7 @@ class SimManager:
         strategy_codes: dict[str, str] | None = None,
         error_message: str = "",
     ) -> None:
-        """Persist full verified v0.3.1 checkpoint atomically (called ONLY while holding write_lock)."""
+        """Persist generational atomic v0.3.2 checkpoint (called ONLY while holding write_lock)."""
         mrun.run_dir.mkdir(parents=True, exist_ok=True)
         meta, live_book, summary = self._publish_live_snapshot(
             mrun,
@@ -322,26 +372,30 @@ class SimManager:
         eng = mrun.engine
         assert eng is not None
         state_digest = eng.compute_state_digest()
+        next_gen = mrun.generation + 1
         meta["state_digest"] = state_digest
+        meta["snapshot_generation"] = next_gen
         with mrun.state_lock:
             mrun.meta["state_digest"] = state_digest
+            mrun.meta["snapshot_generation"] = next_gen
 
-        # Preserve frozen config & strategy codes from initial checkpoint if already saved
-        ckpt_path = mrun.run_dir / "checkpoint.json"
+        # Preserve frozen config & strategy codes from previous confirmed generation if already saved
         existing_ckpt: dict[str, Any] = {}
-        if ckpt_path.exists():
-            try:
-                existing_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
-            except Exception:
-                existing_ckpt = {}
+        try:
+            _, _, prev_ck = self._read_active_generation_checkpoint(mrun.run_dir)
+            if prev_ck:
+                existing_ckpt = prev_ck
+        except Exception:
+            existing_ckpt = {}
 
         frozen_sc = scenarios_cfg or existing_ckpt.get("scenarios_config") or load_scenarios_config()
         frozen_sp = strategy_params or existing_ckpt.get("strategy_params") or load_strategy_params()
         frozen_codes = strategy_codes or existing_ckpt.get("strategy_codes") or {}
         code_fp = existing_ckpt.get("code_fingerprint") or compute_code_fingerprint()
 
-        checkpoint_payload = {
+        checkpoint_payload: dict[str, Any] = {
             "checkpoint_version": CHECKPOINT_VERSION,
+            "snapshot_generation": next_gen,
             "engine_version": ENGINE_VERSION,
             "code_fingerprint": code_fp,
             "run_id": mrun.run_id,
@@ -350,6 +404,8 @@ class SimManager:
             "shock_name": meta["shock_name"],
             "master_seed": int(meta["master_seed"]),
             "input_digest": meta["input_digest"],
+            "scenarios_config_digest": canonical_sha256(frozen_sc),
+            "strategy_params_digest": canonical_sha256(frozen_sp),
             "confirmed_sim_time_s": int(eng._current_s),
             "confirmed_exchange_s": int(eng._exchange_s),
             "events_processed": int(eng._events_processed),
@@ -362,12 +418,47 @@ class SimManager:
             "strategy_params": frozen_sp,
             "live_book": live_book,
         }
+        checkpoint_payload["checkpoint_integrity_digest"] = _compute_checkpoint_integrity_digest(checkpoint_payload)
 
+        # Stage complete generation in generations/gXXXXXX/ FIRST; readers NEVER observe partial files!
+        gen_rel = f"generations/g{next_gen:06d}"
+        gen_dir = mrun.run_dir / gen_rel
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        eng.export_jsonl_logs(gen_dir)
+
+        summary_text = json.dumps(summary, ensure_ascii=False) if summary is not None else ""
+        meta_text = json.dumps(meta, ensure_ascii=False, indent=2)
+        ckpt_text = json.dumps(checkpoint_payload, ensure_ascii=False)
+
+        if summary is not None:
+            atomic_write_text(gen_dir / "summary.json", summary_text)
+        atomic_write_text(gen_dir / "meta.json", meta_text)
+        atomic_write_text(gen_dir / "checkpoint.json", ckpt_text)
+
+        # Atomic commit point: publish current.json pointing strictly to the complete generation!
+        current_manifest = {
+            "checkpoint_version": CHECKPOINT_VERSION,
+            "generation": next_gen,
+            "dir": gen_rel,
+            "run_id": mrun.run_id,
+            "status": status,
+            "sim_time_s": int(eng._current_s),
+            "events_processed": int(eng._events_processed),
+            "state_digest": state_digest,
+            "checkpoint_integrity_digest": checkpoint_payload["checkpoint_integrity_digest"],
+            "meta_sha256": _sha256_text(meta_text),
+            "summary_sha256": _sha256_text(summary_text) if summary is not None else None,
+            "checkpoint_sha256": _sha256_text(ckpt_text),
+        }
+        atomic_write_text(mrun.run_dir / "current.json", json.dumps(current_manifest, ensure_ascii=False, indent=2))
+        mrun.generation = next_gen
+
+        # Update top-level compatibility copies AFTER atomic current.json publish
         eng.export_jsonl_logs(mrun.run_dir)
         if summary is not None:
-            atomic_write_text(mrun.run_dir / "summary.json", json.dumps(summary, ensure_ascii=False))
-        atomic_write_text(mrun.run_dir / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
-        atomic_write_text(ckpt_path, json.dumps(checkpoint_payload, ensure_ascii=False))
+            atomic_write_text(mrun.run_dir / "summary.json", summary_text)
+        atomic_write_text(mrun.run_dir / "meta.json", meta_text)
+        atomic_write_text(mrun.run_dir / "checkpoint.json", ckpt_text)
 
     def create_run(
         self,
@@ -495,12 +586,38 @@ class SimManager:
                     out.append(json.loads(line))
         return out
 
-    def _get_or_load_run(self, run_id: str) -> ManagedRun:
-        with self._lock:
-            if run_id in self._runs:
-                return self._runs[run_id]
-
+    def _load_run_from_disk(self, run_id: str) -> ManagedRun:
         run_dir = self.sim_runs_dir / run_id
+        cur_ptr_file = run_dir / "current.json"
+        if cur_ptr_file.exists():
+            # Verified generational load: meta, summary, live_book, and logs strictly from ONE confirmed generation!
+            gen_dir, ptr, ckpt = self._read_active_generation_checkpoint(run_dir)
+            assert gen_dir is not None and ptr is not None and ckpt is not None
+            meta = json.loads((gen_dir / "meta.json").read_text(encoding="utf-8"))
+            summary_file = gen_dir / "summary.json"
+            cached = json.loads(summary_file.read_text(encoding="utf-8")) if summary_file.exists() else None
+            raw_status = ckpt.get("status") or meta.get("status") or ("COMPLETED" if meta.get("finished") else "PAUSED")
+            if raw_status == "RUNNING":
+                raw_status = "COMPLETED" if meta.get("finished") else "PAUSED"
+            meta["status"] = raw_status
+            saved_book = ckpt.get("live_book") or {}
+            return ManagedRun(
+                run_id=run_id,
+                run_dir=run_dir,
+                generation=int(ptr.get("generation", 1)),
+                meta=meta,
+                engine=None,
+                status=raw_status,
+                live_book=saved_book,
+                summary=cached,
+                has_v031_checkpoint=True,
+                events_snapshot=self._read_jsonl(gen_dir / "sim_events.jsonl"),
+                decisions_snapshot=self._read_jsonl(gen_dir / "decisions.jsonl"),
+                tasks_snapshot=self._read_jsonl(gen_dir / "tasks.jsonl"),
+                receipts_snapshot=self._read_jsonl(gen_dir / "receipts.jsonl"),
+            )
+
+        # Legacy read-only path (v0.3 / v0.3.1 runs without generational current.json)
         meta_file = run_dir / "meta.json"
         if not meta_file.exists():
             raise NotFoundError("SIM_RUN_NOT_FOUND", f"未找到仿真运行记录: {run_id}")
@@ -510,16 +627,17 @@ class SimManager:
         cached = json.loads(summary_file.read_text(encoding="utf-8")) if summary_file.exists() else None
 
         ckpt_file = run_dir / "checkpoint.json"
-        has_ckpt = ckpt_file.exists()
         ckpt: dict[str, Any] = {}
-        if has_ckpt:
-            ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
+        if ckpt_file.exists():
+            try:
+                ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            except Exception:
+                ckpt = {}
 
         raw_status = ckpt.get("status") or meta.get("status") or ("COMPLETED" if meta.get("finished") else "PAUSED")
-        # Never leave a crashed/orphan RUNNING status hanging after restart!
         if raw_status == "RUNNING":
             raw_status = "COMPLETED" if meta.get("finished") else "PAUSED"
-        if not has_ckpt and raw_status != "COMPLETED":
+        if raw_status != "COMPLETED":
             raw_status = "LEGACY_READONLY"
 
         meta["status"] = raw_status
@@ -537,46 +655,66 @@ class SimManager:
             "pending_settlements": [],
         }
 
-        mrun = ManagedRun(
+        return ManagedRun(
             run_id=run_id,
             run_dir=run_dir,
+            generation=0,
             meta=meta,
             engine=None,
             status=raw_status,
             live_book=saved_book,
             summary=cached,
-            has_v031_checkpoint=has_ckpt,
+            has_v031_checkpoint=False,
             events_snapshot=self._read_jsonl(run_dir / "sim_events.jsonl"),
             decisions_snapshot=self._read_jsonl(run_dir / "decisions.jsonl"),
             tasks_snapshot=self._read_jsonl(run_dir / "tasks.jsonl"),
             receipts_snapshot=self._read_jsonl(run_dir / "receipts.jsonl"),
         )
+
+    def _get_or_load_run(self, run_id: str) -> ManagedRun:
+        """Single-flight per-run_id loader: concurrent cache misses build strictly ONE authoritative ManagedRun."""
         with self._lock:
-            self._runs[run_id] = mrun
-        return mrun
+            existing = self._runs.get(run_id)
+            if existing is not None:
+                return existing
+            load_lock = self._run_load_locks.setdefault(run_id, threading.Lock())
+
+        with load_lock:
+            with self._lock:
+                existing = self._runs.get(run_id)
+                if existing is not None:
+                    return existing
+            mrun = self._load_run_from_disk(run_id)
+            with self._lock:
+                self._runs[run_id] = mrun
+            return mrun
 
     def _ensure_engine_for_resume(self, mrun: ManagedRun) -> SimulationEngine:
-        """Reconstruct deterministic engine in an ISOLATED temp DB, verify state/digests, THEN swap safely."""
+        """Reconstruct deterministic engine in an ISOLATED temp DB, verify ALL config/state digests, THEN swap safely."""
         if mrun.engine is not None:
             return mrun.engine
 
-        ckpt_file = mrun.run_dir / "checkpoint.json"
-        if not ckpt_file.exists():
+        if not (mrun.run_dir / "current.json").exists():
             raise ConflictError(
                 "LEGACY_READONLY_RUN",
-                "该历史仿真缺少 v0.3.1 可验证检查点（checkpoint.json），仅支持只读查看，禁止静默续算",
+                "该历史仿真缺少 v0.3.2 可验证分代检查点（current.json），仅支持只读查看，禁止静默续算",
             )
 
-        try:
-            ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise ConflictError("CORRUPT_CHECKPOINT", f"检查点文件损坏，无法恢复：{exc}") from exc
+        _, ptr, ckpt = self._read_active_generation_checkpoint(mrun.run_dir)
+        assert ptr is not None and ckpt is not None
 
         if ckpt.get("checkpoint_version") != CHECKPOINT_VERSION:
             raise ConflictError(
                 "CHECKPOINT_VERSION_MISMATCH",
                 f"检查点版本不兼容：saved={ckpt.get('checkpoint_version')} current={CHECKPOINT_VERSION}",
             )
+        if ckpt.get("engine_version") != ENGINE_VERSION:
+            raise ConflictError(
+                "ENGINE_VERSION_MISMATCH",
+                f"引擎版本不兼容：saved={ckpt.get('engine_version')} current={ENGINE_VERSION}",
+            )
+        if ckpt.get("run_id") != mrun.run_id:
+            raise ConflictError("RUN_ID_MISMATCH", f"检查点 run_id 不一致：{ckpt.get('run_id')} != {mrun.run_id}")
 
         cur_fp = compute_code_fingerprint()
         if ckpt.get("code_fingerprint") != cur_fp:
@@ -585,8 +723,15 @@ class SimManager:
                 "仿真内核或策略代码指纹已变化，拒绝续跑旧检查点（原数据已保留，请新建运行）",
             )
 
-        cfg = ckpt["scenarios_config"]
-        params = ckpt["strategy_params"]
+        cfg = ckpt.get("scenarios_config")
+        params = ckpt.get("strategy_params")
+        if not isinstance(cfg, dict) or not isinstance(params, dict):
+            raise ConflictError("CORRUPT_CHECKPOINT", "检查点缺少冻结的 scenarios_config 或 strategy_params")
+        if canonical_sha256(cfg) != ckpt.get("scenarios_config_digest"):
+            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "检查点 scenarios_config 摘要不匹配（已保留原数据）")
+        if canonical_sha256(params) != ckpt.get("strategy_params_digest"):
+            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "检查点 strategy_params 摘要不匹配（已保留原数据）")
+
         bp = generate_world_blueprint(
             preset=ckpt["preset"],
             shock_name=ckpt["shock_name"],
@@ -607,7 +752,7 @@ class SimManager:
                 raise ConflictError("MISSING_STRATEGY_MAP", f"检查点缺少主体 {a.agent_id} 的策略映射")
             strategies[a.agent_id] = build_strategy(code)
 
-        # Build & verify in isolated temp directory FIRST — NEVER touch existing sim.db before verification passes!
+        # Build & verify in isolated temp directory FIRST — NEVER touch existing sim.db/WAL before verification passes!
         tmp_dir = mrun.run_dir / f".resume_tmp_{uuid.uuid4().hex[:8]}"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         tmp_db = tmp_dir / "sim.db"
@@ -631,7 +776,7 @@ class SimManager:
             if eng._current_s < target_sim_s:
                 eng.advance_empty_gap_to(target_sim_s)
 
-            # Strict verification of exact clock, event cursor, state_digest, and result_digest!
+            # Strict verification of exact clock, event cursor, state_digest (covering strategy_params!), and result_digest!
             actual_state_digest = eng.compute_state_digest()
             actual_summary = eng.summarize(expect_drained=eng._finished)
             diffs: list[str] = []
@@ -641,6 +786,8 @@ class SimManager:
                 diffs.append(f"sim_time_s={eng._current_s}!={target_sim_s}")
             if actual_state_digest != ckpt.get("state_digest"):
                 diffs.append(f"state_digest={actual_state_digest[:12]}!={str(ckpt.get('state_digest'))[:12]}")
+            if actual_state_digest != ptr.get("state_digest"):
+                diffs.append(f"ptr.state_digest={actual_state_digest[:12]}!={str(ptr.get('state_digest'))[:12]}")
             if ckpt.get("result_digest") and actual_summary["result_digest"] != ckpt["result_digest"]:
                 diffs.append(f"result_digest={actual_summary['result_digest'][:12]}!={str(ckpt['result_digest'])[:12]}")
             if diffs:
@@ -652,14 +799,12 @@ class SimManager:
             # Verification passed! Atomically promote verified DB to run_dir/sim.db and rebind handle cleanly.
             eng.close()
             final_db = mrun.run_dir / "sim.db"
-            # Remove stale WAL/SHM sidecars of old DB only AFTER tmp_db is verified and closed!
             for sidecar in (Path(f"{final_db}-wal"), Path(f"{final_db}-shm")):
                 if sidecar.exists():
                     sidecar.unlink()
             os.replace(str(tmp_db), str(final_db))
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-            # Rebind engine's DB connection onto the promoted final_db path cleanly!
             eng.db_path = final_db
             eng.service.db.db_path = final_db
             eng.service.db._persistent_conn = eng.service.db.connect()
@@ -683,8 +828,19 @@ class SimManager:
         for p in sorted(self.sim_runs_dir.iterdir(), reverse=True):
             if not p.is_dir() or p.name.startswith("."):
                 continue
+            if p.name in seen:
+                continue
+            cur_f = p / "current.json"
             mf = p / "meta.json"
-            if mf.exists() and p.name not in seen:
+            if cur_f.exists():
+                try:
+                    ptr = json.loads(cur_f.read_text(encoding="utf-8"))
+                    g_mf = p / str(ptr["dir"]) / "meta.json"
+                    if g_mf.exists():
+                        mf = g_mf
+                except Exception:
+                    pass
+            if mf.exists():
                 try:
                     m = json.loads(mf.read_text(encoding="utf-8"))
                     if m.get("status") == "RUNNING":
@@ -775,7 +931,10 @@ class SimManager:
                 raise ConflictError("LEGACY_READONLY_RUN", "旧版仿真仅支持只读查看")
 
         if not mrun.write_lock.acquire(blocking=False):
-            return {"run_id": run_id, "status": "RUNNING", "meta": dict(mrun.meta)}
+            with mrun.state_lock:
+                if mrun.status == "RUNNING":
+                    return {"run_id": run_id, "status": "RUNNING", "meta": dict(mrun.meta)}
+                raise ConflictError("RUN_IN_PROGRESS", "仿真当前正有并发写操作执行，不能虚报 RUNNING，请稍后重试")
 
         try:
             eng = self._ensure_engine_for_resume(mrun)
@@ -842,8 +1001,13 @@ class SimManager:
     def pause_run(self, run_id: str) -> dict[str, Any]:
         mrun = self._get_or_load_run(run_id)
         mrun.pause_event.set()
-        mrun.stopped_event.wait(timeout=10.0)
-        return self.get_run_state(run_id)
+        stopped = mrun.stopped_event.wait(timeout=10.0)
+        if not stopped:
+            raise ConflictError("PAUSE_TIMEOUT", "等待后台仿真在事件边界安全停稳超时")
+        state = self.get_run_state(run_id)
+        if state["status"] == "RUNNING":
+            raise ConflictError("PAUSE_FAILED", "暂停请求未能使后台运行退出 RUNNING 状态")
+        return state
 
     def get_run_events(
         self,
@@ -922,9 +1086,12 @@ class SimManager:
         with mrun.state_lock:
             meta = dict(mrun.meta)
 
-        ckpt_file = mrun.run_dir / "checkpoint.json"
-        if ckpt_file.exists():
-            ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
+        ckpt: dict[str, Any] | None = None
+        if (mrun.run_dir / "current.json").exists():
+            _, _, ckpt = self._read_active_generation_checkpoint(mrun.run_dir)
+        elif (mrun.run_dir / "checkpoint.json").exists():
+            ckpt = json.loads((mrun.run_dir / "checkpoint.json").read_text(encoding="utf-8"))
+        if ckpt:
             cfg = ckpt["scenarios_config"]
             params = ckpt["strategy_params"]
             base_codes = dict(ckpt.get("strategy_codes") or {})
