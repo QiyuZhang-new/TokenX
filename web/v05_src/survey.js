@@ -130,6 +130,11 @@
   function syncVisibility() {
     const consent = document.getElementById("q-consent").value;
     const uses = document.getElementById("q-uses").value;
+    for (const id of ["btn-export-json", "btn-export-csv", "btn-preview-row"]) {
+      document.getElementById(id).disabled = !consent;
+    }
+    document.getElementById("preview-json-box").style.display = "none";
+    document.getElementById("export-status").textContent = "";
     document.getElementById("sec-screen").style.display = consent === "1" ? "block" : "none";
     document.getElementById("sec-main").style.display = consent === "1" && uses === "YES" ? "block" : "none";
     document.getElementById("msg-no-consent").style.display = consent === "0" ? "block" : "none";
@@ -158,6 +163,7 @@
           <div class="field">
             <label for="q-consent">知情同意（必选）</label>
             <select id="q-consent">
+              <option value="" selected disabled>请选择是否参与</option>
               <option value="1">我同意匿名参与本次课程研究聚合统计</option>
               <option value="0">不同意（直接结束，不收集后续内容）</option>
             </select>
@@ -398,4 +404,7 @@
   }
 
   mount();
+  if (window !== window.parent && window.location.href === "about:srcdoc") {
+    document.querySelector(".nav-link").hidden = true;
+  }
 })();

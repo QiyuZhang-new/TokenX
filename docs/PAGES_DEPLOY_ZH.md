@@ -1,10 +1,10 @@
-# TokenX v0.5.1 GitHub Pages 上线与复核手册
+# TokenX v0.5.2 GitHub Pages 上线与复核手册
 
 > **安全与范围声明**：本工作流（[`.github/workflows/pages.yml`](../.github/workflows/pages.yml)）默认采用手动触发（`workflow_dispatch`），构建（`build`）、测试（`test`）与部署（`deploy`）三个任务严格隔离：
 > - `build` 仅从仓库已跟踪的 `evidence_v05/public/` 与 `web/v05_src/` 构建到干净的 `site_stage/` 并通过 `include-hidden-files: true` 保留 `.nojekyll`，写入 `<meta name="tokenx-build">` 版本标记；
 > - `test` 先删除 checkout 中的旧 `site/` 再下载同一份 `tokenx-v05-site-stage` 产物，通过项目固定锁文件（`package.json` + `package-lock.json`）执行 `npm ci`、`npx playwright install --with-deps chromium`、纯函数单测与真实 Chromium 端到端测试（含 6,012 点前端逐点对账，不依赖 `NODE_PATH`）；
 > - `deploy` 独占 `pages: write` / `id-token: write` 权限，仅上传经验证的白名单静态目录（绝不带入 `.db`、问卷答卷、测试夹具、日志或源码树）。
-> - **当前线上状态（只读探测结果）**：截至本版检查，`https://qiyuzhang-new.github.io/TokenX/` 返回 HTTP `404`（尚未在线启用）。
+> - 发布源为 GitHub Actions。当前发布记录请在 [Pages 工作流](https://github.com/QiyuZhang-new/TokenX/actions/workflows/pages.yml) 中查看。
 
 ---
 
@@ -18,7 +18,7 @@
 
 ## 二、上线后一键自动化复核命令
 
-部署完成后，在本地执行显式线上验收命令（核对 HTTP 200、`<meta name="tokenx-build">` 与本地构建一致、所有静态资源、关键交互与零报错，避免把 404 或旧页面误判为成功）：
+> - 发布源为 GitHub Actions。当前发布记录请在 [Pages 工作流](https://github.com/QiyuZhang-new/TokenX/actions/workflows/pages.yml) 中查看。
 
 ```bash
 make check-live-pages LIVE_URL=https://qiyuzhang-new.github.io/TokenX/

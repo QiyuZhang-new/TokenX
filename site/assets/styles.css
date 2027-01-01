@@ -560,3 +560,157 @@ pre.code-box {
   th, td { padding: 6px 7px; font-size: 12px; }
   .nav-btn, .nav-link { padding: 5px 9px; font-size: 12px; }
 }
+
+/* v0.5.2 — the same components serve the hosted and single-file editions. */
+:root {
+  --font-sans:"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+  --bg:#f2f5f7; --text:#132d3d; --header-bg:#0b2436; --text-sec:#445e70;
+  --blue:#135882; --teal:#00735e; --vermilion:#af480f; --border:#d6e1e7;
+  --radius:13px; --shadow:0 2px 4px #132f4005;
+}
+button, select { font-family:inherit; }
+button { touch-action:manipulation; }
+button:disabled,button:disabled:hover { opacity:.63; cursor:default; background:#eff3f6; color:#49606d; border-color:#d6e1e7; }
+.topbar {border:0}
+.topbar-inner {padding:14px 16px}
+.brand-title {font:800 24px/1.2 "Segoe UI",Arial,sans-serif; letter-spacing:-1px}
+.brand-title::after {content:"";display:inline-block;background:#5be2b6;width:6px;height:6px;border-radius:50%;margin-left:3px}
+.brand-tag {background:none;border:none;color:#afc8d4;padding:0;font-size:12px}
+.nav-btn {border:0;padding:8px 16px;font-weight:500;color:#c5d8e5}
+.nav-btn.active {background:#24516a;color:white;font-weight:700}
+.nav-link {color:#8be8ca}
+.notice-strip {background:#e6eef2;border:none}
+.notice-inner {font-size:12px}
+.container {padding-top:20px}
+.card {min-width:0;padding:18px}
+.section-header h1 {font-size:25px;letter-spacing:-.6px}
+.section-header h2 {font-size:19px;margin:0}
+.section-header {align-items:center}
+.section-sub {line-height:1.75}
+.exchange-guide {
+  background:radial-gradient(ellipse at 88% -50%,#145768 0,transparent 65%),#0c2b40;
+  display:grid;grid-template-columns:1.45fr 1fr;gap:40px;align-items:center;
+  color:#fff;border-radius:18px;padding:28px 34px;margin:0 0 22px;
+}
+.overline {font-size:12px;display:flex;gap:8px;align-items:center;font-weight:600;color:#8ce8cf;letter-spacing:1px}
+.mini-time {color:#c1d7e1;font-size:12px;letter-spacing:.1px;border-left:1px solid #64828f;padding-left:15px;margin-left:6px}
+.glow {width:7px;height:7px;background:#73ecc5;border-radius:50%}
+.story h1 {margin:12px 0 8px;font-size:clamp(24px,2.25vw,34px);line-height:1.32;letter-spacing:-.7px}
+.story p {color:#cfdee4;line-height:1.8;font-size:14px;max-width:590px;margin:0 0 18px;min-height:3.6em}
+.story button {font-size:14px;padding:10px 18px;border-radius:8px;font-weight:700;border:0;cursor:pointer}
+#guide-next {color:#003b32;background:#73e5bb}
+#guide-next:hover {background:#a8f4db}
+.ghost {background:#ffffff14;color:white}
+.ghost:hover {background:#ffffff28}
+.ticket {border:1px solid #ffffff30;border-radius:13px;padding:18px 22px;color:#d1e5eb;background:#ffffff09}
+.ticket-header,.ticket-stats {display:flex;gap:12px;align-items:center;justify-content:space-between}
+.ticket-header {border-bottom:1px dashed #ffffff45;padding-bottom:11px}
+.ticket-header b {color:white}
+.ticket-stats {padding:14px 0 10px}
+.ticket-stats div:last-child {text-align:right}
+.ticket-stats span,.ticket small {font-size:12px}
+.ticket-stats b {display:block;color:#84f3ce;font:700 24px var(--font-mono);margin-top:2px}
+.ticket-stats div:last-child b {color:#ffd092}
+.balance-bar {display:flex;border-radius:5px;overflow:hidden;background:#ffffff1a;height:6px;margin-bottom:8px}
+.balance-bar span {background:#72dfb8}
+.balance-bar i {background:#ffbe72}
+.guess-box {background:white;border:1px solid var(--border);border-radius:12px}
+.guess-box strong {color:var(--blue)}
+tr td {line-height:1.65}
+.table-wrap {overscroll-behavior-x:contain}
+.controls-grid {gap:12px}
+.field label {line-height:1.55}
+#calc-results .kpi-strip {grid-template-columns:1fr 1fr}
+#calc-results table {font-size:12px}
+#calc-results th,#calc-results td {white-space:normal; min-width:68px; padding:7px 4px}
+#calc-results td:first-child {min-width:82px}
+#calc-results .badge {white-space:nowrap;font-size:11px}
+#calculator-root .controls-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+#calculator-root .controls-grid .field {justify-content:space-between}
+#calculator-root .section-header .btn-group {gap:6px}
+#calculator-root .kpi-sub {overflow-wrap:anywhere}
+#calculator-root .grid-2 {grid-template-columns:minmax(0,.92fr) minmax(0,1.08fr)}
+.biz-grid {display:grid;grid-template-columns:minmax(325px, .52fr) minmax(0,1fr);gap:14px}
+.biz-grid .card {min-width:0}
+.biz-controls .btn-group {margin:11px 0 0}
+.biz-controls .pill-btn {font-size:12px;padding:4px 10px}
+.biz-controls .btn {font-size:12px;padding:7px 10px}
+.biz-controls .section-sub {font-size:12px;margin-top:12px}
+.fee-input {margin-top:13px}
+.fee-input label {display:flex;justify-content:space-between;font-size:13px;font-weight:600}
+.fee-input output {font-family:var(--font-mono);font-size:14px;color:var(--blue)}
+.fee-input input {display:block;cursor:pointer;accent-color:#0d7867;width:100%;margin:4px 0 0;height:20px;padding:0}
+.biz-numbers {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:16px 0;gap:12px}
+.biz-numbers>div {background:#f1f6f8;padding:11px 14px;border-radius:9px}
+.biz-numbers>div:last-child {background:#e6eef5}
+.biz-numbers small {font-size:13px;color:var(--text-sec)}
+.biz-numbers strong {display:block;font-size:clamp(18px,1.55vw,25px);margin-top:3px}
+.gain {color:#006956}
+.loss {color:#aa4210}
+#biz-chart svg {width:100%;display:block;max-height:240px;font-family:var(--font-mono);font-size:13px;fill:#26475c}
+#biz-cur-status {font-weight:700;margin-top:6px}
+#biz-ci {color:var(--blue)}
+#biz-pairs td,#biz-scale td,#biz-market td {font-variant-numeric:tabular-nums}
+#biz-pairs tr:last-child td {border-bottom:none}
+#survey-dialog {width:min(1030px,96vw);padding:10px 12px;border:0;border-radius:15px;background:#f2f5f7}
+#survey-dialog::backdrop {background:#061c32ab}
+#survey-dialog form {text-align:right;margin:0 0 6px}
+#survey-dialog iframe {border:0;width:100%;height:76vh;background:white}
+@media(max-width:940px){
+  .exchange-guide {gap:22px;padding:22px;grid-template-columns:1.2fr 1fr}
+  .ticket {padding:14px}
+  .ticket-stats b {font-size:21px}
+  #calculator-root .grid-2,.biz-grid {grid-template-columns:minmax(0,1fr)}
+  .biz-numbers strong {font-size:21px}
+  .nav-btn {padding:7px 10px}
+  .brand-tag {display:none}
+  .biz-controls {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 18px;align-items:center}
+  .biz-controls .card-title,.biz-controls .section-sub {grid-column:1/-1;margin:0}
+  .biz-controls .btn-group,.biz-controls .fee-input {margin:0}
+}
+@media(max-width:690px){
+  .topbar-inner {padding:10px 13px;display:block}
+  .brand {align-items:center}
+  .brand-title {font-size:21px}
+  .brand-tag {display:inline;font-size:10px}
+  .nav-tabs {gap:2px;justify-content:space-between;margin-top:8px}
+  .nav-link,.nav-btn {font-size:12px;padding:6px 5px}
+  .notice-inner span {font-size:10px}
+  .notice-inner span+span {display:none}
+  .container {padding:12px}
+  .exchange-guide {grid-template-columns:minmax(0,1fr);padding:20px 17px;gap:18px;border-radius:14px;margin-bottom:16px}
+  .story h1 {font-size:23px}
+  .story p {font-size:13px;margin-bottom:14px;min-height:0}
+  .story button {padding:10px 12px;font-size:13px}
+  .ticket {padding:11px 14px;font-size:12px}
+  .ticket-stats {padding:8px 0 6px}
+  .ticket-header {padding-bottom:6px}
+  .ticket-stats b {font-size:20px}
+  .ticket small {display:none}
+  .balance-bar {margin-bottom:0}
+  .card {padding:13px}
+  .section-header h1 {font-size:21px}
+  .section-header {gap:9px}
+  .pill-btn {font-size:12px;padding:5px 9px}
+  .btn {font-size:13px}
+  .controls-grid {grid-template-columns:1fr 1fr}
+  .kpi-strip {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .kpi-val {font-size:16px}
+  .field input,.field select {min-width:0}
+  .field {min-width:0;justify-content:space-between}
+  .biz-controls {display:block}
+  .biz-controls .btn-group,.biz-controls .fee-input,.biz-controls .field,.biz-controls .section-sub {margin-top:10px}
+  .biz-numbers {gap:4px}
+  .biz-numbers>div {padding:7px 5px}
+  .biz-numbers small {font-size:11px}
+  .biz-numbers strong {font-size:clamp(11px,3.15vw,16px)}
+  #biz-chart svg {font-size:18px}
+  .hero-bar,.guess-box {padding:12px}
+  .bar-row {font-size:11px}
+  .card-title,.badge {overflow-wrap:anywhere;white-space:normal}
+}
+@media(max-width:365px){
+  .nav-link,.nav-btn {font-size:11px;padding:6px 3px}
+  .story h1 {font-size:20px}
+  .brand-tag {font-size:9px}
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * TokenX v0.5.1 Real Headless Chromium E2E Verification Suite (Node 22 native CDP + dynamic Playwright Chromium fallback).
+ * TokenX v0.5.2 Real Headless Chromium E2E Verification Suite (Node 22 native CDP + dynamic Playwright Chromium fallback).
  *
  * Verifies Desktop (1440x900) & Mobile (390x844), /TokenX/ HTTP subpath + direct file:// offline HTMLs,
  * 90s demo re-confirmation & refund flow, calculator positive/negative/split-speed cases,

@@ -1,9 +1,9 @@
-# TokenX v0.5.1 Workspace Guide
+# TokenX v0.5.2 Workspace Guide
 
 TokenX 是面向个人消费者的 AI 套餐剩余额度 C2C 模拟交易、到期决策与多主体量化回测系统（北京大学《当代量化交易系统的原理与实现》课程期末大作业）。
 
-- **已交引擎与实验基线（v0.4.2，`bfae2ef8b537a3dca5b2cc83c0d1839dc5d71ee1`；v0.5 审查基线 `a8ba0139fa6716fd502fb89d590a5af8e82cfbfa`）**：完整保留 v0.1–v0.4.2 全部代码、测试与 5 组 12 批次 **16,944 轮**回测。**v0.5 / v0.5.1 完全复用 `ENGINE_VERSION = "0.4.2"` 与冻结经济代码指纹（`195ab597021339a3887101c4104610534de84449db433a8e62e407f998d9172c`），未改动 `core/` 或历史实验参数。**
-- **v0.5 / v0.5.1 增量交付内容**：
+- **已交引擎与实验基线（v0.4.2，`bfae2ef8b537a3dca5b2cc83c0d1839dc5d71ee1`；v0.5 审查基线 `a8ba0139fa6716fd502fb89d590a5af8e82cfbfa`）**：完整保留 v0.1–v0.4.2 全部代码、测试与 5 组 12 批次 **16,944 轮**回测。**v0.5–v0.5.2 完全复用 `ENGINE_VERSION = "0.4.2"` 与冻结经济代码指纹（`195ab597021339a3887101c4104610534de84449db433a8e62e407f998d9172c`），未改动 `core/` 或历史实验参数。**
+- **v0.5–v0.5.2 增量交付内容**：
   - 浏览器端可交互工作台与自包含离线双击包（`site/` + `offline/tokenx_v05_offline.html` + `offline/tokenx_v05_survey.html`，基于 `scripts/build_v05_demo_data.py` 驱动真实 C++20 内核生成的 55 个权威案例，零 JS 近似撮合器，含纯函数可单测两阶段串行「我能用完吗？」到期决策计算器 `web/v05_src/calculator.js` 与动态 0–500 bps 扫描实时费率压力测试）；
   - 轻量可复算公开证据包（`evidence_v05/public/`，含逐包配对表 `group_c_lot_pairs.csv`、精确整数固定成本覆盖、100/300/301 bps 种子级 Bootstrap、零依赖标准库联表复算脚本 `recompute_v05_public.py` 与 `SHA256SUMS.json`）；
   - 有证据的用户需求研究与独立无锚定小调查草案管线（`docs/DEMAND_ZH.md`、`docs/SURVEY_KIT_ZH.md`、`survey_v05/`、`scripts/analyze_v05_survey.py`；当前真实一手样本数为 `0`，严格拒绝 `SYNTHETIC_FIXTURE` 混入）；

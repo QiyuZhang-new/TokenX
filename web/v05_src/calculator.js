@@ -1,4 +1,4 @@
-/* TokenX v0.5.1 Pure-Function Expiry Decision Calculator (shared by site/, offline/, and Node unit tests). */
+/* TokenX v0.5.2 Pure-Function Expiry Decision Calculator (shared by site/, offline/, and Node unit tests). */
 (function (root, factory) {
   "use strict";
   const api = factory();
@@ -80,19 +80,20 @@
 
     const buyUsableHours = buyOnlyHours + bothHours;
     const totalUsableWithBuyHours = ownOnlyHours + buyOnlyHours + bothHours;
+    // Keep the full timeline until AFTER feasibility checks (e.g. 50 min at 6 pp/h = 5 pp).
     return {
-      workStartHours: roundTo(w0),
-      workEndHours: roundTo(w1),
-      taskDeadlineHours: roundTo(dl),
-      taskWorkHours: roundTo(taskWorkHours),
-      deliveryHours: roundTo(deliveryHours),
-      ownNaturalHours: roundTo(ownNaturalHours),
-      ownTaskHours: roundTo(ownTaskHours),
-      ownOnlyHours: roundTo(ownOnlyHours),
-      buyOnlyHours: roundTo(buyOnlyHours),
-      bothHours: roundTo(bothHours),
-      buyUsableHours: roundTo(buyUsableHours),
-      totalUsableWithBuyHours: roundTo(totalUsableWithBuyHours),
+      workStartHours: w0,
+      workEndHours: w1,
+      taskDeadlineHours: dl,
+      taskWorkHours: taskWorkHours,
+      deliveryHours: deliveryHours,
+      ownNaturalHours: ownNaturalHours,
+      ownTaskHours: ownTaskHours,
+      ownOnlyHours: ownOnlyHours,
+      buyOnlyHours: buyOnlyHours,
+      bothHours: bothHours,
+      buyUsableHours: buyUsableHours,
+      totalUsableWithBuyHours: totalUsableWithBuyHours,
     };
   }
 
@@ -144,8 +145,11 @@
     }
     const feePct = pFee.value || 0;
     const fric = pFric.value || 0;
-    const feeAmt = (pSell.value * feePct) / 100;
-    const netRecovery = pSell.value - feeAmt - fric;
+    if (feePct > 100) return { ok: false, text: "费率不能超过 100%。" };
+    const priceFen = Math.round(pSell.value * 100);
+    const feeBps = Math.round(feePct * 100);
+    const feeAmt = Math.floor(priceFen * feeBps / 10000) / 100;
+    const netRecovery = priceFen / 100 - feeAmt - fric;
     const netGain = netRecovery - pSelf.value;
     return {
       ok: true,
@@ -241,10 +245,14 @@
 
     const minSpeedToFinishOwn =
       timeline.ownNaturalHours > EPS ? roundTo(ownRemaining / timeline.ownNaturalHours, 4) : null;
-    const minSpeedToFinishTask =
-      taskNeed != null && timeline.totalUsableWithBuyHours > EPS
-        ? roundTo(taskNeed / timeline.totalUsableWithBuyHours, 4)
-        : null;
+    // Capacity is bounded by both quotas, both time windows and their union.
+    // A long own window with an empty quota cannot compensate for late delivery.
+    const requiredRate = (qty, hours) => qty <= EPS ? 0 : hours > 0 ? qty / hours : Infinity;
+    const rate = taskNeed == null || taskNeed > ownRemaining + buyQuotaEff + EPS ? Infinity :
+      Math.max(requiredRate(taskNeed, timeline.totalUsableWithBuyHours),
+        requiredRate(taskNeed - buyQuotaEff, timeline.ownTaskHours),
+        requiredRate(taskNeed - ownRemaining, timeline.buyUsableHours));
+    const minSpeedToFinishTask = Number.isFinite(rate) ? rate : null;
 
     const slow = evaluateSingleSpeed(slowSpeed, { ownRemaining, buyQuotaEff, taskNeed, timeline });
     const fast = evaluateSingleSpeed(fastSpeed, { ownRemaining, buyQuotaEff, taskNeed, timeline });
@@ -286,17 +294,6 @@
       };
     }
 
-    if (altChoice === "WAIT") {
-      return {
-        ...baseResult,
-        code: "NO_BUY_WAIT",
-        tone: "alert-ok",
-        canPromiseSaving: false,
-        title: "无需购买（可无成本等待周期重置）",
-        body: "你选择了等待周期重置，零现金支出且零交割/合规风险，优先等待即可，不应购买二手额度。",
-      };
-    }
-
     if (slow == null && fast == null) {
       const ownThr =
         minSpeedToFinishOwn != null
@@ -327,6 +324,14 @@
       };
     }
 
+    if (!slow || !fast) {
+      return {
+        ...baseResult, code: "SINGLE_SPEED", tone: "alert-amber", canPromiseSaving: false,
+        title: "仅能判断已填写的速度档位",
+        body: "请补充另一档速度，才能比较两种情形。若速度固定，两档可填写相同的数值。",
+      };
+    }
+
     const tiers = [
       slow ? { label: "慢档", res: slow } : null,
       fast ? { label: "快档", res: fast } : null,
@@ -342,6 +347,22 @@
         canPromiseSaving: false,
         title: "无需购买（自有额度足以完成本次唯一任务）",
         body: `不购买时各档均可完成 ${taskNeed} ${unit} 任务（唯一任务口径下消耗不超需求；${idleDesc}）。继续自用即可，无需承担额外花费与交割风险。`,
+      };
+    }
+
+    if (altChoice === "WAIT") {
+      const afterReset = Math.max(0, Math.min(timeline.workEndHours, timeline.taskDeadlineHours)
+        - Math.max(timeline.workStartHours, ownResetHours));
+      const possible = contract === "WEEKLY" && afterReset > EPS &&
+        tiers.every(({ res }) => res.noBuyMaxDoable + afterReset * res.speed + EPS >= taskNeed);
+      return {
+        ...baseResult, code: possible ? "NO_BUY_WAIT" : "WAIT_UNAVAILABLE",
+        tone: possible ? "alert-ok" : "alert-amber", canPromiseSaving: false,
+        title: possible ? "可考虑等待重置，需确认下周期额度" : "无法保证等待重置后按时完成",
+        body: contract === "FIXED" ? "固定点数包到期不会自动补充。请选择其他备选方案。" :
+          `重置后还可工作 ${afterReset.toFixed(2)} 小时。` + (possible ?
+            "仅当新周期额度足够且持续到任务结束时，两档速度均可完成。请核对重置规则。" :
+            "至少一档没有足够时间。请调整工作窗口或比较其他备选方案。"),
       };
     }
 
@@ -437,7 +458,7 @@
         tone: "alert-ok",
         canPromiseSaving: true,
         title: `假设条件下买入可行且净省 ¥${netSaving.toFixed(2)}（最高合理出价 ¥${maxReasonableBid.toFixed(2)}）`,
-        body: `两阶段均通过：① 可行性：买入后各档均可完成 ${taskNeed} ${unit}（交割后保证买包可用 ${timeline.buyUsableHours.toFixed(2)}h）；② 成本比较（不双计任务损失）：不买成本 ¥${avoidableCost.toFixed(2)} vs 买入总支出 ¥${(buyPrice + friction).toFixed(2)}（售价 ¥${buyPrice.toFixed(2)} + 摩擦 ¥${friction.toFixed(2)}）。前提：现实中存在合规可交割渠道。`,
+        body: `两阶段均通过：① 可行性：买入后各档均可完成 ${taskNeed} ${unit}（按所填等待时间估计，买包可用 ${timeline.buyUsableHours.toFixed(2)}h）；② 成本比较（不双计任务损失）：不买成本 ¥${avoidableCost.toFixed(2)} vs 买入总支出 ¥${(buyPrice + friction).toFixed(2)}（售价 ¥${buyPrice.toFixed(2)} + 摩擦 ¥${friction.toFixed(2)}）。前提：现实中存在合规可交割渠道。`,
       };
     }
 

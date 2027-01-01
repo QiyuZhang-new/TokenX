@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure Python stdlib independent recomputation & tamper-detection verifier for TokenX v0.5.1 public evidence.
+"""Pure Python stdlib independent recomputation & tamper-detection verifier for TokenX v0.5.2 public evidence.
 
 Run with `PYTHONPATH="" python3 evidence_v05/public/recompute_v05_public.py` (zero repo imports, zero network).
 Independently recomputes and cross-joins from raw row-level public CSVs:
@@ -137,8 +137,15 @@ def main() -> int:
     seen_spk = set()
     sellers_by_world = defaultdict(list)
     sellers_by_arm_sh = defaultdict(list)
+    same_baseline = {}
+    seller_ids = {f"ws_{i:02d}" for i in range(1,9)} | {f"fs_{i:02d}" for i in range(1,5)}
     for sr in seller_rows:
         spk = (sr["shock_name"], int(sr["master_seed"]), sr["arm_id"], sr["seller_id"])
+        if spk[3] not in seller_ids or spk[2] not in ("REF_B2_S2", "MW_B4_S4"):
+            errs.append(f"Invalid seller or arm: {spk}")
+        baseline_key = spk[:2] + (spk[3],)
+        if same_baseline.setdefault(baseline_key, sr["n_net_utility_fen"]) != sr["n_net_utility_fen"]:
+            errs.append(f"Seller N baseline differs across arms: {spk}")
         if spk in seen_spk:
             errs.append(f"Duplicate PK in group_c_seller_vs_n.csv: {spk}")
             break
@@ -183,16 +190,22 @@ def main() -> int:
     lp_by_world = defaultdict(list)
     lp_groups = defaultdict(lambda: {"n": 0, "r_paid": 0, "m_paid": 0, "dw": 0, "dc": 0, "m_3h": 0})
     lp_by_seed = defaultdict(list)
+    matched_terms = {}
     for lr in lp_rows:
         sh, sd, slot = lr["shock_name"], int(lr["master_seed"]), lr["lot_slot"]
         lpk = (sh, sd, slot)
+        identity = (lr["contract_type"], int(lr["entry_term_s"]))
+        if (identity[0] not in {"WEEKLY", "FIXED"} or identity[1] not in (10800, 18000, 32400)
+                or slot not in {f"L{i:02d}" for i in range(1,13)}
+                or matched_terms.setdefault((sd, slot), identity) != identity):
+            errs.append(f"Inconsistent lot type or term: {lpk}")
         if lpk in seen_lpk:
             errs.append(f"Duplicate PK in group_c_lot_pairs.csv: {lpk}")
             break
         seen_lpk.add(lpk)
         rs, rf, rp, rw = int(lr["r_settled"]), int(lr["r_failed"]), int(lr["r_paid_fen"]), int(lr["r_welfare_fen"])
         ms, mf, mp, mw = int(lr["m_settled"]), int(lr["m_failed"]), int(lr["m_paid_fen"]), int(lr["m_welfare_fen"])
-        if rs not in (0, 1) or ms not in (0, 1):
+        if rs not in (0, 1) or ms not in (0, 1) or min(rf, mf) < 0:
             errs.append(f"Invalid settled flag on {lpk}")
         if (rs == 0 and rp != 0) or (rs == 1 and rp <= 0) or (ms == 0 and mp != 0) or (ms == 1 and mp <= 0):
             errs.append(f"Settled/paid invariant violated on {lpk}")
@@ -222,6 +235,10 @@ def main() -> int:
             if len(wlist) != 12:
                 errs.append(f"Expected 12 lot pairs on {(sh, sd)}, got {len(wlist)}")
                 continue
+            for arm, col in (("REF_B2_S2", 2), ("MW_B4_S4", 6)):
+                seller_prices = sorted(p for _, _, pays in sellers_by_world[(sh, sd, arm)] for p in pays)
+                if seller_prices != sorted(x[col] for x in wlist if x[col]):
+                    errs.append(f"Seller prices differ from lot prices: {(sh, sd, arm)}")
             sm_r, sm_m = by_pk[(sh, sd, "REF_B2_S2")], by_pk[(sh, sd, "MW_B4_S4")]
             if (
                 sum(x[0] for x in wlist) != int(sm_r["settled_count"])
@@ -317,6 +334,40 @@ def main() -> int:
                             )
                     cells_checked += 1
 
+    # Independently rebuild all 24 full integer sweeps, including temporary reversals.
+    leads = summ["fee_stress_test"]["lead_scan_0_500"]
+    for scope, shocks in SCOPES:
+        n = len(shocks) * 120
+        curves = {}
+        for arm in ("REF_B2_S2", "MW_B4_S4"):
+            freq = [item for sh in shocks for item in freq_by_arm_sh[(arm, sh)]]
+            curves[arm] = [sum((p * b // 10000) * cnt for p, cnt in freq) for b in range(501)]
+        for cid, ok_cost, fail_cost in COST_SCENARIOS:
+            net = []
+            for arm, fees in curves.items():
+                worlds = [by_pk[(sh, seed, arm)] for sh in shocks for seed in range(4001, 4121)]
+                cost = sum(int(w["settled_count"]) * ok_cost + int(w["failed_count"]) * fail_cost for w in worlds)
+                net.append([fee-cost for fee in fees])
+            r, m = net
+            first = next((i for i in range(501) if m[i] > r[i]), None)
+            last = next((i for i in range(500,-1,-1) if m[i] <= r[i]), -1)
+            sustained = last + 1 if last < 500 else None
+            expected = {
+                "scan_range_bps": [0, 500],
+                "r_breakeven_bps": next((i for i,v in enumerate(r) if v >= 0), None),
+                "m_breakeven_bps": next((i for i,v in enumerate(m) if v >= 0), None),
+                "first_m_gt_r_bps": first,
+                "sustained_m_gt_r_start_bps": sustained,
+                "sustained_m_gt_r_range_bps": None if sustained is None else [sustained, 500],
+                "at_301": {
+                    "r_contrib_fen": r[301], "m_contrib_fen": m[301], "diff_contrib_fen": m[301]-r[301],
+                    "r_per_world_fen": round(r[301]/n,3), "m_per_world_fen": round(m[301]/n,3),
+                    "diff_per_world_fen": round((m[301]-r[301])/n,3),
+                },
+            }
+            if leads[cid][scope] != expected:
+                errs.append(f"Lead scan or 301 bps contribution mismatch on {cid}/{scope}")
+
     # 8. Verify 4-group lot attribution & seed-level bootstrap CIs (100, 300, 301 bps)
     attr = summ["fee_stress_test"]["lot_pair_attribution_100bps_10_15"]["groups"]
     for grp in ("both_settled", "m_only_settled", "r_only_settled", "neither_settled"):
@@ -324,6 +375,7 @@ def main() -> int:
         ag = attr[grp]
         if (
             ag["lot_count"] != g["n"]
+            or ag["m_entry_3h_count"] != g["m_3h"]
             or ag["r_paid_fen"] != g["r_paid"]
             or ag["m_paid_fen"] != g["m_paid"]
             or ag["delta_welfare_fen"] != g["dw"]
@@ -378,7 +430,7 @@ def main() -> int:
     print(f"[OK] 1. SHA256SUMS verified ({len(declared)} files)")
     print(f"[OK] 2. Group C personal: mean={c_prim['mean']:+.2f} CI95={c_prim['ci95']} | abs_loss R={r_abs}/600 -> B4={b4_abs}/600 | expiry R={r_exp}/{r_bgt} ({r_exp/r_bgt*100:.2f}%) -> B4={b4_exp}/{b4_bgt} ({b4_exp/b4_bgt*100:.2f}%)")
     print(f"[OK] 3. Fee 100bps (10/15): R={ex_r['contribution_per_world_fen']:+.3f}/world (fee={ex_r['fee_revenue_fen']}, cost={ex_r['variable_cost_fen']}) | M={ex_m['contribution_per_world_fen']:+.3f}/world (fee={ex_m['fee_revenue_fen']}, cost={ex_m['variable_cost_fen']}) | M BASE={ex_m_base['contribution_per_world_fen']:+.3f} (min={be_tbl['base']['BASE']['MW_B4_S4']}bps) | M SLOW={ex_m_slow['contribution_per_world_fen']:+.3f} (min={be_tbl['base']['SLOW_DELIVERY']['MW_B4_S4']}bps)")
-    print(f"[OK] 4. Exhaustive check: {cells_checked}/384 grid cells, {be_checked}/48 breakevens, 14400 seller rows, 7200 lot pairs (both={lp_groups['both_settled']['dc']:+d}, m_only={lp_groups['m_only_settled']['dc']:+d}, r_only={lp_groups['r_only_settled']['dc']:+d}, neither={lp_groups['neither_settled']['dc']:+d}), 100/300/301 bootstrap CIs")
+    print(f"[OK] 4. Exhaustive check: {cells_checked}/384 grid cells, {be_checked}/48 breakevens, 24 full fee scans, 14400 seller rows, 7200 lot pairs (both={lp_groups['both_settled']['dc']:+d}, m_only={lp_groups['m_only_settled']['dc']:+d}, r_only={lp_groups['r_only_settled']['dc']:+d}, neither={lp_groups['neither_settled']['dc']:+d}), 100/300/301 bootstrap CIs")
     print(f"[OK] 5. D3 2h->1h->0.5h: 1.5h settled {g2_54}->{g1_54}->{m_54} | M-G1={d3_m_g1['mean']:+.2f} {d3_m_g1['ci95']} | G1 1h zero-window timeouts={g1_36_to}")
     return 0
 

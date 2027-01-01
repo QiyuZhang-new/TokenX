@@ -1,10 +1,10 @@
 {
   "name": "tokenx-v05-browser-tests",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
-  "description": "Reproducible browser E2E & unit test dependencies for TokenX v0.5.1 static site and offline HTML.",
+  "description": "Reproducible browser E2E & unit test dependencies for TokenX v0.5.2 static site and offline HTML.",
   "scripts": {
-    "test:calc": "node tests/c2c/test_v051_calculator.mjs",
+    "test:calc": "node tests/c2c/test_v051_calculator.mjs && node tests/c2c/test_v052_calculator.mjs",
     "test:browser": "node tests/browser/playwright.spec.mjs",
     "test:cdp": "node tests/browser/verify_v05_browser.mjs",
     "check:live": "node tests/browser/check_live_pages.mjs"

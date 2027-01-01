@@ -46,8 +46,8 @@
       "sha256": "5b1e7c0e95f1b81c2c1675c2866a5cba7b3ba71f86292571a891b435a87661e8"
     },
     "recompute_v05_public.py": {
-      "bytes": 22059,
-      "sha256": "ea71f947e47591b0a9600931fa06c2f4b4adab2b44c2023923ff18f1a76b302c"
+      "bytes": 25319,
+      "sha256": "3a9a2f178e6eecd3def8fe90b40cd6a20f7371a4378ab9dd35fe01d75b158219"
     }
   }
 }

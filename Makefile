@@ -16,7 +16,7 @@ CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Werror -I$(CORE_INC)
 .PHONY: help build-c2c-core c2c-demo test-c2c c2c-check clean-c2c sim-demo sim-check backtest-quick backtest backtest-full backtest-dynamic-quick backtest-v04-suite backtest-v041-suite backtest-v042-suite demo-build demo-serve demo-check check-live-pages business-v05 survey-v05 evidence-v05 verify-v05
 
 help:
-	@echo "TokenX v0.5.1 (reusing v0.4.2 engine) C2C Quota Market & Research targets:"
+	@echo "TokenX v0.5.2 (reusing v0.4.2 engine) C2C Quota Market & Research targets:"
 	@echo "  make demo-build           Build static site (site/) & offline double-click HTML (offline/) + SVG charts"
 	@echo "  make demo-serve           Serve built site locally under /TokenX/ subpath ($(HOST):$(PORT))"
 	@echo "  make demo-check           Run pure calculator tests + real headless Chromium E2E (Desktop+Mobile, 6012 pts)"
@@ -154,8 +154,9 @@ demo-serve: demo-build
 LIVE_URL ?=
 
 demo-check: demo-build
-	@echo "=== Running TokenX v0.5.1 Calculator Unit Tests & Real Headless Chromium E2E ==="
+	@echo "=== Running TokenX v0.5.2 Calculator Unit Tests & Real Headless Chromium E2E ==="
 	node tests/c2c/test_v051_calculator.mjs
+	node tests/c2c/test_v052_calculator.mjs
 	node tests/browser/verify_v05_browser.mjs
 
 check-live-pages:

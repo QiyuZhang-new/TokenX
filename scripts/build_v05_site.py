@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import html
 import json
 import shutil
 from collections import defaultdict
@@ -44,6 +45,7 @@ def _load_bundle_payload(public_dir: Path) -> dict[str, Any]:
 
     # Compact per-arm per-shock counts & welfare sums from group_c_seed_metrics.csv
     arm_shock_counts: dict[str, dict[str, dict[str, int]]] = {
+        "MW_B0_S0": {},
         "REF_B2_S2": {},
         "MW_B4_S4": {},
     }
@@ -62,6 +64,22 @@ def _load_bundle_payload(public_dir: Path) -> dict[str, Any]:
             d["failed"] += int(r["failed_count"])
             d["paid"] += int(r["settled_paid_fen"])
             d["welfare_sum"] += int(r["welfare_fen"])
+
+    # Index the paired public rows for filters. Preserve individual prices:
+    # applying an integer fee to a group total would overstate platform revenue.
+    groups = ("both_settled", "m_only_settled", "r_only_settled", "neither_settled")
+    pairs = defaultdict(list)
+    with (public_dir / "group_c_lot_pairs.csv").open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            pairs[row["shock_name"]].append([
+                groups.index(row["pair_group"]), int(row["entry_term_s"]) // 3600,
+                int(row["contract_type"] == "WEEKLY"),
+                int(row["r_paid_fen"]), int(row["m_paid_fen"]),
+                int(row["r_failed"]), int(row["m_failed"]),
+                int(row["m_welfare_fen"]) - int(row["r_welfare_fen"]),
+            ])
+    if set(pairs) != set(arm_shock_counts["MW_B0_S0"]) or any(len(rows) != 1440 for rows in pairs.values()):
+        raise ValueError("Incomplete Group C pair table")
 
     # Keep only the compact summary fields needed by browser panels (not the huge 17k-line grid array!)
     business_compact = {
@@ -82,20 +100,27 @@ def _load_bundle_payload(public_dir: Path) -> dict[str, Any]:
     }
 
     return {
-        "bundle_version": "v0.5.1-site-bundle-1",
+        "bundle_version": "v0.5.2-site-bundle-1",
         "exchange_grid": exchange_grid,
         "business": business_compact,
         "price_freq": {k: dict(v) for k, v in price_freq.items()},
         "arm_shock_counts": arm_shock_counts,
+        "lot_pairs": dict(pairs),
         "case_4079": case_4079,
         "case_5018": case_5018,
         "case_3039": case_3039,
     }
 
 
-def _render_index_html(*, offline: bool, build_marker: str, css_text: str = "", calc_js_text: str = "", js_text: str = "", bundle_json: str = "") -> str:
+def _render_index_html(*, offline: bool, build_marker: str, css_text: str = "", calc_js_text: str = "", js_text: str = "", bundle_json: str = "", survey_html: str = "") -> str:
+    inline_survey = (
+        '<dialog id="survey-dialog" aria-label="匿名问卷草案">'
+        '<form method="dialog"><button type="submit" class="btn">关闭问卷，返回工作台</button></form>'
+        f'<iframe title="独立问卷" loading="lazy" srcdoc="{html.escape(survey_html)}"></iframe></dialog>'
+        if offline and survey_html else ""
+    )
     survey_href = "./tokenx_v05_survey.html" if offline else "./survey.html"
-    mode_badge = "离线自包含单文件版（file:// 零 fetch）" if offline else "静态网页版（支持子路径 /TokenX/）"
+    mode_badge = "离线版" if offline else "网页版"
     head_assets = (
         f"<style>\n{css_text}\n</style>"
         if offline
@@ -112,7 +137,7 @@ def _render_index_html(*, offline: bool, build_marker: str, css_text: str = "", 
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="tokenx-build" content="{build_marker}" />
-  <title>TokenX v0.5.1｜同一包 AI 额度，晚 1 秒为什么会换一个成交对象？</title>
+  <title>TokenX v0.5.2｜同一包 AI 额度，晚 1 秒为什么会换一个成交对象？</title>
   {head_assets}
 </head>
 <body>
@@ -120,21 +145,22 @@ def _render_index_html(*, offline: bool, build_marker: str, css_text: str = "", 
     <div class="topbar-inner">
       <div class="brand">
         <span class="brand-title">TokenX</span>
-        <span class="brand-tag">v0.5.1 · 个人 AI 额度跨期限撮合与决策工作台</span>
+        <span class="brand-tag">AI 套餐额度交易所  /  v0.5.2</span>
       </div>
       <nav class="nav-tabs" aria-label="主工作区切换">
-        <button type="button" class="nav-btn active" data-tab="workbench" aria-selected="true">1. 撮合现场</button>
-        <button type="button" class="nav-btn" data-tab="calculator" aria-selected="false">2. 我能用完吗？</button>
-        <button type="button" class="nav-btn" data-tab="research" aria-selected="false">3. 研究与商业面板</button>
-        <a class="nav-link" href="{survey_href}">匿名需求问卷 →</a>
+        <button type="button" class="nav-btn active" data-tab="workbench" aria-selected="true">撮合现场</button>
+        <button type="button" class="nav-btn" data-tab="calculator" aria-selected="false">到期试算</button>
+        <button type="button" class="nav-btn" data-tab="research" aria-selected="false">策略回测</button>
+        <button type="button" class="nav-btn" data-tab="business" aria-selected="false">商业测算</button>
+        <a class="nav-link" href="{survey_href}">问卷草案 ↗</a>
       </nav>
     </div>
   </header>
 
   <div class="notice-strip">
     <div class="notice-inner">
-      <span><strong>模拟边界：</strong>课程离线模拟人民币与模拟额度（无真实资金、账号或厂商过户） · 北京时间 UTC+8</span>
-      <span><strong>规则来源：</strong>引擎预计算，浏览器交互回放（真实 C++20 撮合 + SQLite 账本） · {mode_badge}</span>
+      <span>课程模拟交易 · 无真实资金或账号转移 · 北京时间 UTC+8</span>
+      <span>55 个 C++20 撮合案例 · SQLite 账本回放 · {mode_badge}</span>
     </div>
   </div>
 
@@ -153,10 +179,11 @@ def _render_index_html(*, offline: bool, build_marker: str, css_text: str = "", 
   </main>
 
   <footer class="footer">
-    <span>TokenX v0.5 · 北京大学《当代量化交易系统的原理与实现》课程项目 · 复用 v0.4.2 确定性交易引擎</span>
-    <span>一手匿名问卷当前真实样本数：0（点击顶部「匿名需求问卷」可查看独立无锚定题本并本地导出）</span>
+    <span>TokenX v0.5.2 · 北京大学《当代量化交易系统的原理与实现》课程项目 · 复用 v0.4.2 确定性交易引擎</span>
+    <span>一手问卷样本 0 份 · 问卷仅供预览和本地导出</span>
   </footer>
 
+{inline_survey}
   {body_scripts}
 </body>
 </html>
@@ -181,7 +208,7 @@ def _render_survey_html(*, offline: bool, build_marker: str, css_text: str = "",
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="tokenx-build" content="{build_marker}" />
-  <title>TokenX v0.5.1｜AI 套餐额度使用匿名小调查（独立无锚定）</title>
+  <title>TokenX v0.5.2｜AI 套餐额度使用匿名小调查（独立无锚定）</title>
   {head_assets}
 </head>
 <body>
@@ -219,16 +246,16 @@ def build_site(public_dir: Path, site_dir: Path, offline_dir: Path) -> dict[str,
     app_js = (SRC_DIR / "app.js").read_text(encoding="utf-8")
     survey_js = (SRC_DIR / "survey.js").read_text(encoding="utf-8")
 
-    # Deterministic content-based deployment marker (v0.5.1-<12hex>) for online verification
+    # Deterministic content-based deployment marker (v0.5.2-<12hex>) for online verification
     marker_hash = hashlib.sha256(
         (
-            bundle["exchange_grid"]["code_fingerprint"]
-            + json.dumps(bundle["business"]["fee_stress_summary"]["lot_pair_attribution_100bps_10_15"]["total"], sort_keys=True)
-            + calc_js
-            + app_js
+            json.dumps(bundle, ensure_ascii=False, separators=(",", ":"))
+            + _render_index_html(offline=False, build_marker="")
+            + _render_survey_html(offline=False, build_marker="")
+            + css_text + calc_js + app_js + survey_js
         ).encode("utf-8")
     ).hexdigest()[:12]
-    build_marker = f"v0.5.1-{marker_hash}"
+    build_marker = f"v0.5.2-{marker_hash}"
     bundle["build_marker"] = build_marker
 
     bundle_json = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"))
@@ -253,6 +280,7 @@ def build_site(public_dir: Path, site_dir: Path, offline_dir: Path) -> dict[str,
     offline_dir.mkdir(parents=True, exist_ok=True)
     offline_main = offline_dir / "tokenx_v05_offline.html"
     offline_survey = offline_dir / "tokenx_v05_survey.html"
+    survey_html = _render_survey_html(offline=True, build_marker=build_marker, css_text=css_text, survey_js_text=survey_js)
     offline_main.write_text(
         _render_index_html(
             offline=True,
@@ -261,11 +289,12 @@ def build_site(public_dir: Path, site_dir: Path, offline_dir: Path) -> dict[str,
             calc_js_text=calc_js,
             js_text=app_js,
             bundle_json=bundle_json_safe,
+            survey_html=survey_html,
         ),
         encoding="utf-8",
     )
     offline_survey.write_text(
-        _render_survey_html(offline=True, build_marker=build_marker, css_text=css_text, survey_js_text=survey_js),
+        survey_html,
         encoding="utf-8",
     )
 

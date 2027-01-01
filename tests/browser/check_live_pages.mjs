@@ -67,8 +67,8 @@ async function main() {
 
     await page.goto(baseUrl, { waitUntil: "networkidle" });
     const liveMarker = await page.getAttribute('meta[name="tokenx-build"]', "content");
-    if (!liveMarker || !liveMarker.startsWith("v0.5.1-")) {
-      throw new Error(`Live deployment missing v0.5.1 build marker (got: ${liveMarker})`);
+    if (!liveMarker || !liveMarker.startsWith("v0.5.2-")) {
+      throw new Error(`Live deployment missing v0.5.2 build marker (got: ${liveMarker})`);
     }
     if (expectedMarker && liveMarker !== expectedMarker) {
       throw new Error(`Stale live deployment: live marker ${liveMarker} != local ${expectedMarker}`);

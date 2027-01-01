@@ -55,7 +55,7 @@ REQUIRED_COLUMNS = [
 
 SPECIAL_PRICE_CODES = {"REFUSE", "UNSURE", ""}
 HORIZONS = ("2h", "4h", "8h")
-CANDIDATE_PRICES_CNY = [0, 5, 8, 10, 11, 12, 14, 15, 16, 17, 18, 20, 22, 24, 25, 30]
+CANDIDATE_PRICES_CNY = range(31)
 SMALL_CELL_THRESHOLD = 5
 
 
@@ -79,8 +79,8 @@ def _parse_price_field(raw: Any, field: str, row_idx: int) -> tuple[str, int | N
 
 
 def _load_raw_rows(input_path: Path) -> list[dict[str, Any]]:
-    if not input_path.exists():
-        return []
+    if not input_path.is_file():
+        raise SurveyValidationError(f"Survey file not found: {input_path}")
     suffix = input_path.suffix.lower()
     if suffix == ".csv":
         with input_path.open("r", encoding="utf-8", newline="") as f:
@@ -137,7 +137,10 @@ def _compute_overlap_curve(
     b_key = f"buyer_wtp_{horizon}"
     s_key = f"seller_wta_{horizon}"
     curve: list[dict[str, Any]] = []
-    for p in CANDIDATE_PRICES_CNY:
+    # Demand is constant between adjacent observed bids. Supply increases
+    # with integer price, so checking each bid also captures maxima above 30.
+    bids = {r["_parsed"][b_key][1] for r in eligible_rows if r["_parsed"][b_key][0] == "AMOUNT"}
+    for p in sorted(set(CANDIDATE_PRICES_CNY) | bids):
         p_fen = p * 100
         fee_fen = (p_fen * fee_bps) // 10000
         seller_net_fen = p_fen - fee_fen
@@ -182,6 +185,8 @@ def analyze_survey(
     allow_synthetic: bool = False,
     fee_bps: int = 100,
 ) -> dict[str, Any]:
+    if not 0 <= fee_bps <= 10000:
+        raise SurveyValidationError("Fee must be in [0, 10000] bps")
     raw_rows: list[dict[str, Any]] = []
     for p in input_paths:
         raw_rows.extend(_load_raw_rows(p))
@@ -215,6 +220,8 @@ def analyze_survey(
         src = str(row.get("data_source", "")).strip().upper()
         if not src:
             raise SurveyValidationError(f"Row {idx} missing data_source")
+        if src not in {"WEB_LOCAL_EXPORT", "REAL_DATA", "SYNTHETIC_FIXTURE"}:
+            raise SurveyValidationError(f"Row {idx} invalid data_source")
         sources_seen.add(src)
         is_syn = "SYNTHETIC_FIXTURE" in src
         if is_syn and not allow_synthetic:

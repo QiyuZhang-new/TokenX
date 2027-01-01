@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TokenX v0.5.1 independent verifier, structured doc-table auditor, boundary sampler & 9-attack tamper suite.
+"""TokenX v0.5.2 independent verifier, structured doc-table auditor, boundary sampler & 9-attack tamper suite.
 
 Offline mode (default) performs ZERO network access:
   1. Verifies ENGINE_VERSION ("0.4.2"), code_fingerprint untouched, and data/c2c/tokenx_c2c.db absent.
@@ -48,6 +48,7 @@ for p in (SRC_DIR, SCRIPTS_DIR):
 from tokenx.c2c.sim.accounting import ENGINE_VERSION
 from tokenx.c2c.sim.experiment import compute_code_fingerprint
 import build_v05_demo_data as demo_builder
+import build_v05_site
 
 EXPECTED_ENGINE_VERSION = "0.4.2"
 EXPECTED_CODE_FINGERPRINT = "195ab597021339a3887101c4104610534de84449db433a8e62e407f998d9172c"
@@ -174,7 +175,7 @@ def verify_structured_doc_tables(doc_path: Path, pub_dir: Path, errs: list[str],
                 if matched_row is None:
                     errs.append(f"{doc_label}: lot-pair attribution table missing row '{label}'")
                     continue
-                nums = [c.replace(",", "").replace("+", "") for c in matched_row[1:]]
+                nums = [c.split()[0].replace(",", "").removeprefix("+") if c else "" for c in matched_row[1:]]
                 exp_n = str(exp["n"])
                 exp_rp = str(exp["r_paid"])
                 exp_mp = str(exp["m_paid"])
@@ -182,11 +183,11 @@ def verify_structured_doc_tables(doc_path: Path, pub_dir: Path, errs: list[str],
                 exp_dc = str(exp["dc"])
                 if not (
                     len(nums) >= 5
-                    and exp_n in nums[0]
-                    and exp_rp in nums[1]
-                    and exp_mp in nums[2]
-                    and exp_dw in nums[3]
-                    and exp_dc in nums[4]
+                    and exp_n == nums[0]
+                    and exp_rp == nums[1]
+                    and exp_mp == nums[2]
+                    and exp_dw == nums[3]
+                    and exp_dc == nums[4]
                 ):
                     errs.append(
                         f"{doc_label}: lot-pair row '{label}' mismatch: got {matched_row} expected "
@@ -201,14 +202,80 @@ def verify_structured_doc_tables(doc_path: Path, pub_dir: Path, errs: list[str],
     m_w = round(sum(int(r["welfare_fen"]) for r in sm_rows if r["arm_id"] == "MW_B4_S4") / 600.0, 2)
     r_w = round(sum(int(r["welfare_fen"]) for r in sm_rows if r["arm_id"] == "REF_B2_S2") / 600.0, 2)
     n_w = round(sum(int(r["welfare_fen"]) for r in sm_rows if r["arm_id"] == "MW_B0_S0") / 600.0, 2)
-    found_nrm = False
-    for tbl in tables:
-        flat = " ".join(_norm_cell(c).replace(",", "") for row in tbl for c in row)
-        if f"{n_w:.2f}" in flat and f"{r_w:.2f}" in flat and f"{m_w:.2f}" in flat:
-            found_nrm = True
-            break
-    if not found_nrm:
-        errs.append(f"{doc_label}: missing structured N/R/M table with exact welfares ({n_w:.2f}, {r_w:.2f}, {m_w:.2f})")
+    normalized = [[[_norm_cell(c) for c in row] for row in t] for t in tables]
+    def first(cell):
+        return cell.split()[0].replace(",", "") if cell else ""
+    welfare = [f"{v:.2f}" for v in (n_w,r_w,m_w)]
+    is_report = "BUSINESS_V05_ZH" in doc_label
+    if is_report:
+        rows = [r for tbl in normalized for r in tbl[1:] if r[0].startswith("系统原始总福利")]
+        got = [first(x) for x in rows[0][1:4]] if len(rows) == 1 else []
+    else:
+        rows = [r for tbl in normalized if tbl[0][0].startswith("市场模式") for r in tbl[1:]]
+        got = [first(r[4]) for arm,r in zip("NRM",rows) if len(r)>4 and r[0].startswith(arm+" ")]
+    if got != welfare:
+        errs.append(f"{doc_label}: wrong N/R/M welfare cells {got}, expected {welfare}")
+    if not is_report:
+        return
+
+    # The standalone verifier recomputes the JSON grids from transaction-level inputs.
+    fee = json.loads((pub_dir/"business_v05_summary.json").read_text(encoding="utf-8"))["fee_stress_test"]
+    def check_table(header, expected):
+        matches = [t for t in normalized if any(header in cell for cell in t[0])]
+        if len(matches)!=1 or len(matches[0])-1 != len(expected):
+            errs.append(f"{doc_label}: missing/duplicate table or rows: {header}")
+            return
+        for row, exp in zip(matches[0][1:],expected):
+            if row[:len(exp)] != exp:
+                errs.append(f"{doc_label}: {header} mismatch {row[:len(exp)]} expected {exp}")
+
+    names = {"base":"基准 (10/15)", "zero":"零成本 (0/0)", "low":"低成本 (5/8)", "high":"高成本 (20/30)"}
+    eq = "FIVESHOCKEQ"
+    def raw(scope):
+        return "FIVE_SHOCK_EQ" if scope == eq else "SLOW_DELIVERY" if scope == "SLOWDELIVERY" else "BASE"
+    lead_rows = []
+    for cid, scope in [("base",eq),("base","BASE"),("base","SLOWDELIVERY"),("zero",eq),("low",eq),("high",eq)]:
+        v = fee["lead_scan_0_500"][cid][raw(scope)]
+        start = v["sustained_m_gt_r_start_bps"]
+        fst = v["first_m_gt_r_bps"]
+        sl = "五情景等权 (600)" if scope == eq else f"{scope} (120)"
+        label = "> 500（未反超）" if fst is None else str(fst)
+        if cid=="base" and scope==eq:
+            label += "（300 回落）"
+        lead_rows.append([names[cid], sl, f"{v['r_breakeven_bps']} / {v['m_breakeven_bps']}", label,
+                          f"{start}–500" if start is not None else "无（500 内未反超）",
+                          " / ".join(f"{v['at_301'][k+'_per_world_fen']:+.3f}" for k in ("r","m","diff"))])
+    check_table("首次严格高于", lead_rows)
+    scale_rows = []
+    for cid, scope, rate in ([("base",eq,x) for x in (0,100,300,500)] +
+         [("base","BASE",100),("base","SLOWDELIVERY",100),("zero",eq,100),("low",eq,100),("high",eq,100)]):
+        arms = [fee["grid"][cid][raw(scope)][arm][str(rate)] for arm in ("REF_B2_S2","MW_B4_S4")]
+        line = [names[cid], "五情景等权" if scope==eq else scope, f"{rate} bps"]
+        line.extend(f"{a['contribution_fen']/a['n_worlds']:+.3f}" for a in arms)
+        for a in arms:
+            w = a["seller_worse_vs_n"]
+            line.append(" → ".join(f"{100*w[key]/w['den']:.2f}%" for key in ("before_num","after_num")))
+        for key in ("worlds_needed","settled_trades_needed"):
+            values = [a["fixed_cost_coverage"]["monthly_lean"][key] for a in arms]
+            line.append(" / ".join(f"{v:,}" if v is not None else "不可行" for v in values))
+        scale_rows.append(line)
+    check_table("覆盖 100,000 分固成", scale_rows)
+    boot = []
+    for rate in (100,300,301):
+        v = fee["m_minus_r_bootstrap_10k"][str(rate)]
+        boot.append([f"{rate} bps ({rate/100:.2f}%)", f"{v['mean']:+.3f}",
+                    "[" + ", ".join(f"{x:+.3f}" for x in v["ci95"]) + "]", " / ".join(map(str, v["wtl"]))])
+    check_table("种子胜/平/负",boot)
+    terms = []
+    for h in (3,5,9):
+        part = [r for r in lp_rows if int(r["entry_term_s"]) == h*3600]
+        def count(key):
+            return sum(int(r[key]) for r in part)
+        def contribution(side):
+            return sum(int(r[side+"_paid_fen"])//100 for r in part)-10*count(side+"_settled")-15*count(side+"_failed")
+        terms.append([f"{h} 小时", f"{len(part):,}", f"{count('r_settled'):,}", f"{count('m_settled'):,}",
+          f"{count('m_welfare_fen')-count('r_welfare_fen'):+,}", f"{contribution('m')-contribution('r'):+,}"])
+    check_table("入场期限",terms)
 
 
 def _check_markdown_links(repo_root: Path, errs: list[str], allow_missing_screenshot: bool = False) -> None:
@@ -408,7 +475,7 @@ def _run_negative_tamper_tests(pub_dir: Path, readme_path: Path, errs: list[str]
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Independent verifier for TokenX v0.5.1 deliverables.")
+    parser = argparse.ArgumentParser(description="Independent verifier for TokenX v0.5.2 deliverables.")
     parser.add_argument("--public-dir", type=Path, default=REPO_ROOT / "evidence_v05" / "public")
     parser.add_argument("--site-dir", type=Path, default=REPO_ROOT / "site")
     parser.add_argument("--offline-dir", type=Path, default=REPO_ROOT / "offline")
@@ -478,14 +545,26 @@ def main() -> int:
     verify_structured_doc_tables(args.readme, args.public_dir, errs, doc_label="README.md")
     verify_structured_doc_tables(REPO_ROOT / "docs" / "BUSINESS_V05_ZH.md", args.public_dir, errs, doc_label="docs/BUSINESS_V05_ZH.md")
 
-    # Check Pages URL honesty without unconditionally forbidding a genuinely verified live URL
+    # Rebuild both targets in isolation. A fresh build must match every published byte.
+    with tempfile.TemporaryDirectory() as td:
+        fresh = Path(td)
+        build_v05_site.build_site(args.public_dir, fresh/"site", fresh/"offline")
+        def artifacts(directory):
+            return {str(f.relative_to(directory)): f.read_bytes() for f in directory.rglob("*") if f.is_file()}
+        for key, actual in (("site",args.site_dir), ("offline",args.offline_dir)):
+            if artifacts(actual) != artifacts(fresh/key):
+                errs.append(f"{key} differs from clean build. Run make demo-build.")
+
+    # Offline audit of recorded URL and build only. --check-live-url runs the actual browser check.
     readme_text = args.readme.read_text(encoding="utf-8")
-    live_url_hits = re.findall(r"https://[a-zA-Z0-9_-]+\.github\.io/TokenX/[^\s)\]]*", readme_text)
-    if live_url_hits and not args.verified_live_url:
-        # Only reject if it is presented as already live (e.g., clickable markdown link `[...](https://...github.io/TokenX/)`)
-        # rather than an explicit "not yet live" note.
-        if re.search(r"\[[^\]]+\]\(https://[a-zA-Z0-9_-]+\.github\.io/TokenX/", readme_text):
-            errs.append("README.md links a github.io/TokenX/ URL as live without --verified-live-url verification!")
+    urls = re.findall(r"\[[^\]]+\]\((https://[a-zA-Z0-9_-]+\.github\.io/TokenX/[^\s)]*)\)", readme_text)
+    receipt = REPO_ROOT/"docs"/"pages_deployment.json"
+    published = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else {}
+    allowed_url = args.verified_live_url or published.get("url","")
+    if urls and (not allowed_url or any(url.split("#")[0] != allowed_url for url in urls)):
+        errs.append("README Pages URL does not match the verified deployment URL.")
+    if urls and not args.verified_live_url and published.get("build_marker") != bundle["build_marker"]:
+        errs.append("Deployment record does not match current build.")
 
     _check_markdown_links(REPO_ROOT, errs, allow_missing_screenshot=args.allow_missing_screenshot)
 

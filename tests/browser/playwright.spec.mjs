@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * TokenX v0.5.1 Reproducible Playwright Real Chromium E2E Suite (project devDependency, zero NODE_PATH).
+ * TokenX v0.5.2 Reproducible Playwright Real Chromium E2E Suite (project devDependency, zero NODE_PATH).
  *
  * Verifies:
  *  - /TokenX/ subpath on Desktop (1440x900) & Mobile (390x844), zero errors/404s/outbound/overflow
@@ -134,7 +134,7 @@ async function main() {
     // 1. Desktop /TokenX/ + 90s demo flow (lock A 15 -> late 1s new preview prompt -> lock B 11 -> D -> D+1 refund 40/0)
     await page.goto(baseUrl, { waitUntil: "networkidle" });
     const buildMeta = await page.getAttribute('meta[name="tokenx-build"]', "content");
-    assert.ok(buildMeta && buildMeta.startsWith("v0.5.1-"), `Missing v0.5.1 build meta: ${buildMeta}`);
+    assert.ok(buildMeta && buildMeta.startsWith("v0.5.2-"), `Missing v0.5.2 build meta: ${buildMeta}`);
 
     await page.click("#btn-submit-order");
     assert.ok((await page.textContent("#wb-stage-badge")).includes("ORD-A"));
@@ -205,6 +205,66 @@ async function main() {
     }, expected6012);
     assert.equal(browserMismatches.length, 0, `6012-point mismatch: ${JSON.stringify(browserMismatches)}`);
 
+    // Real pointer/key paths catch DOM replacement bugs that fill() and synthetic input miss.
+    await page.click('[data-tab="workbench"]');
+    await page.click("#btn-reset-wb");
+    for (const state of ["ORD-A", "尚未冻结", "ORD-B", "仍处于待交割", "全额退款"]) {
+      await page.click("#guide-next");
+      assert.ok((await page.textContent("#wb-stage-badge")).includes(state));
+    }
+    assert.equal(await page.isDisabled("#btn-submit-order"), true);
+    await page.click("#guide-next");
+    const work = page.locator("#c-work");
+    for (const val of ["15", "35", "3.5", "3.25", "0.5", "20", "12.5"]) {
+      await work.press("Control+a");
+      await work.press("Backspace");
+      await work.pressSequentially(val);
+      assert.equal(await work.inputValue(),val);
+    }
+    await work.press("Backspace"); await work.press("7");
+    assert.equal(await work.inputValue(),"12.7");
+    await work.press("Control+a"); await work.pressSequentially("1");
+    for (const [id,v] of Object.entries({rem:0,wait:10,slow:6,fast:6,need:5})) await page.fill("#c-"+id,String(v));
+    assert.equal(await page.getAttribute("#calc-decision-box","data-calc-code"),"BUY_SAVES");
+    await page.click('[data-tab="business"]');
+    for (const id of ["bps","cok","cfail"]) {
+      await page.click("#btn-biz-reset");
+      const slider = page.locator("#inp-"+id);
+      await slider.scrollIntoViewIfNeeded();
+      const rect = await slider.boundingBox();
+      const max = Number(await slider.getAttribute("max")), start = Number(await slider.inputValue());
+      const dragTo = v => page.mouse.move(rect.x+8+(rect.width-16)*v/max,rect.y+rect.height/2);
+      await dragTo(start); await page.mouse.down();
+      for (let i=1; i<=6; i++) await dragTo(start+(0.8*max-start)*i/6);
+      await page.mouse.up();
+      const after = Number(await slider.inputValue());
+      assert.ok(Math.abs(after-0.8*max)<=1, id+" drag stopped at "+after);
+      await slider.press("ArrowLeft"); assert.equal(Number(await slider.inputValue()),after-1);
+    }
+    const costs = async (id,v) => page.locator("#inp-"+id).evaluate((s,x)=>{
+      s.value = String(x); s.dispatchEvent(new Event("input",{bubbles:true}));
+    },v);
+    await costs("cok",15); await costs("cfail",44); await costs("bps",499);
+    assert.ok((await page.textContent("#btn-dyn-lead")).includes("回落"));
+    assert.equal(await page.textContent("#biz-mr-diff"),"+0.088 分");
+    await page.click('[data-bps="500"]');
+    assert.equal(await page.textContent("#biz-mr-diff"),"-0.203 分");
+    await page.click("#btn-slow");
+    const deltas = () => page.locator("#biz-pairs tr").evaluateAll(rows=>rows.map(r=>+r.dataset.delta));
+    assert.deepEqual(await deltas(),[-4912,4170,-219,-1590]);
+    await page.click("#btn-biz-reset");
+    await page.click('[data-bps="0"]');
+    assert.equal((await deltas())[0],0);
+    await page.click('[data-bps="100"]');
+    await page.click('[data-grouping="hours"]');
+    assert.deepEqual(await deltas(),[-7325,-1921,-8271]);
+    await page.selectOption("#sel-shock-scope","SELLER_RETURN");
+    assert.ok((await page.textContent("#biz-market")).includes("8608.750"));
+    await page.selectOption("#sel-shock-scope","BASE");
+    assert.ok((await page.textContent("#biz-market")).includes("3893.750"));
+    assert.ok((await page.textContent("#btn-dyn-lead")).includes("257 bps"));
+    await page.click("#btn-biz-reset");
+
     await page.reload({ waitUntil: "networkidle" });
     assert.ok(await page.isVisible("#panel-research.active"));
 
@@ -230,6 +290,15 @@ async function main() {
       assert.equal(await page.getAttribute("#calc-decision-box", "data-calc-code"), "INFEASIBLE_EVEN_WITH_BUY");
       const surveyHref = await page.getAttribute(".nav-link", "href");
       assert.equal(surveyHref, "./tokenx_v05_survey.html");
+      await page.click(".nav-link");
+      const frame = page.frameLocator("#survey-dialog iframe");
+      await frame.locator("#q-consent").waitFor({state:"visible", timeout:6000});
+      assert.equal(await frame.locator("#q-consent").inputValue(), "");
+      assert.equal(await frame.locator("#btn-export-csv").isDisabled(),true);
+      await frame.locator("#q-consent").selectOption("1");
+      assert.ok(await frame.locator("#sec-screen").isVisible());
+      await page.click("#survey-dialog form button");
+      assert.ok(!(await page.isVisible("#survey-dialog")));
     }
 
     assert.equal(errors.length, 0, `Browser errors: ${errors.join("; ")}`);
