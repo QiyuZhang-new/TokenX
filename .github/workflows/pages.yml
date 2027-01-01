@@ -1,4 +1,4 @@
-name: Build, Test, and Deploy TokenX v0.5.1 Static Site to GitHub Pages
+name: Build, Test, and Deploy TokenX Static Site to GitHub Pages
 
 on:
   workflow_dispatch:
@@ -55,7 +55,8 @@ jobs:
   test:
     name: Unit & Real Chromium E2E Test Built Site under /TokenX/
     needs: build
-    runs-on: ubuntu-latest
+    # Playwright 1.52 provides a Chromium dependency list for Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
