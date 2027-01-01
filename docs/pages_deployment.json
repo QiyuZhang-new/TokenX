@@ -1,0 +1,11 @@
+{
+  "url": "https://qiyuzhang-new.github.io/TokenX/",
+  "build_marker": "v0.5.2-a2d3e3f1ee83",
+  "source_commit": "e253d97f90b8a3b79bedc8a7b53de516c7f46a8b",
+  "actions_run": "https://github.com/QiyuZhang-new/TokenX/actions/runs/53173478295",
+  "verified_date_beijing": "2027-01-02",
+  "checks": [
+    "GitHub Actions build, 6012-point Playwright reconciliation and deployment",
+    "Edge on public URL: change of counterparty, D+1 refund, 2h calculator, 301 bps with and without slow delivery"
+  ]
+}

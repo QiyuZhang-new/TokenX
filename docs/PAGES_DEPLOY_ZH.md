@@ -4,7 +4,8 @@
 > - `build` 仅从仓库已跟踪的 `evidence_v05/public/` 与 `web/v05_src/` 构建到干净的 `site_stage/` 并通过 `include-hidden-files: true` 保留 `.nojekyll`，写入 `<meta name="tokenx-build">` 版本标记；
 > - `test` 使用 Ubuntu 24.04，适配锁定的 Playwright 1.52。先删除 checkout 中的旧 `site/` 再下载同一份 `tokenx-v05-site-stage` 产物，通过项目固定锁文件（`package.json` + `package-lock.json`）执行 `npm ci`、`npx playwright install --with-deps chromium`、纯函数单测与真实 Chromium 端到端测试（含 6,012 点前端逐点对账，不依赖 `NODE_PATH`）；
 > - `deploy` 独占 `pages: write` / `id-token: write` 权限，仅上传经验证的白名单静态目录（绝不带入 `.db`、问卷答卷、测试夹具、日志或源码树）。
-> - 发布源为 GitHub Actions。当前发布记录请在 [Pages 工作流](https://github.com/QiyuZhang-new/TokenX/actions/workflows/pages.yml) 中查看。
+> - **已发布 [v0.5.2 在线演示](https://qiyuzhang-new.github.io/TokenX/)**。[第 3 次工作流](https://github.com/QiyuZhang-new/TokenX/actions/runs/53173478295) 通过构建、浏览器测试和部署。托管内容对应 [`e253d97f`](https://github.com/QiyuZhang-new/TokenX/commit/e253d97f90b8a3b79bedc8a7b53de516c7f46a8b)，构建标识为 `v0.5.2-a2d3e3f1ee83`。
+> - 2027 年 1 月 2 日（北京时间）使用 Edge 访问公开站点，验证换单、退款、到期试算和慢交割反例。`docs/pages_deployment.json` 记录发布地址和对应构建，离线复核仅检查链接和构建是否相符。
 
 ---
 
@@ -18,7 +19,8 @@
 
 ## 二、上线后一键自动化复核命令
 
-> - 发布源为 GitHub Actions。当前发布记录请在 [Pages 工作流](https://github.com/QiyuZhang-new/TokenX/actions/workflows/pages.yml) 中查看。
+> - **已发布 [v0.5.2 在线演示](https://qiyuzhang-new.github.io/TokenX/)**。[第 3 次工作流](https://github.com/QiyuZhang-new/TokenX/actions/runs/53173478295) 通过构建、浏览器测试和部署。托管内容对应 [`e253d97f`](https://github.com/QiyuZhang-new/TokenX/commit/e253d97f90b8a3b79bedc8a7b53de516c7f46a8b)，构建标识为 `v0.5.2-a2d3e3f1ee83`。
+> - 2027 年 1 月 2 日（北京时间）使用 Edge 访问公开站点，验证换单、退款、到期试算和慢交割反例。`docs/pages_deployment.json` 记录发布地址和对应构建，离线复核仅检查链接和构建是否相符。
 
 ```bash
 make check-live-pages LIVE_URL=https://qiyuzhang-new.github.io/TokenX/

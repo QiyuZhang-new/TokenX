@@ -2,9 +2,11 @@
 
 北京大学《当代量化交易系统的原理与实现》课程期末报告　·　**v0.5.2**
 
+**[在线演示](https://qiyuzhang-new.github.io/TokenX/)**　·　[到期试算](https://qiyuzhang-new.github.io/TokenX/#calculator)　·　[策略回测](https://qiyuzhang-new.github.io/TokenX/#research)　·　[商业测算](https://qiyuzhang-new.github.io/TokenX/#business)
+
 **[下载离线演示](https://raw.githubusercontent.com/QiyuZhang-new/TokenX/main/offline/tokenx_v05_offline.html)**　·　[90 秒演示手册](docs/CLASSROOM_DEMO_ZH.md)　·　[商业分析](docs/BUSINESS_V05_ZH.md)　·　[公开复算数据](evidence_v05/public/)
 
-> 如果浏览器显示 HTML 源码，请将链接另存为 `.html`，用浏览器打开。所有交互都可在本地完成，无需登录或安装依赖。
+> 在线版打开即可体验。离线版可右键另存为 `.html`，双击打开。两种方式都无需登录，输入仅在当前页面计算。
 
 一位同学的周额度今晚到期，另一位同学正赶着交作业，自己的额度却已用完。**买家愿意出多少钱，取决于交割后还剩多少时间。** TokenX 让双方为同一规格的临期额度挂单，按保证使用时长撮合，并用冻结、交割核验和超时退款控制风险。
 
