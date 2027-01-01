@@ -1,8 +1,9 @@
-"""Command-line interface for TokenX v0.4.0 simulation, LEGACY/DYNAMIC paired backtesting, replay, and demo server."""
+"""Command-line interface for TokenX v0.4.2 simulation, LEGACY/DYNAMIC paired backtesting, replay, and demo server."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -11,16 +12,34 @@ from pathlib import Path
 from typing import Any
 
 from tokenx.c2c.sim.engine import SimulationEngine
-from tokenx.c2c.sim.experiment import ALL_SHOCKS, run_backtest_batch
-from tokenx.c2c.sim.rng import ENGINE_VERSION, atomic_write_text, compute_analysis_script_checksums, compute_code_fingerprint
+from tokenx.c2c.sim.experiment import (
+    ALL_SHOCKS,
+    _strict_json_loads,
+    build_experiment_jobs,
+    run_backtest_batch,
+    validate_batch_resume_readonly,
+)
+from tokenx.c2c.sim.rng import (
+    ENGINE_VERSION,
+    SUITE_SCHEMA_VERSION,
+    atomic_write_text,
+    canonical_sha256,
+    compute_analysis_script_checksums,
+    compute_code_fingerprint,
+)
 from tokenx.c2c.sim.scenario import (
     load_experiment_protocol,
     load_experiment_protocol_v041,
+    load_experiment_protocol_v042,
     load_scenarios_config,
     load_strategy_params,
 )
 from tokenx.c2c.sim.strategies import build_strategy
 from tokenx.c2c.sim.workload import generate_world_blueprint
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _parse_seeds(spec: str) -> list[int]:
@@ -172,6 +191,7 @@ def _cmd_backtest_stage(args: argparse.Namespace) -> int:
         "group_b_ablation": ("group_b_ablation", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["group_b_5arm"], True),
         "group_c_oos": ("group_c_oos", "DYNAMIC", list(ALL_SHOCKS), list(range(4001, 4121)), ["group_c_10arm"], True),
         "group_d_shift": ("group_d_shift", "DYNAMIC", ["BASE", "SELLER_RETURN"], list(range(5001, 5065)), ["group_d_36job"], True),
+        "group_e_supplement": ("group_e_supplement", "DYNAMIC", ["BASE"], list(range(5001, 5065)), ["group_e_9job"], True),
     }
     mode, mmode, def_shocks, def_seeds, def_exps, def_abl = mode_map[stage]
     shocks = [s.strip() for s in args.shocks.split(",") if s.strip()] if args.shocks else def_shocks
@@ -212,115 +232,414 @@ def _cmd_backtest_stage(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_backtest_v04_suite(args: argparse.Namespace) -> int:
-    """One-click runner executing all 8 formal batches (7,464 runs total) under a versioned root directory."""
-    proto = load_experiment_protocol()
+def _parse_and_validate_only(
+    only_raw: str | None,
+    batch_order: list[tuple[str, str, str, str, list[str], list[int], list[str], bool]],
+    *,
+    allow_groups: bool = True,
+) -> tuple[list[tuple[str, str, str, str, list[str], list[int], list[str], bool]], str | None]:
+    """Strictly parse --only without silently filtering invalid, blank, duplicate, or zero-job selections."""
+    if only_raw is None:
+        return list(batch_order), None
+    stripped_whole = only_raw.strip()
+    if not stripped_whole:
+        raise ValueError("参数 --only 不能为空或纯空白；如需运行全套请省略 --only")
+
+    raw_parts = only_raw.split(",")
+    valid_slots = {b[1] for b in batch_order}
+    valid_groups = {b[0] for b in batch_order} if allow_groups else set()
+    valid_all = valid_slots | valid_groups
+
+    tokens: list[str] = []
+    seen_tokens: set[str] = set()
+    for part in raw_parts:
+        tok = part.strip()
+        if not tok:
+            raise ValueError(f"参数 --only 包含空白项: {only_raw!r}")
+        if tok in seen_tokens:
+            raise ValueError(f"参数 --only 包含重复项: {tok!r} (原始输入: {only_raw!r})")
+        if tok not in valid_all:
+            raise ValueError(
+                f"参数 --only 包含未知项 {tok!r}（合法项: {sorted(valid_groups) + [b[1] for b in batch_order]}）"
+            )
+        seen_tokens.add(tok)
+        tokens.append(tok)
+
+    selected_rows: list[tuple[str, str, str, str, list[str], list[int], list[str], bool]] = []
+    selected_slot_names: set[str] = set()
+    # Reject overlapping group + slot duplicates (e.g. "B,group_b_ablation")
+    for tok in tokens:
+        matched_here = [b for b in batch_order if (b[1] == tok or (allow_groups and b[0] == tok))]
+        for b in matched_here:
+            if b[1] in selected_slot_names:
+                raise ValueError(f"参数 --only 存在重复覆盖批次 {b[1]!r}（原始输入: {only_raw!r}）")
+            selected_slot_names.add(b[1])
+
+    for b in batch_order:
+        if b[1] in selected_slot_names:
+            selected_rows.append(b)
+    if not selected_rows:
+        raise ValueError(f"参数 --only 未选中任何批次（零作业禁止以成功退出）：{only_raw!r}")
+    return selected_rows, ",".join(tokens)
+
+
+def _run_suite_orchestrator(
+    *,
+    tag: str,
+    proto: dict[str, Any],
+    batch_order: list[tuple[str, str, str, str, list[str], list[int], list[str], bool]],
+    args: argparse.Namespace,
+    allow_groups: bool = True,
+) -> int:
+    """Strict preflight-first, atomic-manifest suite runner shared by v0.4 / v0.4.1 / v0.4.2 suites."""
+    try:
+        if int(args.workers) < 1:
+            raise ValueError(f"--workers 必须为正整数，当前={args.workers}")
+        # Validate preset against BOTH LEGACY and DYNAMIC configs before creating any directory!
+        leg_cfg = load_scenarios_config("LEGACY")
+        dyn_cfg = load_scenarios_config("DYNAMIC")
+        if args.preset not in leg_cfg["presets"] or args.preset not in dyn_cfg["presets"]:
+            raise ValueError(f"非法预设 --preset={args.preset!r}（合法值: {sorted(dyn_cfg['presets'].keys())}）")
+        selected_rows, norm_only = _parse_and_validate_only(args.only, batch_order, allow_groups=allow_groups)
+    except ValueError as exc:
+        print(f"[{tag}] 参数校验失败：{exc}", file=sys.stderr)
+        return 2
+
     out_root = Path(args.out_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
-    batch_order = [
-        ("legacy_quick", "quick", "LEGACY", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["single_buyer", "single_seller", "market_wide"], False),
-        ("legacy_primary", "primary", "LEGACY", ["BASE"], list(range(1001, 1031)), ["primary"], False),
-        ("legacy_full", "full", "LEGACY", list(ALL_SHOCKS), list(range(1001, 1031)), ["single_buyer", "single_seller", "market_wide"], True),
-        ("legacy_b1_4h", "legacy_b1_4h", "LEGACY", ["BASE"], list(range(1001, 1031)), ["b1_4h_only"], False),
-        ("legacy_base_2001_2120", "legacy_base_2001_2120", "LEGACY", ["BASE"], list(range(2001, 2121)), ["legacy_4arm"], False),
-        ("dynamic_quick", "dynamic_quick", "DYNAMIC", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["dynamic_17"], True),
-        ("dynamic_full_1001_1030", "dynamic_full", "DYNAMIC", list(ALL_SHOCKS), list(range(1001, 1031)), ["dynamic_17"], True),
-        ("dynamic_val_3001_3120", "dynamic_val", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["dynamic_17"], True),
-    ]
-    selected = {x.strip() for x in args.only.split(",") if x.strip()} if args.only else None
-    total_done = 0
-    suite_index: dict[str, Any] = {"engine_version": ENGINE_VERSION, "protocol_version": proto["protocol_version"], "batches": {}}
-    for bkey, mode, mmode, shocks, seeds, exps, abl in batch_order:
-        if selected is not None and bkey not in selected:
-            continue
-        bdir = out_root / bkey
-        print(f"=== [v04-suite] Running {bkey} ({mmode}, mode={mode}, workers={args.workers}, resume={args.resume}) ===", flush=True)
-        summary = run_backtest_batch(
-            batch_id=f"{out_root.name}-{bkey}",
+    manifest_path = out_root / "suite_manifest.json"
+    code_fp = compute_code_fingerprint()
+    script_cksums = compute_analysis_script_checksums()
+    proto_ver = str(proto["protocol_version"])
+    total_protocol_runs = int(proto["total_planned_runs"])
+
+    # Compute immutable FULL-PROTOCOL planned batch metadata (read-only!)
+    all_slot_list = [b[1] for b in batch_order]
+    selected_slot_list = [b[1] for b in selected_rows]
+    planned_batches_info: dict[str, dict[str, Any]] = {}
+    for grp, bkey, mode, mmode, shocks, seeds, exps, abl in batch_order:
+        sc_cfg = dyn_cfg if mmode == "DYNAMIC" else leg_cfg
+        jobs_plan, _ = build_experiment_jobs(
             mode=mode,
-            market_mode=mmode,
-            out_dir=bdir,
             preset=args.preset,
             shocks=shocks,
             seeds=seeds,
             experiments=exps,
             include_ablations=abl,
-            max_workers=args.workers,
-            resume=args.resume and (bdir / "progress.json").exists(),
+            out_dir=out_root / bkey,
+            scenarios_cfg=sc_cfg,
+            market_mode=mmode,
         )
-        rc = _check_batch_exit(bkey, summary, bdir)
-        if rc != 0:
-            return rc
-        total_done += int(summary["completed_runs"])
-        suite_index["batches"][bkey] = {
-            "dir": bkey,
-            "market_mode": mmode,
+        pkeys = sorted(j.run_key for j in jobs_plan)
+        if not pkeys:
+            print(f"[{tag}] 批次 {bkey} 计划作业数为 0，拒绝执行", file=sys.stderr)
+            return 2
+        planned_batches_info[bkey] = {
+            "group": grp,
+            "slot": bkey,
             "mode": mode,
-            "completed_runs": summary["completed_runs"],
-            "elapsed_total_s": summary["elapsed_total_s"],
-            "validation_ok": summary["validation_ok"],
-            "code_fingerprint": summary["code_fingerprint"],
-            "config_digest": summary["config_digest"],
+            "market_mode": mmode,
+            "expected_runs": len(pkeys),
+            "planned_run_keys_sha256": canonical_sha256(pkeys),
+            "cross_ref_batch": proto.get("batches", {}).get(bkey, {}).get("cross_ref_batch"),
         }
-        print(
-            f"  -> {bkey} DONE: runs={summary['completed_runs']} elapsed={summary['elapsed_total_s']}s",
-            flush=True,
-        )
-    suite_index["total_completed_runs"] = total_done
-    (out_root / "suite_manifest.json").write_text(json.dumps(suite_index, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[v04-suite] ALL DONE: total_runs={total_done} root={out_root}")
-    return 0
 
-
-def _cmd_backtest_v041_suite(args: argparse.Namespace) -> int:
-    """One-click runner executing all 4 v0.4.1 groups (11 batches, 16,368 formal runs total) with grouped progress."""
-    proto = load_experiment_protocol_v041()
-    out_root = Path(args.out_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
-    batch_order = [
-        # Group A: v0.4.0 frozen baseline compatibility regression (7,464 runs)
-        ("A", "legacy_quick", "quick", "LEGACY", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["single_buyer", "single_seller", "market_wide"], False),
-        ("A", "legacy_primary", "primary", "LEGACY", ["BASE"], list(range(1001, 1031)), ["primary"], False),
-        ("A", "legacy_full", "full", "LEGACY", list(ALL_SHOCKS), list(range(1001, 1031)), ["single_buyer", "single_seller", "market_wide"], True),
-        ("A", "legacy_b1_4h", "legacy_b1_4h", "LEGACY", ["BASE"], list(range(1001, 1031)), ["b1_4h_only"], False),
-        ("A", "legacy_base_2001_2120", "legacy_base_2001_2120", "LEGACY", ["BASE"], list(range(2001, 2121)), ["legacy_4arm"], False),
-        ("A", "dynamic_quick", "dynamic_quick", "DYNAMIC", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["dynamic_17"], True),
-        ("A", "dynamic_full_1001_1030", "dynamic_full", "DYNAMIC", list(ALL_SHOCKS), list(range(1001, 1031)), ["dynamic_17"], True),
-        ("A", "dynamic_val_3001_3120", "dynamic_val", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["dynamic_17"], True),
-        # Group B: supplemental ablation reproduction (600 runs)
-        ("B", "group_b_ablation", "group_b_ablation", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["group_b_5arm"], True),
-        # Group C: brand-new 5-shock OOS validation (6,000 runs)
-        ("C", "group_c_oos", "group_c_oos", "DYNAMIC", list(ALL_SHOCKS), list(range(4001, 4121)), ["group_c_10arm"], True),
-        # Group D: independent distribution-shift stress suite (2,304 runs)
-        ("D", "group_d_shift", "group_d_shift", "DYNAMIC", ["BASE", "SELLER_RETURN"], list(range(5001, 5065)), ["group_d_36job"], True),
-    ]
-    selected = {x.strip() for x in args.only.split(",") if x.strip()} if args.only else None
-
-    manifest_path = out_root / "suite_manifest.json"
-    if args.resume and manifest_path.exists():
-        try:
-            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception:
-            existing_manifest = {}
-    else:
-        existing_manifest = {}
-
-    suite_index: dict[str, Any] = {
+    total_selected_planned = sum(int(planned_batches_info[b]["expected_runs"]) for b in selected_slot_list)
+    plan_payload = {
+        "suite_schema_version": SUITE_SCHEMA_VERSION,
         "engine_version": ENGINE_VERSION,
-        "protocol_version": proto["protocol_version"],
-        "code_fingerprint": compute_code_fingerprint(),
-        "analysis_script_checksums": compute_analysis_script_checksums(),
-        "groups": existing_manifest.get("groups", {}),
-        "batches": existing_manifest.get("batches", {}),
+        "protocol_version": proto_ver,
+        "code_fingerprint": code_fp,
+        "preset": args.preset,
+        "all_slots": all_slot_list,
+        "planned_batches": planned_batches_info,
+        "total_planned_runs": total_protocol_runs,
     }
+    plan_digest = canonical_sha256(plan_payload)
 
-    for grp, bkey, mode, mmode, shocks, seeds, exps, abl in batch_order:
-        if selected is not None and (bkey not in selected and grp not in selected):
-            continue
+    # =========================================================================
+    # STRICT READ-ONLY PREFLIGHT BEFORE CREATING ANY DIRECTORY OR WRITING DISK!
+    # =========================================================================
+    batch_states: dict[str, dict[str, Any]] = {}
+    recorded_batches: dict[str, dict[str, Any]] = {}
+    if not args.resume:
+        if out_root.exists():
+            non_hidden = [p.name for p in out_root.iterdir() if not p.name.startswith(".")]
+            if non_hidden:
+                print(
+                    f"[{tag}] 拒绝新跑覆盖非空目录 {out_root}（现有项: {non_hidden[:6]}）；"
+                    "如需续跑合法中断套件请使用 --resume，或指定全新未占用目录",
+                    file=sys.stderr,
+                )
+                return 2
+        for bkey in all_slot_list:
+            batch_states[bkey] = {
+                "status": "PENDING",
+                "group": planned_batches_info[bkey]["group"],
+                "expected_runs": planned_batches_info[bkey]["expected_runs"],
+                "completed_runs": 0,
+            }
+    else:
+        if not out_root.exists() or not out_root.is_dir():
+            print(f"[{tag}] 指定了 --resume 但套件根目录不存在：{out_root}", file=sys.stderr)
+            return 2
+        if not manifest_path.exists():
+            print(
+                f"[{tag}] 指定了 --resume 但缺少权威套件清单 {manifest_path}，拒绝将空目录或错误目录当作全新运行",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            saved_sm = _strict_json_loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"[{tag}] 套件清单 {manifest_path} 损坏或含重复键（原目录完整保留）：{exc}", file=sys.stderr)
+            return 2
+        if not isinstance(saved_sm, dict):
+            print(f"[{tag}] 套件清单 {manifest_path} 非法对象", file=sys.stderr)
+            return 2
+
+        mismatches: list[str] = []
+        if saved_sm.get("suite_schema_version") != SUITE_SCHEMA_VERSION:
+            mismatches.append(f"suite_schema_version={saved_sm.get('suite_schema_version')!r} != {SUITE_SCHEMA_VERSION!r}")
+        if saved_sm.get("engine_version") != ENGINE_VERSION:
+            mismatches.append(f"engine_version={saved_sm.get('engine_version')!r} != {ENGINE_VERSION!r}")
+        if saved_sm.get("protocol_version") != proto_ver:
+            mismatches.append(f"protocol_version={saved_sm.get('protocol_version')!r} != {proto_ver!r}")
+        if saved_sm.get("code_fingerprint") != code_fp:
+            mismatches.append("code_fingerprint mismatch")
+        if saved_sm.get("plan_digest") != plan_digest:
+            mismatches.append(f"plan_digest={saved_sm.get('plan_digest')!r} != {plan_digest!r}")
+        if mismatches:
+            print(
+                f"[{tag}] --resume 套件计划校验失败（原目录完整保留）：{'; '.join(mismatches)}",
+                file=sys.stderr,
+            )
+            return 2
+
+        saved_states = saved_sm.get("batch_states")
+        if not isinstance(saved_states, dict) or set(saved_states.keys()) != set(all_slot_list):
+            print(f"[{tag}] 套件清单 batch_states 缺失或键集合不匹配", file=sys.stderr)
+            return 2
+        recorded_batches = dict(saved_sm.get("batches") or {})
+        for bkey in all_slot_list:
+            batch_states[bkey] = dict(saved_states[bkey])
+
+        # Validate ALL selected batches READ-ONLY before touching ANY batch (guarantees byte-identical preservation on failure!)
+        for grp, bkey, mode, mmode, shocks, seeds, exps, abl in selected_rows:
+            st_info = saved_states.get(bkey)
+            st_val = st_info.get("status") if isinstance(st_info, dict) else None
+            if not isinstance(st_info, dict) or st_val not in ("PENDING", "IN_PROGRESS", "COMPLETED", "FAILED"):
+                print(f"[{tag}] 批次 {bkey} 状态非法：{st_info!r}", file=sys.stderr)
+                return 2
+            st_val = str(st_val)
+            bdir = out_root / bkey
+            if st_val == "COMPLETED":
+                try:
+                    validate_batch_resume_readonly(
+                        mode=mode,
+                        market_mode=mmode,
+                        out_dir=bdir,
+                        preset=args.preset,
+                        shocks=shocks,
+                        seeds=seeds,
+                        experiments=exps,
+                        include_ablations=abl,
+                        require_completed=True,
+                    )
+                    # Also verify recorded completion evidence hashes!
+                    for h_fld, fname in (
+                        ("manifest_sha256", "manifest.json"),
+                        ("summary_sha256", "summary.json"),
+                        ("runs_csv_sha256", "runs.csv"),
+                        ("progress_sha256", "progress.json"),
+                    ):
+                        exp_h = st_info.get(h_fld)
+                        if not exp_h or _sha256_file(bdir / fname) != exp_h:
+                            raise ValueError(f"已完成批次 {bkey} 的 {fname} 校验和与 suite_manifest 不一致")
+                except Exception as exc:
+                    print(f"[{tag}] 已完成批次 {bkey} 只读复核失败（原目录完整保留）：{exc}", file=sys.stderr)
+                    return 2
+            elif st_val in ("IN_PROGRESS", "FAILED"):
+                # Started batch: if manifest was already published before crash, verify completed; else strictly validate progress.json!
+                if (bdir / "manifest.json").exists() and (bdir / "summary.json").exists() and (bdir / "progress.json").exists():
+                    try:
+                        validate_batch_resume_readonly(
+                            mode=mode,
+                            market_mode=mmode,
+                            out_dir=bdir,
+                            preset=args.preset,
+                            shocks=shocks,
+                            seeds=seeds,
+                            experiments=exps,
+                            include_ablations=abl,
+                            require_completed=True,
+                        )
+                        st_info = dict(st_info)
+                        st_info["_reconcile_completed"] = True
+                    except Exception as exc:
+                        print(f"[{tag}] 中断批次 {bkey} 已发布产物损坏（原目录完整保留）：{exc}", file=sys.stderr)
+                        return 2
+                else:
+                    try:
+                        validate_batch_resume_readonly(
+                            mode=mode,
+                            market_mode=mmode,
+                            out_dir=bdir,
+                            preset=args.preset,
+                            shocks=shocks,
+                            seeds=seeds,
+                            experiments=exps,
+                            include_ablations=abl,
+                            require_completed=False,
+                        )
+                    except Exception as exc:
+                        print(f"[{tag}] 中断批次 {bkey} 断点校验失败（原目录完整保留）：{exc}", file=sys.stderr)
+                        return 2
+            elif st_val == "PENDING":
+                # Explicitly registered unstarted batch of a valid interrupted suite: must not contain corrupt partial files
+                if bdir.exists() and any(not p.name.startswith(".") for p in bdir.iterdir()):
+                    print(
+                        f"[{tag}] 注册为 PENDING 的批次 {bkey} 目录非空（含未登记文件），拒绝冒充未开跑批次续跑（原目录完整保留）",
+                        file=sys.stderr,
+                    )
+                    return 2
+            batch_states[bkey] = dict(st_info)
+
+    # Preflight passed 100%! Now safely create out_root and write atomic suite manifest helper.
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    _CROSS_DEPS: list[tuple[str, str, str]] = [
+        ("legacy_b1_4h_vs_legacy_full", "legacy_b1_4h", "legacy_full"),
+        ("group_b_vs_dynamic_val", "group_b_ablation", "dynamic_val_3001_3120"),
+        ("group_e_vs_group_d", "group_e_supplement", "group_d_shift"),
+    ]
+
+    def _compute_cross_batch_deps() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        all_deps: dict[str, dict[str, Any]] = {}
+        pending_deps: dict[str, dict[str, Any]] = {}
+        for dep_id, src_slot, req_slot in _CROSS_DEPS:
+            if src_slot not in batch_states or req_slot not in batch_states:
+                continue
+            src_done = batch_states[src_slot].get("status") == "COMPLETED"
+            req_done = batch_states[req_slot].get("status") == "COMPLETED"
+            ent = {
+                "source_slot": src_slot,
+                "requires_slot": req_slot,
+                "source_completed": src_done,
+                "requires_completed": req_done,
+                "status": "AVAILABLE" if (src_done and req_done) else "PENDING",
+            }
+            all_deps[dep_id] = ent
+            if src_done and not req_done:
+                pending_deps[dep_id] = ent
+        return all_deps, pending_deps
+
+    def _write_suite_manifest(final_status: str | None = None) -> dict[str, Any]:
+        clean_states = {
+            k: {sk: sv for sk, sv in v.items() if not sk.startswith("_")}
+            for k, v in batch_states.items()
+        }
+        all_done = all(clean_states[k]["status"] == "COMPLETED" for k in all_slot_list)
+        sel_done = all(clean_states[k]["status"] == "COMPLETED" for k in selected_slot_list)
+        first_rec = next((k for k in all_slot_list if clean_states[k]["status"] != "COMPLETED"), None)
+        grp_totals: dict[str, dict[str, Any]] = {}
+        for bk_i in all_slot_list:
+            binfo = recorded_batches.get(bk_i)
+            if not binfo:
+                continue
+            g_i = str(binfo.get("group", planned_batches_info[bk_i]["group"]))
+            g_ent = grp_totals.setdefault(g_i, {"batches": [], "completed_runs": 0, "elapsed_total_s": 0.0})
+            g_ent["batches"].append(bk_i)
+            g_ent["completed_runs"] += int(binfo["completed_runs"])
+            g_ent["elapsed_total_s"] = round(g_ent["elapsed_total_s"] + float(binfo["elapsed_total_s"]), 3)
+        tot_done = sum(int(recorded_batches[k]["completed_runs"]) for k in all_slot_list if k in recorded_batches)
+        tot_elapsed = round(sum(float(recorded_batches[k]["elapsed_total_s"]) for k in all_slot_list if k in recorded_batches), 3)
+        if final_status is not None:
+            s_status = final_status
+        elif all_done:
+            s_status = "COMPLETED"
+        elif sel_done:
+            s_status = "PARTIAL_COMPLETED"
+        else:
+            s_status = "IN_PROGRESS"
+        all_deps, pending_deps = _compute_cross_batch_deps()
+        payload = {
+            "suite_schema_version": SUITE_SCHEMA_VERSION,
+            "engine_version": ENGINE_VERSION,
+            "protocol_version": proto_ver,
+            "code_fingerprint": code_fp,
+            "analysis_script_checksums": script_cksums,
+            "preset": args.preset,
+            "requested_only": norm_only,
+            "selected_slots": selected_slot_list,
+            "is_partial_suite": not all_done,
+            "status": s_status,
+            "plan": plan_payload,
+            "plan_digest": plan_digest,
+            "first_recovery_slot": first_rec,
+            "batch_states": clean_states,
+            "cross_batch_dependencies": all_deps,
+            "pending_cross_batch_dependencies": pending_deps,
+            "groups": grp_totals,
+            "batches": recorded_batches,
+            "total_planned_runs": total_protocol_runs,
+            "selected_planned_runs": total_selected_planned,
+            "completed_runs": tot_done,
+            "total_elapsed_s": tot_elapsed,
+        }
+        atomic_write_text(manifest_path, json.dumps(payload, ensure_ascii=False, indent=2))
+        return payload
+
+    # Reconcile any IN_PROGRESS batch that had already published valid manifest.json before crash
+    for grp, bkey, mode, mmode, shocks, seeds, exps, abl in selected_rows:
+        if batch_states[bkey].get("_reconcile_completed"):
+            bdir = out_root / bkey
+            summ_disk = _strict_json_loads((bdir / "summary.json").read_text(encoding="utf-8"))
+            recorded_batches[bkey] = {
+                "group": grp,
+                "dir": bkey,
+                "market_mode": mmode,
+                "mode": mode,
+                "completed_runs": int(summ_disk["completed_runs"]),
+                "elapsed_total_s": summ_disk["elapsed_total_s"],
+                "validation_ok": bool(summ_disk["validation_ok"]),
+                "code_fingerprint": summ_disk["code_fingerprint"],
+                "config_digest": summ_disk["config_digest"],
+            }
+            batch_states[bkey] = {
+                "status": "COMPLETED",
+                "group": grp,
+                "expected_runs": planned_batches_info[bkey]["expected_runs"],
+                "completed_runs": int(summ_disk["completed_runs"]),
+                "manifest_sha256": _sha256_file(bdir / "manifest.json"),
+                "summary_sha256": _sha256_file(bdir / "summary.json"),
+                "runs_csv_sha256": _sha256_file(bdir / "runs.csv"),
+                "progress_sha256": _sha256_file(bdir / "progress.json"),
+                "config_digest": summ_disk["config_digest"],
+            }
+
+    suite_index = _write_suite_manifest()
+
+    for grp, bkey, mode, mmode, shocks, seeds, exps, abl in selected_rows:
         bdir = out_root / bkey
-        do_resume = bool(args.resume and (bdir / "progress.json").exists())
+        st_cur = batch_states[bkey]["status"]
+        if st_cur == "COMPLETED":
+            print(
+                f"=== [{tag} Group {grp}] Skipping verified COMPLETED {bkey} "
+                f"(runs={batch_states[bkey]['completed_runs']}/{planned_batches_info[bkey]['expected_runs']}) ===",
+                flush=True,
+            )
+            continue
+
+        # ONLY started batches (IN_PROGRESS / FAILED) use resume=True; explicitly PENDING batches start fresh!
+        do_resume = st_cur in ("IN_PROGRESS", "FAILED")
+        batch_states[bkey] = {
+            **batch_states[bkey],
+            "status": "IN_PROGRESS",
+        }
+        _write_suite_manifest()
+
         print(
-            f"=== [v041-suite Group {grp}] Running {bkey} ({mmode}, mode={mode}, workers={args.workers}, resume={do_resume}) ===",
+            f"=== [{tag} Group {grp}] Running {bkey} ({mmode}, mode={mode}, workers={args.workers}, resume={do_resume}) ===",
             flush=True,
         )
         try:
@@ -336,14 +655,28 @@ def _cmd_backtest_v041_suite(args: argparse.Namespace) -> int:
                 include_ablations=abl,
                 max_workers=args.workers,
                 resume=do_resume,
+                allow_overwrite=False,
             )
         except Exception as exc:
-            print(f"[v041-suite] 批次 {bkey} 失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+            batch_states[bkey] = {
+                **batch_states[bkey],
+                "status": "FAILED",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            _write_suite_manifest(final_status="FAILED")
+            print(f"[{tag}] 批次 {bkey} 失败：{type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         rc = _check_batch_exit(bkey, summary, bdir)
         if rc != 0:
+            batch_states[bkey] = {
+                **batch_states[bkey],
+                "status": "FAILED",
+                "error": f"validation_errors={summary.get('validation_errors')}",
+            }
+            _write_suite_manifest(final_status="FAILED")
             return rc
-        suite_index["batches"][bkey] = {
+
+        recorded_batches[bkey] = {
             "group": grp,
             "dir": bkey,
             "market_mode": mmode,
@@ -354,29 +687,94 @@ def _cmd_backtest_v041_suite(args: argparse.Namespace) -> int:
             "code_fingerprint": summary["code_fingerprint"],
             "config_digest": summary["config_digest"],
         }
-        # Recompute grouped totals cleanly from recorded batches
-        grp_totals: dict[str, dict[str, Any]] = {}
-        for bk_i, binfo in suite_index["batches"].items():
-            g_i = str(binfo.get("group", "A"))
-            g_ent = grp_totals.setdefault(g_i, {"batches": [], "completed_runs": 0, "elapsed_total_s": 0.0})
-            g_ent["batches"].append(bk_i)
-            g_ent["completed_runs"] += int(binfo["completed_runs"])
-            g_ent["elapsed_total_s"] = round(g_ent["elapsed_total_s"] + float(binfo["elapsed_total_s"]), 3)
-        suite_index["groups"] = grp_totals
-        suite_index["total_completed_runs"] = sum(int(b["completed_runs"]) for b in suite_index["batches"].values())
-        suite_index["total_elapsed_s"] = round(sum(float(b["elapsed_total_s"]) for b in suite_index["batches"].values()), 3)
-        atomic_write_text(manifest_path, json.dumps(suite_index, ensure_ascii=False, indent=2))
+        batch_states[bkey] = {
+            "status": "COMPLETED",
+            "group": grp,
+            "expected_runs": planned_batches_info[bkey]["expected_runs"],
+            "completed_runs": int(summary["completed_runs"]),
+            "manifest_sha256": _sha256_file(bdir / "manifest.json"),
+            "summary_sha256": _sha256_file(bdir / "summary.json"),
+            "runs_csv_sha256": _sha256_file(bdir / "runs.csv"),
+            "progress_sha256": _sha256_file(bdir / "progress.json"),
+            "config_digest": summary["config_digest"],
+        }
+        suite_index = _write_suite_manifest()
         print(
             f"  -> [Group {grp}] {bkey} DONE: runs={summary['completed_runs']} elapsed={summary['elapsed_total_s']}s "
-            f"(suite_total={suite_index['total_completed_runs']}/16368)",
+            f"(suite_total={suite_index['completed_runs']}/{total_protocol_runs}"
+            f"{' PARTIAL' if suite_index['is_partial_suite'] else ''})",
             flush=True,
         )
 
+    final_tag = "COMPLETED" if all(batch_states[k]["status"] == "COMPLETED" for k in all_slot_list) else "PARTIAL_COMPLETED"
+    suite_index = _write_suite_manifest(final_status=final_tag)
     print(
-        f"[v041-suite] DONE: total_runs={suite_index.get('total_completed_runs', 0)}/16368 "
-        f"elapsed={suite_index.get('total_elapsed_s', 0)}s root={out_root}"
+        f"[{tag}] {final_tag}: total_runs={suite_index.get('completed_runs', 0)}/{total_protocol_runs} "
+        f"(selected={total_selected_planned}) elapsed={suite_index.get('total_elapsed_s', 0)}s root={out_root}"
     )
     return 0
+
+
+def _v040_batch_order() -> list[tuple[str, str, str, str, list[str], list[int], list[str], bool]]:
+    return [
+        ("A", "legacy_quick", "quick", "LEGACY", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["single_buyer", "single_seller", "market_wide"], False),
+        ("A", "legacy_primary", "primary", "LEGACY", ["BASE"], list(range(1001, 1031)), ["primary"], False),
+        ("A", "legacy_full", "full", "LEGACY", list(ALL_SHOCKS), list(range(1001, 1031)), ["single_buyer", "single_seller", "market_wide"], True),
+        ("A", "legacy_b1_4h", "legacy_b1_4h", "LEGACY", ["BASE"], list(range(1001, 1031)), ["b1_4h_only"], False),
+        ("A", "legacy_base_2001_2120", "legacy_base_2001_2120", "LEGACY", ["BASE"], list(range(2001, 2121)), ["legacy_4arm"], False),
+        ("A", "dynamic_quick", "dynamic_quick", "DYNAMIC", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["dynamic_17"], True),
+        ("A", "dynamic_full_1001_1030", "dynamic_full", "DYNAMIC", list(ALL_SHOCKS), list(range(1001, 1031)), ["dynamic_17"], True),
+        ("A", "dynamic_val_3001_3120", "dynamic_val", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["dynamic_17"], True),
+    ]
+
+
+def _v041_batch_order() -> list[tuple[str, str, str, str, list[str], list[int], list[str], bool]]:
+    return [
+        *_v040_batch_order(),
+        ("B", "group_b_ablation", "group_b_ablation", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["group_b_5arm"], True),
+        ("C", "group_c_oos", "group_c_oos", "DYNAMIC", list(ALL_SHOCKS), list(range(4001, 4121)), ["group_c_10arm"], True),
+        ("D", "group_d_shift", "group_d_shift", "DYNAMIC", ["BASE", "SELLER_RETURN"], list(range(5001, 5065)), ["group_d_36job"], True),
+    ]
+
+
+def _v042_batch_order() -> list[tuple[str, str, str, str, list[str], list[int], list[str], bool]]:
+    return [
+        *_v041_batch_order(),
+        ("E", "group_e_supplement", "group_e_supplement", "DYNAMIC", ["BASE"], list(range(5001, 5065)), ["group_e_9job"], True),
+    ]
+
+
+def _cmd_backtest_v04_suite(args: argparse.Namespace) -> int:
+    """One-click runner executing all 8 v0.4.0 batches (7,464 runs total) with strict preflight."""
+    return _run_suite_orchestrator(
+        tag="v04-suite",
+        proto=load_experiment_protocol(),
+        batch_order=_v040_batch_order(),
+        args=args,
+        allow_groups=False,
+    )
+
+
+def _cmd_backtest_v041_suite(args: argparse.Namespace) -> int:
+    """One-click runner executing all 4 v0.4.1 groups (11 batches, 16,368 formal runs total) with strict preflight."""
+    return _run_suite_orchestrator(
+        tag="v041-suite",
+        proto=load_experiment_protocol_v041(),
+        batch_order=_v041_batch_order(),
+        args=args,
+        allow_groups=True,
+    )
+
+
+def _cmd_backtest_v042_suite(args: argparse.Namespace) -> int:
+    """One-click runner executing all 5 v0.4.2 groups (12 batches, 16,944 formal runs total) with strict preflight."""
+    return _run_suite_orchestrator(
+        tag="v042-suite",
+        proto=load_experiment_protocol_v042(),
+        batch_order=_v042_batch_order(),
+        args=args,
+        allow_groups=True,
+    )
 
 
 def _cmd_replay(args: argparse.Namespace) -> int:
@@ -502,7 +900,7 @@ def main(argv: list[str] | None = None) -> int:
     p_f.add_argument("--resume", action="store_true")
     p_f.set_defaults(func=_cmd_backtest_full)
 
-    p_st = sub.add_parser("backtest-stage", help="运行 v0.4 / v0.4.1 分阶段批次")
+    p_st = sub.add_parser("backtest-stage", help="运行 v0.4 / v0.4.1 / v0.4.2 分阶段批次")
     p_st.add_argument(
         "--stage",
         required=True,
@@ -515,6 +913,7 @@ def main(argv: list[str] | None = None) -> int:
             "group_b_ablation",
             "group_c_oos",
             "group_d_shift",
+            "group_e_supplement",
         ],
     )
     p_st.add_argument("--preset", default="standard")
@@ -529,7 +928,7 @@ def main(argv: list[str] | None = None) -> int:
     p_su = sub.add_parser("backtest-v04-suite", help="一键执行 v0.4.0 全部 8 批次 7,464 轮正式回测（支持 --only / --workers / --resume）")
     p_su.add_argument("--preset", default="standard")
     p_su.add_argument("--out-dir", required=True)
-    p_su.add_argument("--only", default="", help="可选逗号分隔批次子集")
+    p_su.add_argument("--only", default=None, help="可选逗号分隔批次子集（省略表示全套）")
     p_su.add_argument("--workers", type=int, default=default_workers)
     p_su.add_argument("--resume", action="store_true")
     p_su.set_defaults(func=_cmd_backtest_v04_suite)
@@ -537,10 +936,18 @@ def main(argv: list[str] | None = None) -> int:
     p_su41 = sub.add_parser("backtest-v041-suite", help="一键执行 v0.4.1 A/B/C/D 四组 11 批次 16,368 轮正式回测（支持 --only / --workers / --resume）")
     p_su41.add_argument("--preset", default="standard")
     p_su41.add_argument("--out-dir", required=True)
-    p_su41.add_argument("--only", default="", help="可选逗号分隔组名(A,B,C,D)或批次名子集")
+    p_su41.add_argument("--only", default=None, help="可选逗号分隔组名(A,B,C,D)或批次名子集（省略表示全套）")
     p_su41.add_argument("--workers", type=int, default=default_workers)
     p_su41.add_argument("--resume", action="store_true")
     p_su41.set_defaults(func=_cmd_backtest_v041_suite)
+
+    p_su42 = sub.add_parser("backtest-v042-suite", help="一键执行 v0.4.2 A/B/C/D/E 五组 12 批次 16,944 轮正式回测（支持 --only / --workers / --resume）")
+    p_su42.add_argument("--preset", default="standard")
+    p_su42.add_argument("--out-dir", required=True)
+    p_su42.add_argument("--only", default=None, help="可选逗号分隔组名(A,B,C,D,E)或批次名子集（省略表示全套）")
+    p_su42.add_argument("--workers", type=int, default=default_workers)
+    p_su42.add_argument("--resume", action="store_true")
+    p_su42.set_defaults(func=_cmd_backtest_v042_suite)
 
     p_r = sub.add_parser("replay", help="按市场模式、种子与策略精确重放单轮仿真")
     p_r.add_argument("--market-mode", default="LEGACY", choices=["LEGACY", "DYNAMIC"])

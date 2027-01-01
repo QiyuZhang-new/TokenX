@@ -1,6 +1,6 @@
-# TokenX 中文课堂演示手册（v0.1 / v0.2 / v0.3.2 / v0.4.0 / v0.4.1）
+# TokenX 中文课堂演示手册（v0.1 / v0.2 / v0.3.2 / v0.4.0 / v0.4.1 / v0.4.2）
 
-本手册面向北京大学《当代量化交易系统的原理与实现》课程现场演示，完整保留 **v0.1/v0.2 跨期限双向撮合两分钟剧本**、**v0.3.2 LEGACY 仿真剧本**与 **v0.4.0 `DYNAMIC` 5–8 分钟剧本**，并在文末新增 **v0.4.1 四组实验、机制反例与 74 次重放课堂演示导引**（附真实可复现种子）。
+本手册面向北京大学《当代量化交易系统的原理与实现》课程现场演示，完整保留 **v0.1/v0.2 跨期限双向撮合两分钟剧本**、**v0.3.2 LEGACY 仿真剧本**、**v0.4.0 `DYNAMIC` 5–8 分钟剧本**与 **v0.4.1 四组实验导引**，并在文末新增 **v0.4.2 E 组三问机制拆解与 `B4_1H` 课堂演示导引**（附真实可复现种子）。
 
 ---
 
@@ -155,4 +155,20 @@ PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --pres
 PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --preset standard --shock BASE --seed 3039 --bg-buyer B2 --bg-seller S2 --target-agent wb_08 --target-strategy B4
 PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --preset standard --shock BASE --seed 3039 --bg-buyer B2 --bg-seller S2 --target-agent wb_08 --target-strategy B4_2H
 PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --preset standard --shock BASE --seed 3001 --bg-buyer B2 --bg-seller S2 --target-agent wb_02 --target-strategy B4_HOLD_RATE
+```
+
+
+---
+
+## 八、v0.4.2 新增课堂演示亮点（E 组 576 轮三问拆解、`B4_1H` 与工程健壮性）
+
+在「仿真与回测 → 3. 配对比较与回测」中，选中本轮套件 `v042-20270101T115659Z-p40-suite` 下的 **A–E 五组 12 个批次**（特别是新增的 **`group_e_supplement`**），即可现场直观展示三条核心课程结论及适用边界：
+
+1. **问题一（D3 卖方协同：并非只有 S4 支持短网格）**：展示 `group_e_supplement` 页面顶部的探索性质横幅与 9 臂汇总表——D3 下 `S2` 背景 `B4 − B4_2H = -63.31`（0 笔超短包），而 `S3`（`+717.30`，58 笔 1.5h 包）与 `S4`（`+644.25`，52 笔 1.5h 包）均能解锁超短包成交，两者差值 `-73.05 [-201.02, +51.11]` 跨零；
+2. **问题二（`2h → 1h → 0.5h` 阶梯拆解与 `B4_1H`）**：对比 D3 下的 `G2 (2h)`、`G1 (1h, B4_1H)` 与 `M (0.5h, B4)`——从 `2h` 降到 `1h` 带来 **`+781.69` 分**增益（1.5h 包 `0 → 65` 笔），但继续降至 `0.5h` 不仅 0 笔成交 1h 包且 52 笔超短包全落 1h 档，反而因放宽最迟交割时间 `D = min(t+600, E−H)` 导致 1.5h 成交降至 `52` 笔、净损 **`-137.44 [-254.66, -31.34]`**（配合 `seed=3039` 重放现场验证）；
+3. **问题三（D4 延迟买盘三重差分）**：虽然延迟买盘将返工期未售可挂暴露从 `27` 抬升至 `72`（可测世界 `5 → 24`），但四格三重差分显示目标卖家净效用 `+25.00 [-3.12, +56.25]` 跨零（自用 `+39.06`、现金 `-14.06`），而全市场福利付出 `-2,471.59` 分（`63/64` 世界下降）的高昂代价。
+
+```bash
+# v0.4.2 新增 B4_1H 策略单轮重放命令
+PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --preset standard --shock BASE --seed 5003 --bg-buyer B4_1H --bg-seller S4
 ```

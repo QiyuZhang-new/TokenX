@@ -104,6 +104,10 @@ def run_sim_checks() -> None:
         "tests.c2c.test_v041_world_cache_and_resume",
         "tests.c2c.test_v041_b4_ablations_and_d_interventions",
         "tests.c2c.test_v041_verifier_negative",
+        "tests.c2c.test_v042_bg_experiment_idempotency",
+        "tests.c2c.test_v042_suite_cli_and_resume",
+        "tests.c2c.test_v042_resume_semantic_and_group_e",
+        "tests.c2c.test_v042_verifier_negative",
     ):
         rc = subprocess.run(
             [sys.executable, "-m", "unittest", mod],
@@ -273,7 +277,7 @@ def run_sim_checks() -> None:
     fp_after = _file_fingerprint(demo_db)
     _assert(fp_before == fp_after, "Original data/c2c/tokenx_c2c.db was modified during sim-check!")
     print("[PASS] 6. Original demo ledger data/c2c/tokenx_c2c.db completely untouched")
-    print("\nALL TokenX v0.4.1 sim-check VERIFICATIONS PASSED!")
+    print("\nALL TokenX v0.4.2 sim-check VERIFICATIONS PASSED!")
 
 
 if __name__ == "__main__":

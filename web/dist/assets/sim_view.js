@@ -1,5 +1,5 @@
 /**
- * TokenX v0.4.1 — 「仿真与回测」交互式前端模块（零 CDN，纯读后端真实 API 结果，支持 LEGACY/DYNAMIC、A/B/C/D 四组批次、B4 消融与 S4、四口径履约率、防连续创建乱序与旧版 N/A 标明）。
+ * TokenX v0.4.2 — 「仿真与回测」交互式前端模块（零 CDN，纯读后端真实 API 结果，支持 LEGACY/DYNAMIC、A/B/C/D/E 五组批次、B4_1H 与消融/S4、原子后台作业状态与导出就绪性一致性、四口径履约率、防连续创建乱序与旧版 N/A 标明）。
  */
 
 import { renderPairedDiffSvg, renderUtilityTimelineSvg } from "./chart.js";
@@ -50,6 +50,9 @@ function classifyDatasetSplit(summ) {
   }
   if (mode === "group_c_oos" || (seeds.length > 0 && Math.min(...seeds) >= 4001 && Math.max(...seeds) <= 4120)) {
     return { label: "C 组全新样本外 (4001–4120 · 五情景主检验)", cls: "badge-pos", stage: "C 组确认性主检验", nature: "全新样本外 (确认性)" };
+  }
+  if (mode === "group_e_supplement" || summ.group_e_summary) {
+    return { label: "E 组补充探索 (5001–5064 · 事后机制)", cls: "badge-warn", stage: "E 组事后补充探索", nature: "事后探索（名义区间）" };
   }
   if (mode === "group_d_shift" || (seeds.length > 0 && Math.min(...seeds) >= 5001)) {
     return { label: "D 组分布变化压力集 (5001–5064)", cls: "badge-warn", stage: "D 组压力测试", nature: "探索性分布变化" };
@@ -121,7 +124,9 @@ export function createSimController({ api, toast }) {
   function schedulePollIfActive() {
     clearPoll();
     const runBusy = state.activeRun && state.activeRun.status === "RUNNING";
-    const expBusy = state.activeExperiment && state.activeExperiment.status === "RUNNING";
+    const expBusy =
+      state.activeExperiment &&
+      (state.activeExperiment.status === "RUNNING" || state.activeExperiment.status === "ACCEPTED");
     if (!runBusy && !expBusy) return;
     const pollRunId = state.activeRunId;
     const pollBatchId = state.activeBatchId;
@@ -235,11 +240,18 @@ export function createSimController({ api, toast }) {
     if (summ) {
       const shocks = summ.shocks || [];
       const gd = summ.group_d_summary && summ.group_d_summary.comparisons;
+      const ge = summ.group_e_summary && summ.group_e_summary.within_batch_comparisons;
       if (gd && Object.keys(gd).length) {
         state.pairedShock = "GROUP_D";
         const gdKeys = Object.keys(gd);
         if (!gdKeys.includes(state.pairedComp)) {
           state.pairedComp = gdKeys[0];
+        }
+      } else if (ge && Object.keys(ge).length) {
+        state.pairedShock = "GROUP_E";
+        const geKeys = Object.keys(ge);
+        if (!geKeys.includes(state.pairedComp)) {
+          state.pairedComp = geKeys[0];
         }
       } else {
         if (shocks.length && !shocks.includes(state.pairedShock)) {
@@ -471,7 +483,7 @@ export function createSimController({ api, toast }) {
         <button class="btn btn-sm ${state.subView === "replay" ? "btn-primary" : ""}" data-sim-sub="replay">1. 市场回放</button>
         <button class="btn btn-sm ${state.subView === "agent" ? "btn-primary" : ""}" data-sim-sub="agent">2. 个人决策</button>
         <button class="btn btn-sm ${state.subView === "paired" ? "btn-primary" : ""}" data-sim-sub="paired">3. 配对比较与回测</button>
-        <span class="sim-badge-synthetic">模拟数据 · 真实撮合账本 (v0.4.0)</span>
+        <span class="sim-badge-synthetic">模拟数据 · 真实撮合账本 (v0.4.2)</span>
         ${
           run
             ? `
@@ -888,6 +900,13 @@ export function createSimController({ api, toast }) {
     const exp = state.activeExperiment;
     const summ = exp && exp.summary;
 
+    const expReady = Boolean(
+      exp &&
+        exp.status === "COMPLETED" &&
+        summ &&
+        exp.export_ready !== false
+    );
+
     const headerBar = `
       <div class="sim-toolbar">
         <div class="field" style="min-width:260px">
@@ -897,7 +916,7 @@ export function createSimController({ api, toast }) {
             ${state.experiments
               .map(
                 (e) =>
-                  `<option value="${esc(e.batch_id)}" ${state.activeBatchId === e.batch_id ? "selected" : ""}>${esc(e.batch_id)} [${esc(e.engine_version || "旧版v0.3")} · ${esc(e.mode || "?")} · ${esc(e.preset || "?")} · ${esc(e.status || "COMPLETED")}]</option>`
+                  `<option value="${esc(e.batch_id)}" ${state.activeBatchId === e.batch_id ? "selected" : ""}>${esc(e.batch_id)} [${esc(e.engine_version || "旧版v0.3")} · ${esc(e.mode || "?")} · ${esc(e.preset || "?")} · ${esc(e.status || "COMPLETED")}${e.exploratory ? " · 探索" : ""}]</option>`
               )
               .join("")}
           </select>
@@ -906,9 +925,14 @@ export function createSimController({ api, toast }) {
         <button class="btn btn-sm" id="sim-btn-run-dyn-quick-exp">后台快速实验 (DYNAMIC demo)</button>
         ${
           state.activeBatchId
-            ? `
+            ? expReady
+              ? `
           <a class="btn btn-sm" href="/api/c2c/sim/experiments/${encodeURIComponent(state.activeBatchId)}/export?format=markdown" target="_blank">导出 report.md</a>
           <a class="btn btn-sm" href="/api/c2c/sim/experiments/${encodeURIComponent(state.activeBatchId)}/export?format=json" target="_blank">导出 JSON</a>
+        `
+              : `
+          <button class="btn btn-sm" disabled title="批次尚未发布完整结果，暂不可导出">导出 report.md (未就绪)</button>
+          <button class="btn btn-sm" disabled title="批次尚未发布完整结果，暂不可导出">导出 JSON (未就绪)</button>
         `
             : ""
         }
@@ -918,9 +942,13 @@ export function createSimController({ api, toast }) {
     if (!exp) {
       return `${headerBar}<div class="panel"><div class="panel-body empty-state">尚无已选配对回测批次。可点击上方按钮启动快速实验，或运行命令行后刷新本页。</div></div>`;
     }
-    if (exp.status === "RUNNING" || !summ) {
+    if (exp.status === "RUNNING" || exp.status === "ACCEPTED") {
       const prog = exp.progress || {};
-      return `${headerBar}<div class="panel"><div class="panel-body"><div class="alert alert-info">配对回测批次 <strong>${esc(exp.batch_id)}</strong> 正在后台执行（状态：${esc(exp.status)}，已完成 ${prog.completed_count || 0}/${prog.total_jobs || "?"} 轮）... 页面将自动刷新。</div>${exp.error_message ? `<div class="alert alert-err">${esc(exp.error_message)}</div>` : ""}</div></div>`;
+      return `${headerBar}<div class="panel"><div class="panel-body"><div class="alert alert-info">配对回测批次 <strong>${esc(exp.batch_id)}</strong> 当前状态：<strong>${esc(exp.status)}</strong>（尝试 #${esc(exp.attempt_no || 1)}，已完成 ${prog.completed_count || 0}/${prog.total_jobs || exp.total_jobs_planned || "?"} 轮，导出就绪：否）... 页面将自动刷新。</div>${exp.error_message ? `<div class="alert alert-err">${esc(exp.error_message)}</div>` : ""}</div></div>`;
+    }
+    if (exp.status === "DISPATCH_FAILED" || exp.status === "INTERRUPTED" || exp.status === "FAILED" || exp.status === "INCOMPLETE" || !summ) {
+      const prog = exp.progress || {};
+      return `${headerBar}<div class="panel"><div class="panel-body"><div class="alert alert-err">配对回测批次 <strong>${esc(exp.batch_id)}</strong> 未完成（状态：<strong>${esc(exp.status)}</strong>，尝试 #${esc(exp.attempt_no || 1)}，已完成 ${prog.completed_count || 0}/${prog.total_jobs || exp.total_jobs_planned || "?"} 轮，导出就绪：否）。${exp.error_code ? ` 错误码：<code>${esc(exp.error_code)}</code>。` : ""}${exp.error_message ? ` 详情：${esc(exp.error_message)}` : ""}</div></div></div>`;
     }
 
     const engineVer = summ.engine_version || (exp.manifest && exp.manifest.engine_version) || "";
@@ -930,10 +958,13 @@ export function createSimController({ api, toast }) {
     const batchMarketMode = summ.market_mode || (exp.manifest && exp.manifest.market_mode) || "LEGACY";
 
     const hasGroupD = Boolean(summ.group_d_summary && summ.group_d_summary.comparisons && Object.keys(summ.group_d_summary.comparisons).length);
-    const shocks = hasGroupD ? ["GROUP_D"] : (summ.shocks || []);
+    const hasGroupE = Boolean(summ.group_e_summary && summ.group_e_summary.within_batch_comparisons && Object.keys(summ.group_e_summary.within_batch_comparisons).length);
+    const shocks = hasGroupD ? ["GROUP_D"] : hasGroupE ? ["GROUP_E"] : (summ.shocks || []);
     const compMap = hasGroupD
       ? summ.group_d_summary.comparisons
-      : ((summ.paired_comparisons_by_shock || {})[state.pairedShock] || {});
+      : hasGroupE
+        ? summ.group_e_summary.within_batch_comparisons
+        : ((summ.paired_comparisons_by_shock || {})[state.pairedShock] || {});
     const compKeys = Object.keys(compMap);
     const activeStats = compMap[state.pairedComp] || null;
     const pt5 = summ.primary_test_v041_5shock_b4_vs_b2 && summ.primary_test_v041_5shock_b4_vs_b2.available
@@ -949,8 +980,38 @@ export function createSimController({ api, toast }) {
       ? (activeStats.underperform_rate ?? activeStats.loss_prob)
       : null;
     const pt5Banner = pt5
-      ? `<div class="alert alert-info" style="margin-bottom:10px"><strong>v0.4.1 确认性主检验（五情景等权平均 d_s，重抽单位=n=${pt5.n_seeds} 个独立种子）</strong>：均值 <strong>${fmtSignedFen(pt5.mean)}</strong>，95% CI <strong>[${pt5.ci95_low}, ${pt5.ci95_high}] 分</strong>，99% CI [${pt5.ci99_low}, ${pt5.ci99_high}] 分，胜/平/负 ${pt5.win_count}/${pt5.tie_count}/${pt5.loss_count}；五情景 Bonferroni 99% 全部严格&gt;0：<strong>${pt5.all_five_shocks_bonferroni_99_positive ? "是" : "否"}</strong>。</div>`
+      ? `<div class="alert alert-info" style="margin-bottom:10px"><strong>确认性主检验复现（五情景等权平均 d_s，重抽单位=n=${pt5.n_seeds} 个独立种子）</strong>：均值 <strong>${fmtSignedFen(pt5.mean)}</strong>，95% CI <strong>[${pt5.ci95_low}, ${pt5.ci95_high}] 分</strong>，99% CI [${pt5.ci99_low}, ${pt5.ci99_high}] 分，胜/平/负 ${pt5.win_count}/${pt5.tie_count}/${pt5.loss_count}；五情景 Bonferroni 99% 全部严格&gt;0：<strong>${pt5.all_five_shocks_bonferroni_99_positive ? "是" : "否"}</strong>。</div>`
       : "";
+    const groupESummary = summ.group_e_summary && (summ.group_e_summary.env_arm_stats || summ.group_e_summary.arms) ? summ.group_e_summary : null;
+    const groupERowList = [];
+    if (groupESummary && groupESummary.env_arm_stats) {
+      for (const [envName, armMap] of Object.entries(groupESummary.env_arm_stats)) {
+        for (const [armId, st] of Object.entries(armMap || {})) {
+          groupERowList.push({ env_name: envName, arm_id: armId, ...st });
+        }
+      }
+    } else if (groupESummary && groupESummary.arms) {
+      for (const st of Object.values(groupESummary.arms)) {
+        groupERowList.push(st);
+      }
+    }
+    const groupEBanner = groupESummary
+      ? `<div class="alert alert-warn" style="margin-bottom:10px"><strong>E 组补充探索实验（${esc(groupESummary.nominal_ci_note || groupESummary.exploratory_notice || "事后机制诊断，非确认性主检验，区间为名义区间")}）</strong>：共 ${groupERowList.length} 臂 × ${summ.n_seeds} 种子 = ${summ.completed_runs} 轮；与 D 组共享同种子世界输入，跨组联结请查看套件分析产物。</div>`
+      : "";
+    const groupERows = groupERowList
+      .map(
+        (st) => `
+        <tr>
+          <td class="mono">${esc(st.env_name)}</td>
+          <td class="mono"><strong>${esc(st.arm_id)}</strong></td>
+          <td class="num-col mono">${st.n_seeds}</td>
+          <td class="num-col mono">${st.sum_welfare_fen} (${Number(st.mean_welfare_fen).toFixed(2)})</td>
+          <td class="num-col mono">${st.sum_buyer_utility_fen ?? "N/A"}</td>
+          <td class="num-col mono">${st.sum_settled_count ?? st.settled_total ?? 0}</td>
+          <td class="num-col mono">${st.settled_entry_3600_count ?? 0} / ${st.settled_entry_5400_count ?? 0}</td>
+        </tr>`
+      )
+      .join("");
 
     const mwMap = (summ.market_wide_by_shock || {})[state.pairedShock] || {};
     const mwRows = Object.entries(mwMap)
@@ -1037,6 +1098,22 @@ export function createSimController({ api, toast }) {
 
       ${isLegacy ? `<div class="alert alert-err">提示：当前选中批次为 <strong>${esc(versionLabel)}</strong> 历史产物，部分新版本指标（如买/卖人均分布、批次账本、合并履约率或绝对/成交条件负效用率）在旧版缺失时标注为「不可用」，不会按零填充。</div>` : ""}
       ${pt5Banner}
+      ${groupEBanner}
+      ${
+        groupERows
+          ? `
+        <div class="panel" style="margin-bottom:10px">
+          <div class="panel-header"><h3>E 组补充探索 9 臂明细（D0_BASE / D3_ULTRASHORT · 5001–5064）</h3><span class="text-muted">名义探索 · 单位：整数分 / 笔</span></div>
+          <div class="panel-body">
+            <table class="data-table">
+              <thead><tr><th>环境</th><th>臂</th><th class="num-col">种子数</th><th class="num-col">W 合计 (均值/场)</th><th class="num-col">买方净效用合计</th><th class="num-col">成功总笔数</th><th class="num-col">1h / 1.5h 成功笔数</th></tr></thead>
+              <tbody>${groupERows}</tbody>
+            </table>
+          </div>
+        </div>
+      `
+          : ""
+      }
 
       <div class="kpi-grid" style="margin-bottom:10px">
         <div class="kpi-box">

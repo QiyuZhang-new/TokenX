@@ -11,6 +11,7 @@ import time
 import uuid
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,7 +23,13 @@ from starlette.routing import Route
 from tokenx.c2c.clock import format_beijing_display
 from tokenx.c2c.errors import ConflictError, NotFoundError, ValidationError
 from tokenx.c2c.sim.engine import SimulationEngine
-from tokenx.c2c.sim.experiment import _strict_json_loads, run_backtest_batch
+from tokenx.c2c.sim.experiment import (
+    ALL_SHOCKS,
+    _strict_json_loads,
+    build_experiment_jobs,
+    run_backtest_batch,
+    validate_batch_resume_readonly,
+)
 from tokenx.c2c.sim.rng import (
     ENGINE_VERSION,
     atomic_write_text,
@@ -34,10 +41,36 @@ from tokenx.c2c.sim.scenario import load_scenarios_config, load_strategy_params
 from tokenx.c2c.sim.strategies import BUYER_STRATEGIES, SELLER_STRATEGIES, build_strategy
 from tokenx.c2c.sim.workload import generate_world_blueprint
 
-CHECKPOINT_VERSION = "v0.4.1-ckpt-1"
+CHECKPOINT_VERSION = "v0.4.2-ckpt-1"
+EXPERIMENT_REGISTRY_VERSION = "v0.4.2-expjob-1"
 IDEM_RECEIPT_RETENTION_LIMIT = 256
 VALID_BUYERS = tuple(BUYER_STRATEGIES)
 VALID_SELLERS = tuple(SELLER_STRATEGIES)
+VALID_EXPERIMENT_MODES = (
+    "quick",
+    "primary",
+    "full",
+    "legacy_b1_4h",
+    "legacy_base_2001_2120",
+    "dynamic_quick",
+    "dynamic_full",
+    "dynamic_val",
+    "group_b_ablation",
+    "group_c_oos",
+    "group_d_shift",
+    "group_e_supplement",
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _validate_batch_id(batch_id: str) -> str:
+    bid = str(batch_id).strip()
+    if not bid or bid.startswith(".") or "/" in bid or "\\" in bid or ".." in bid:
+        raise ValidationError("INVALID_BATCH_ID", f"非法的 batch_id：{batch_id!r}")
+    return bid
 
 
 def _compute_checkpoint_integrity_digest(payload: dict[str, Any]) -> str:
@@ -122,14 +155,28 @@ class _InFlightIdem:
 class ManagedExperiment:
     batch_id: str
     batch_dir: Path
-    status: str = "RUNNING"  # RUNNING | COMPLETED | FAILED
+    scope_key: str | None = None
+    idempotency_key: str | None = None
+    request_hash: str = ""
+    plan_digest: str = ""
+    total_jobs_planned: int = 0
+    accepted: bool = True
+    status: str = "ACCEPTED"  # ACCEPTED | DISPATCH_FAILED | RUNNING | INTERRUPTED | COMPLETED | FAILED
+    attempt_no: int = 0
+    worker_token: str = ""
+    error_code: str = ""
     error_message: str = ""
+    created_at_utc: str = ""
+    updated_at_utc: str = ""
+    params: dict[str, Any] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
     worker_thread: threading.Thread | None = None
 
 
 class SimManager:
-    """Thread-safe controller for isolated simulation runs and background paired backtests."""
+    """Thread-safe controller (single-process multi-threaded model) for isolated simulation runs and background paired backtests."""
+
+    PROCESS_MODEL = "single_process_multithreaded"
 
     def __init__(self, sim_runs_dir: str | Path, backtests_dir: str | Path) -> None:
         self.sim_runs_dir = Path(sim_runs_dir)
@@ -140,15 +187,22 @@ class SimManager:
         self._runs: dict[str, ManagedRun] = {}
         self._run_load_locks: dict[str, threading.Lock] = {}
         self._experiments: dict[str, ManagedExperiment] = {}
+        self._exp_jobs_by_scope: dict[str, str] = {}
+        self._exp_inflight: dict[str, _InFlightIdem] = {}
+        self._legacy_exp_idem: dict[str, dict[str, Any]] = {}
         self._step_hook: Callable[[str, int], None] | None = None
         self._persist_hook: Callable[[str, str, int], None] | None = None
         self._export_hook: Callable[[str, int], None] | None = None
         self._idem_hook: Callable[[str, str], None] | None = None
+        self._exp_hook: Callable[[str, str, int, str], None] | None = None
         self._inflight_idem: dict[str, _InFlightIdem] = {}
         self._idem_receipts_dir = self.sim_runs_dir / ".idem_receipts"
         self._idem_receipts_dir.mkdir(parents=True, exist_ok=True)
+        self._exp_jobs_dir = self.backtests_dir / ".experiment_jobs"
+        self._exp_jobs_dir.mkdir(parents=True, exist_ok=True)
         self._idem_path = self.sim_runs_dir / "_idempotency.json"
         self._idem_cache: dict[str, dict[str, Any]] = self._load_and_rebuild_idem()
+        self._load_and_reconcile_experiment_jobs()
 
     def set_step_hook(self, hook: Callable[[str, int], None] | None) -> None:
         """Register an optional deterministic test hook invoked on each background worker step."""
@@ -170,10 +224,16 @@ class SimManager:
         with self._lock:
             self._idem_hook = hook
 
+    def set_experiment_hook(self, hook: Callable[[str, str, int, str], None] | None) -> None:
+        """Register an optional deterministic barrier/fault hook for background experiments: hook(stage, batch_id, attempt_no, worker_token)."""
+        with self._lock:
+            self._exp_hook = hook
+
     def close_all(self) -> None:
         """Stop background workers cleanly and close all open SQLite engine handles."""
         with self._lock:
             runs = list(self._runs.values())
+            exps = list(self._experiments.values())
         for mrun in runs:
             mrun.pause_event.set()
             if mrun.worker_thread is not None and mrun.worker_thread.is_alive():
@@ -182,6 +242,10 @@ class SimManager:
                 if mrun.engine is not None:
                     mrun.engine.close()
                     mrun.engine = None
+        for mex in exps:
+            th = mex.worker_thread
+            if th is not None and th.is_alive():
+                th.join(timeout=10.0)
 
     def _idem_scope_key(self, op: str, key: str, scope_id: str | None = None) -> str:
         return f"{op}::{scope_id or '*'}::{key}"
@@ -190,25 +254,37 @@ class SimManager:
         return self._idem_receipts_dir / f"{_sha256_text(scope_key)}.json"
 
     def _load_and_rebuild_idem(self) -> dict[str, dict[str, Any]]:
-        """Rebuild idempotency index from durable per-run generation commits + durable create/experiment receipts.
+        """Rebuild idempotency index from durable per-run generation commits + durable create_run receipts.
 
         _idempotency.json is treated strictly as a best-effort secondary cache, NEVER as the sole source of truth!
+        Legacy create_experiment receipts are quarantined into _legacy_exp_idem so orphaned v0.4.1 receipts
+        can NEVER replay fake RUNNING; v0.4.2 create_experiment jobs are governed exclusively by .experiment_jobs/.
         """
         cache: dict[str, dict[str, Any]] = {}
+        self._legacy_exp_idem = {}
+
+        def _ingest(sk: str, obj: dict[str, Any]) -> None:
+            if str(obj.get("op") or "") == "create_experiment" or sk.startswith("create_experiment::"):
+                self._legacy_exp_idem[sk] = obj
+            else:
+                cache[sk] = obj
+
         if self._idem_path.exists():
             try:
                 raw = _strict_json_loads(self._idem_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
-                    cache.update(raw)
+                    for sk, obj in raw.items():
+                        if isinstance(obj, dict) and obj.get("request_hash"):
+                            _ingest(str(sk), obj)
             except Exception:
                 pass
-        # 1. Recover durable standalone receipts (create_run / create_experiment)
+        # 1. Recover durable standalone receipts (create_run; quarantine legacy create_experiment)
         if self._idem_receipts_dir.exists():
             for fp in sorted(self._idem_receipts_dir.glob("*.json")):
                 try:
                     obj = _strict_json_loads(fp.read_text(encoding="utf-8"))
                     if isinstance(obj, dict) and obj.get("scope_key") and obj.get("request_hash"):
-                        cache[str(obj["scope_key"])] = obj
+                        _ingest(str(obj["scope_key"]), obj)
                 except Exception:
                     continue
         # 2. Recover authoritative receipts embedded inside each run's confirmed generation!
@@ -378,6 +454,8 @@ class SimManager:
         return {
             "synthetic_data": True,
             "engine_version": ENGINE_VERSION,
+            "process_model": self.PROCESS_MODEL,
+            "experiment_protocol_version": "v0.4.2-protocol-1",
             "scenario_version": cfg.get("config_version", "sim-scenarios-v1.0"),
             "dynamic_scenario_version": cfg_dyn.get("config_version", "sim-scenarios-v2.0-dynamic"),
             "strategy_params_version": params.get("params_version", "strategy-params-v1.0-frozen"),
@@ -578,9 +656,9 @@ class SimManager:
 
         files_manifest = ptr.get("files")
         idem_receipts: dict[str, dict[str, Any]] = {}
-        # Support strict verification for v0.4.1/v0.4.0 manifests with full files dict, AND legacy v0.3.2 manifests
+        # Support strict verification for v0.4.2/v0.4.1/v0.4.0 manifests with full files dict, AND legacy v0.3.2 manifests
         if isinstance(files_manifest, dict):
-            is_v041_ckpt = str(ptr.get("checkpoint_version", "")) == CHECKPOINT_VERSION
+            is_v041_ckpt = str(ptr.get("checkpoint_version", "")) in ("v0.4.1-ckpt-1", CHECKPOINT_VERSION)
             required_core: tuple[str, ...] = (
                 "meta.json",
                 "checkpoint.json",
@@ -1745,7 +1823,7 @@ class SimManager:
         if not strategies_to_compare:
             if mmode == "DYNAMIC":
                 strategies_to_compare = (
-                    ["B0", "B1_4H", "B2", "B3", "B3_SHORT", "B4", "B4_STATIC", "B4_2H"]
+                    ["B0", "B1_4H", "B2", "B3", "B3_SHORT", "B4", "B4_STATIC", "B4_2H", "B4_1H"]
                     if target_agent.side == "BUYER"
                     else ["S0", "S2", "S2_D60", "S3", "S4", "S4_NOBOOK"]
                 )
@@ -1868,119 +1946,578 @@ class SimManager:
         }
 
     # ------------------------------------------------------------------
-    # Paired Experiments (Backtests)
+    # Paired Experiments (Backtests) — Atomic Job Registry & Commit-Bound Idempotency (v0.4.2)
     # ------------------------------------------------------------------
-    def _discover_disk_batches(self) -> dict[str, tuple[Path, dict[str, Any]]]:
-        """Discover both top-level batch dirs and nested suite batch dirs (read-only, strictly inside backtests_dir)."""
-        found: dict[str, tuple[Path, dict[str, Any]]] = {}
+    def _exp_job_file(self, batch_id: str) -> Path:
+        return self._exp_jobs_dir / f"job_{_sha256_text(batch_id)[:24]}.json"
+
+    def _serialize_experiment_job(self, mex: ManagedExperiment) -> dict[str, Any]:
+        try:
+            rel_dir = str(mex.batch_dir.relative_to(self.backtests_dir))
+        except ValueError:
+            rel_dir = mex.batch_id
+        return {
+            "registry_version": EXPERIMENT_REGISTRY_VERSION,
+            "engine_version": ENGINE_VERSION,
+            "process_model": self.PROCESS_MODEL,
+            "scope_key": mex.scope_key,
+            "op": "create_experiment",
+            "idempotency_key": mex.idempotency_key,
+            "request_hash": mex.request_hash,
+            "batch_id": mex.batch_id,
+            "batch_dir": rel_dir,
+            "plan_digest": mex.plan_digest,
+            "total_jobs_planned": int(mex.total_jobs_planned),
+            "accepted": bool(mex.accepted),
+            "status": mex.status,
+            "attempt_no": int(mex.attempt_no),
+            "worker_token": mex.worker_token,
+            "error_code": mex.error_code,
+            "error_message": mex.error_message,
+            "created_at_utc": mex.created_at_utc,
+            "updated_at_utc": mex.updated_at_utc,
+            "params": deepcopy(mex.params),
+            "meta": deepcopy(mex.meta),
+        }
+
+    def _persist_experiment_job(self, mex: ManagedExperiment) -> None:
+        mex.updated_at_utc = _utc_now_iso()
+        self._exp_jobs_dir.mkdir(parents=True, exist_ok=True)
+        payload = self._serialize_experiment_job(mex)
+        atomic_write_text(self._exp_job_file(mex.batch_id), json.dumps(payload, ensure_ascii=False, indent=2))
+
+    def _is_disk_batch_complete(
+        self, batch_dir: Path, *, expected_batch_id: str | None = None
+    ) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
+        """Strictly verify whether a batch directory has published complete manifest + summary + declared files."""
+        mf_path = batch_dir / "manifest.json"
+        sf_path = batch_dir / "summary.json"
+        rf_path = batch_dir / "runs.csv"
+        if not mf_path.exists() or not sf_path.exists() or not rf_path.exists():
+            return False, None, None
+        try:
+            manifest = _strict_json_loads(mf_path.read_text(encoding="utf-8"))
+            summary = _strict_json_loads(sf_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False, None, None
+        if not isinstance(manifest, dict) or not isinstance(summary, dict):
+            return False, None, None
+        if expected_batch_id is not None and manifest.get("batch_id") not in (None, expected_batch_id):
+            return False, manifest, summary
+        if manifest.get("validation_ok") is False:
+            return False, manifest, summary
+        if "completed_jobs" in manifest and "total_jobs" in manifest:
+            if int(manifest["completed_jobs"]) != int(manifest["total_jobs"]):
+                return False, manifest, summary
+        if int(manifest.get("failed_jobs", 0)) != 0:
+            return False, manifest, summary
+        declared_files = manifest.get("files")
+        if isinstance(declared_files, list):
+            for fname in declared_files:
+                if not (batch_dir / str(fname)).exists():
+                    return False, manifest, summary
+        return True, manifest, summary
+
+    def _read_batch_progress_summary(self, batch_dir: Path, total_jobs_planned: int = 0) -> dict[str, Any] | None:
+        progress_f = batch_dir / "progress.json"
+        if progress_f.exists():
+            try:
+                raw_p = _strict_json_loads(progress_f.read_text(encoding="utf-8"))
+                if isinstance(raw_p, dict):
+                    return {
+                        "total_jobs": int(raw_p.get("total_jobs", total_jobs_planned)),
+                        "completed_count": int(raw_p.get("completed_count", 0)),
+                        "failed_count": int(raw_p.get("failed_count", 0)),
+                        "has_checkpoint": True,
+                    }
+            except Exception:
+                return {
+                    "total_jobs": int(total_jobs_planned),
+                    "completed_count": 0,
+                    "failed_count": 0,
+                    "has_checkpoint": True,
+                    "checkpoint_corrupt": True,
+                }
+        if total_jobs_planned > 0:
+            return {
+                "total_jobs": int(total_jobs_planned),
+                "completed_count": 0,
+                "failed_count": 0,
+                "has_checkpoint": False,
+            }
+        return None
+
+    def _reconcile_experiment_on_cold_load(self, mex: ManagedExperiment) -> bool:
+        """Reconcile a persisted experiment job against disk state after process restart. Returns True if mutated."""
+        complete, _, _ = self._is_disk_batch_complete(mex.batch_dir, expected_batch_id=mex.batch_id)
+        if mex.status in ("ACCEPTED", "RUNNING"):
+            if complete:
+                mex.status = "COMPLETED"
+                mex.error_code = ""
+                mex.error_message = ""
+                return True
+            has_prog = (mex.batch_dir / "progress.json").exists()
+            mex.status = "INTERRUPTED"
+            if mex.status and has_prog:
+                mex.error_code = "PROCESS_RESTARTED_MID_BATCH"
+                mex.error_message = "服务重启时回测尚未完成（已落盘断点，可按同一幂等键核验后安全续跑）"
+            else:
+                mex.error_code = "PROCESS_RESTARTED_BEFORE_FIRST_CHECKPOINT"
+                mex.error_message = "服务重启时任务尚未写入首个断点（可按同一幂等键安全重新派发同一批次）"
+            return True
+        if mex.status == "DISPATCH_FAILED":
+            if complete:
+                mex.status = "COMPLETED"
+                mex.error_code = ""
+                mex.error_message = ""
+                return True
+            return False
+        if mex.status == "COMPLETED" and not complete:
+            mex.status = "FAILED"
+            mex.error_code = "MISSING_COMPLETED_ARTIFACTS"
+            mex.error_message = "已标记完成的批次缺少完整的 manifest.json / summary.json / 产物文件"
+            return True
+        return False
+
+    def _load_and_reconcile_experiment_jobs(self) -> None:
+        if not self._exp_jobs_dir.exists():
+            return
+        for fp in sorted(self._exp_jobs_dir.glob("job_*.json")):
+            try:
+                raw = _strict_json_loads(fp.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict) or not raw.get("batch_id"):
+                    continue
+                bid = str(raw["batch_id"])
+                rel_dir = str(raw.get("batch_dir") or bid)
+                bdir = self.backtests_dir / rel_dir
+                mex = ManagedExperiment(
+                    batch_id=bid,
+                    batch_dir=bdir,
+                    scope_key=raw.get("scope_key"),
+                    idempotency_key=raw.get("idempotency_key"),
+                    request_hash=str(raw.get("request_hash") or ""),
+                    plan_digest=str(raw.get("plan_digest") or ""),
+                    total_jobs_planned=int(raw.get("total_jobs_planned", 0)),
+                    accepted=bool(raw.get("accepted", True)),
+                    status=str(raw.get("status") or "INTERRUPTED"),
+                    attempt_no=int(raw.get("attempt_no", 1)),
+                    worker_token=str(raw.get("worker_token") or ""),
+                    error_code=str(raw.get("error_code") or ""),
+                    error_message=str(raw.get("error_message") or ""),
+                    created_at_utc=str(raw.get("created_at_utc") or ""),
+                    updated_at_utc=str(raw.get("updated_at_utc") or ""),
+                    params=dict(raw.get("params") or {}),
+                    meta=dict(raw.get("meta") or {}),
+                    worker_thread=None,
+                )
+                if self._reconcile_experiment_on_cold_load(mex):
+                    self._persist_experiment_job(mex)
+                self._experiments[bid] = mex
+                if mex.scope_key:
+                    self._exp_jobs_by_scope[mex.scope_key] = bid
+            except Exception:
+                continue
+
+    def _resolve_experiment_plan(
+        self,
+        *,
+        mode: str,
+        market_mode: str | None,
+        preset: str,
+        shocks: list[str] | None,
+        seeds: list[int] | None,
+        experiments: list[str] | None,
+        batch_id: str,
+    ) -> dict[str, Any]:
+        if mode not in VALID_EXPERIMENT_MODES:
+            raise ValidationError("INVALID_MODE", f"未知回测模式: {mode}")
+        eff_mmode = str(
+            market_mode or ("DYNAMIC" if (mode.startswith("dynamic") or mode.startswith("group_")) else "LEGACY")
+        ).strip().upper()
+        if eff_mmode not in ("LEGACY", "DYNAMIC"):
+            raise ValidationError("INVALID_MARKET_MODE", f"未知市场模式: {eff_mmode}")
+        cfg = load_scenarios_config(eff_mmode)
+        sp_cfg = load_strategy_params(eff_mmode)
+        if preset not in cfg["presets"]:
+            raise ValidationError("INVALID_PRESET", f"未知市场规模: {preset}")
+
+        if shocks is None:
+            if mode in ("primary", "legacy_b1_4h", "legacy_base_2001_2120", "dynamic_val", "group_b_ablation", "group_e_supplement"):
+                resolved_shocks = ["BASE"]
+            elif mode in ("group_d_shift", "quick", "dynamic_quick"):
+                resolved_shocks = ["BASE", "SELLER_RETURN"]
+            else:
+                resolved_shocks = list(ALL_SHOCKS)
+        else:
+            resolved_shocks = [str(s) for s in shocks]
+        if not resolved_shocks or len(set(resolved_shocks)) != len(resolved_shocks):
+            raise ValidationError("INVALID_SHOCK", f"冲击场景列表为空或存在重复: {resolved_shocks}")
+        for sh in resolved_shocks:
+            if sh not in cfg["shocks"]:
+                raise ValidationError("INVALID_SHOCK", f"未知冲击: {sh}")
+
+        if seeds is None:
+            if mode in ("quick", "dynamic_quick"):
+                resolved_seeds = [int(s) for s in sp_cfg.get("dev_seeds", [7, 11, 23])]
+            elif mode == "legacy_base_2001_2120":
+                resolved_seeds = list(range(2001, 2121))
+            elif mode in ("dynamic_val", "group_b_ablation"):
+                s0 = int(sp_cfg.get("validation_seeds_start", 3001))
+                cnt = int(sp_cfg.get("validation_seeds_count", 120))
+                resolved_seeds = list(range(s0, s0 + cnt))
+            elif mode == "group_c_oos":
+                resolved_seeds = list(range(4001, 4121))
+            elif mode in ("group_d_shift", "group_e_supplement"):
+                resolved_seeds = list(range(5001, 5065))
+            else:
+                s0 = int(sp_cfg.get("eval_seeds_start", 1001))
+                cnt = int(sp_cfg.get("eval_seeds_count", 30))
+                resolved_seeds = list(range(s0, s0 + cnt))
+        else:
+            resolved_seeds = [int(s) for s in seeds]
+        if not resolved_seeds or len(set(resolved_seeds)) != len(resolved_seeds):
+            raise ValidationError("INVALID_SEEDS", f"种子列表为空或存在重复: {resolved_seeds}")
+
+        if experiments is None:
+            if mode == "primary":
+                resolved_exps = ["primary"]
+            elif mode == "legacy_b1_4h":
+                resolved_exps = ["b1_4h_only"]
+            elif mode == "legacy_base_2001_2120":
+                resolved_exps = ["legacy_4arm"]
+            elif mode == "group_b_ablation":
+                resolved_exps = ["group_b_5arm"]
+            elif mode == "group_c_oos":
+                resolved_exps = ["group_c_10arm"]
+            elif mode == "group_d_shift":
+                resolved_exps = ["group_d_36job"]
+            elif mode == "group_e_supplement":
+                resolved_exps = ["group_e_9job"]
+            elif mode in ("dynamic_quick", "dynamic_full", "dynamic_val") or eff_mmode == "DYNAMIC":
+                resolved_exps = ["dynamic_17"]
+            else:
+                resolved_exps = ["single_buyer", "single_seller", "market_wide"]
+        else:
+            resolved_exps = [str(e) for e in experiments]
+        if not resolved_exps or len(set(resolved_exps)) != len(resolved_exps):
+            raise ValidationError("INVALID_EXPERIMENTS", f"实验列表为空或存在重复: {resolved_exps}")
+
+        include_ablations = mode in ("full", "dynamic_quick", "dynamic_full", "dynamic_val")
+        batch_dir = self.backtests_dir / batch_id
+        jobs, _ = build_experiment_jobs(
+            mode=mode,
+            preset=preset,
+            shocks=resolved_shocks,
+            seeds=resolved_seeds,
+            experiments=resolved_exps,
+            include_ablations=include_ablations,
+            out_dir=batch_dir,
+            scenarios_cfg=cfg,
+            market_mode=eff_mmode,
+        )
+        if not jobs:
+            raise ValidationError("EMPTY_PLAN", "该回测配置生成了 0 个计划作业，拒绝受理")
+        planned_keys = sorted(j.run_key for j in jobs)
+        plan_digest = canonical_sha256(
+            {
+                "engine_version": ENGINE_VERSION,
+                "mode": mode,
+                "market_mode": eff_mmode,
+                "preset": preset,
+                "shocks": resolved_shocks,
+                "seeds": resolved_seeds,
+                "experiments": resolved_exps,
+                "include_ablations": include_ablations,
+                "scenarios_config_digest": canonical_sha256(cfg),
+                "strategy_params_digest": canonical_sha256(sp_cfg),
+                "planned_run_keys": planned_keys,
+            }
+        )
+        return {
+            "mode": mode,
+            "market_mode": eff_mmode,
+            "preset": preset,
+            "shocks": resolved_shocks,
+            "seeds": resolved_seeds,
+            "experiments": resolved_exps,
+            "include_ablations": include_ablations,
+            "max_workers": 1,
+            "total_jobs_planned": len(planned_keys),
+            "plan_digest": plan_digest,
+        }
+
+    def _discover_disk_batches(self) -> dict[str, tuple[Path, dict[str, Any], bool]]:
+        """Discover top-level and 1-level nested suite batch dirs (read-only).
+
+        Returns bid -> (path, meta, is_complete). NEVER labels an incomplete directory as COMPLETED!
+        """
+        found: dict[str, tuple[Path, dict[str, Any], bool]] = {}
         if not self.backtests_dir.exists():
             return found
         for p in sorted(self.backtests_dir.iterdir(), reverse=True):
             if not p.is_dir() or p.name.startswith("."):
                 continue
             mf = p / "manifest.json"
-            if mf.exists():
-                try:
-                    m = json.loads(mf.read_text(encoding="utf-8"))
-                    bid = str(m.get("batch_id") or p.name)
-                    found[p.name] = (p, m)
-                    if bid != p.name and bid not in found:
-                        found[bid] = (p, m)
-                except Exception:
-                    continue
+            pf = p / "progress.json"
+            if mf.exists() or pf.exists():
+                complete, m_obj, _ = self._is_disk_batch_complete(p)
+                m = dict(m_obj) if isinstance(m_obj, dict) else {"batch_id": p.name}
+                bid = str(m.get("batch_id") or p.name)
+                found[p.name] = (p, m, complete)
+                if bid != p.name and bid not in found:
+                    found[bid] = (p, m, complete)
                 continue
-            # Also scan 1-level nested suite directories (e.g. v040-...-suite/dynamic_val_3001_3120 or v041-.../group_c_oos)
+            # Also scan 1-level nested suite directories (e.g. v040/v041/v042 suite sub-batches)
             suite_meta: dict[str, Any] = {}
             smf = p / "suite_manifest.json"
             if smf.exists():
                 try:
-                    suite_meta = json.loads(smf.read_text(encoding="utf-8"))
+                    suite_meta = _strict_json_loads(smf.read_text(encoding="utf-8"))
                 except Exception:
                     suite_meta = {}
             suite_batches_meta = suite_meta.get("batches") if isinstance(suite_meta.get("batches"), dict) else {}
+            suite_states = suite_meta.get("batch_states") if isinstance(suite_meta.get("batch_states"), dict) else {}
             for sub in sorted(p.iterdir()):
-                if not sub.is_dir() or sub.name.startswith("."):
+                if not sub.is_dir() or sub.name.startswith(".") or sub.name in ("analysis", "samples"):
                     continue
                 sub_mf = sub / "manifest.json"
-                if not sub_mf.exists():
+                sub_pf = sub / "progress.json"
+                if not sub_mf.exists() and not sub_pf.exists():
                     continue
-                try:
-                    m = json.loads(sub_mf.read_text(encoding="utf-8"))
-                    b_info = suite_batches_meta.get(sub.name) if isinstance(suite_batches_meta, dict) else None
-                    if isinstance(b_info, dict) and b_info.get("group"):
-                        m = {**m, "suite_group": b_info["group"], "suite_root": p.name}
-                    else:
-                        m = {**m, "suite_root": p.name}
-                    bid = str(m.get("batch_id") or f"{p.name}-{sub.name}")
-                    found[bid] = (sub, m)
-                except Exception:
-                    continue
+                complete, m_obj, _ = self._is_disk_batch_complete(sub)
+                m = dict(m_obj) if isinstance(m_obj, dict) else {"batch_id": f"{p.name}-{sub.name}"}
+                b_info = suite_batches_meta.get(sub.name) if isinstance(suite_batches_meta, dict) else None
+                b_state = suite_states.get(sub.name) if isinstance(suite_states, dict) else None
+                if isinstance(b_info, dict) and b_info.get("group"):
+                    m["suite_group"] = b_info["group"]
+                elif isinstance(b_state, dict) and b_state.get("group"):
+                    m["suite_group"] = b_state["group"]
+                m["suite_root"] = p.name
+                m["suite_slot"] = sub.name
+                if m.get("suite_group") == "E" or sub.name == "group_e_supplement":
+                    m["exploratory"] = True
+                bid = str(m.get("batch_id") or f"{p.name}-{sub.name}")
+                found[bid] = (sub, m, complete)
         return found
+
+    def _build_experiment_summary_item(self, mex: ManagedExperiment) -> dict[str, Any]:
+        complete, manifest_disk, _ = self._is_disk_batch_complete(mex.batch_dir, expected_batch_id=mex.batch_id)
+        eff_status = mex.status
+        if eff_status == "COMPLETED" and not complete:
+            eff_status = "FAILED"
+        export_ready = bool(eff_status == "COMPLETED" and complete)
+        base_meta = dict(manifest_disk) if (complete and isinstance(manifest_disk, dict)) else dict(mex.meta)
+        prog = self._read_batch_progress_summary(mex.batch_dir, mex.total_jobs_planned)
+        return {
+            **base_meta,
+            "batch_id": mex.batch_id,
+            "accepted": bool(mex.accepted),
+            "status": eff_status,
+            "attempt_no": int(mex.attempt_no),
+            "plan_digest": mex.plan_digest,
+            "total_jobs_planned": int(mex.total_jobs_planned),
+            "error_code": mex.error_code,
+            "error_message": mex.error_message,
+            "export_ready": export_ready,
+            "progress": prog,
+            "exploratory": bool(base_meta.get("exploratory") or mex.params.get("mode") == "group_e_supplement"),
+        }
 
     def list_experiments(self) -> list[dict[str, Any]]:
         items: dict[str, dict[str, Any]] = {}
-        with self._lock:
-            for bid, mex in self._experiments.items():
-                items[bid] = {
-                    "batch_id": bid,
-                    "status": mex.status,
-                    "error_message": mex.error_message,
-                    **mex.meta,
-                }
         seen_paths: set[Path] = set()
-        for bid, (bpath, m) in self._discover_disk_batches().items():
+        with self._lock:
+            exps = list(self._experiments.values())
+        for mex in exps:
+            items[mex.batch_id] = self._build_experiment_summary_item(mex)
+            try:
+                seen_paths.add(mex.batch_dir.resolve())
+            except Exception:
+                pass
+        for bid, (bpath, m, is_complete) in self._discover_disk_batches().items():
             rp = bpath.resolve()
             if rp in seen_paths:
                 continue
             seen_paths.add(rp)
             key = str(m.get("batch_id") or bid)
             if key not in items:
-                items[key] = {"status": "COMPLETED", "error_message": "", **m, "batch_id": key}
+                prog = self._read_batch_progress_summary(bpath, int(m.get("total_jobs", 0) or 0))
+                items[key] = {
+                    **m,
+                    "batch_id": key,
+                    "accepted": True,
+                    "status": "COMPLETED" if is_complete else "INCOMPLETE",
+                    "attempt_no": 1,
+                    "error_code": "" if is_complete else "INCOMPLETE_DIRECTORY",
+                    "error_message": "" if is_complete else "批次目录未发布完整 manifest.json / summary.json，不可视为成功",
+                    "export_ready": bool(is_complete),
+                    "progress": prog,
+                    "read_only": True,
+                }
         return sorted(items.values(), key=lambda x: x.get("batch_id", ""), reverse=True)
 
     def get_experiment(self, batch_id: str) -> dict[str, Any]:
-        batch_dir = self.backtests_dir / batch_id
         with self._lock:
             mex = self._experiments.get(batch_id)
-        if mex is None and not batch_dir.exists():
-            discovered = self._discover_disk_batches()
-            if batch_id in discovered:
-                batch_dir = discovered[batch_id][0]
-            else:
+
+        if mex is not None:
+            complete, manifest_disk, summary_disk = self._is_disk_batch_complete(
+                mex.batch_dir, expected_batch_id=mex.batch_id
+            )
+            with self._lock:
+                status = mex.status
+                err_code = mex.error_code
+                err_msg = mex.error_message
+                attempt_no = int(mex.attempt_no)
+                accepted = bool(mex.accepted)
+                plan_digest = mex.plan_digest
+                total_planned = int(mex.total_jobs_planned)
+                meta_copy = dict(mex.meta)
+                batch_dir = mex.batch_dir
+                is_exploratory = bool(meta_copy.get("exploratory") or mex.params.get("mode") == "group_e_supplement")
+            if status == "COMPLETED" and not complete:
+                status = "FAILED"
+                err_code = "MISSING_COMPLETED_ARTIFACTS"
+                err_msg = "批次已标记完成但缺少完整的 manifest.json / summary.json"
+            export_ready = bool(status == "COMPLETED" and complete)
+            progress = self._read_batch_progress_summary(batch_dir, total_planned)
+            report_f = batch_dir / "report.md"
+            report_md = report_f.read_text(encoding="utf-8") if (complete and report_f.exists()) else ""
+            manifest = manifest_disk if (complete and manifest_disk is not None) else meta_copy
+            summary = summary_disk if complete else None
+            return {
+                "synthetic_data": True,
+                "batch_id": batch_id,
+                "accepted": accepted,
+                "status": status,
+                "attempt_no": attempt_no,
+                "plan_digest": plan_digest,
+                "total_jobs_planned": total_planned,
+                "error_code": err_code,
+                "error_message": err_msg,
+                "export_ready": export_ready,
+                "exploratory": is_exploratory,
+                "progress": progress,
+                "manifest": manifest,
+                "summary": summary,
+                "report_md": report_md,
+            }
+
+        # Disk-only historical/read-only batch lookup
+        discovered = self._discover_disk_batches()
+        if batch_id in discovered:
+            batch_dir, disk_meta, is_complete = discovered[batch_id]
+        else:
+            cand = self.backtests_dir / batch_id
+            if not cand.exists() or not cand.is_dir():
                 raise NotFoundError("EXPERIMENT_NOT_FOUND", f"未找到配对回测批次: {batch_id}")
+            is_complete, m_obj, _ = self._is_disk_batch_complete(cand)
+            disk_meta = dict(m_obj) if isinstance(m_obj, dict) else {"batch_id": batch_id}
+            batch_dir = cand
 
-        status = mex.status if mex else "COMPLETED"
-        err = mex.error_message if mex else ""
-        manifest_f = batch_dir / "manifest.json"
-        summary_f = batch_dir / "summary.json"
-        progress_f = batch_dir / "progress.json"
+        _, manifest_disk, summary_disk = self._is_disk_batch_complete(batch_dir)
+        status = "COMPLETED" if is_complete else "INCOMPLETE"
+        err_code = "" if is_complete else "INCOMPLETE_DIRECTORY"
+        err_msg = "" if is_complete else "批次目录未发布完整 manifest.json / summary.json，不可视为成功"
+        progress = self._read_batch_progress_summary(batch_dir, int(disk_meta.get("total_jobs", 0) or 0))
         report_f = batch_dir / "report.md"
-
-        manifest = json.loads(manifest_f.read_text(encoding="utf-8")) if manifest_f.exists() else (mex.meta if mex else {})
-        summary = json.loads(summary_f.read_text(encoding="utf-8")) if summary_f.exists() else None
-        progress = None
-        if progress_f.exists():
-            try:
-                raw_p = json.loads(progress_f.read_text(encoding="utf-8"))
-                progress = {
-                    "total_jobs": raw_p.get("total_jobs", 0),
-                    "completed_count": raw_p.get("completed_count", 0),
-                    "failed_count": raw_p.get("failed_count", 0),
-                }
-            except Exception:
-                progress = None
-        report_md = report_f.read_text(encoding="utf-8") if report_f.exists() else ""
-
+        report_md = report_f.read_text(encoding="utf-8") if (is_complete and report_f.exists()) else ""
         return {
             "synthetic_data": True,
             "batch_id": batch_id,
+            "accepted": True,
             "status": status,
-            "error_message": err,
+            "attempt_no": 1,
+            "plan_digest": str((manifest_disk or {}).get("config_digest") or ""),
+            "total_jobs_planned": int((manifest_disk or disk_meta).get("total_jobs", 0) or 0),
+            "error_code": err_code,
+            "error_message": err_msg,
+            "export_ready": bool(is_complete),
+            "exploratory": bool(disk_meta.get("exploratory") or disk_meta.get("suite_group") == "E"),
             "progress": progress,
-            "manifest": manifest,
-            "summary": summary,
+            "manifest": manifest_disk if manifest_disk is not None else disk_meta,
+            "summary": summary_disk if is_complete else None,
             "report_md": report_md,
+            "read_only": True,
         }
+
+    def _build_experiment_action_response(self, mex: ManagedExperiment, *, replayed: bool = False) -> dict[str, Any]:
+        complete, _, _ = self._is_disk_batch_complete(mex.batch_dir, expected_batch_id=mex.batch_id)
+        eff_status = mex.status
+        if eff_status == "COMPLETED" and not complete:
+            eff_status = "FAILED"
+        return {
+            "batch_id": mex.batch_id,
+            "accepted": bool(mex.accepted),
+            "status": eff_status,
+            "attempt_no": int(mex.attempt_no),
+            "plan_digest": mex.plan_digest,
+            "total_jobs_planned": int(mex.total_jobs_planned),
+            "mode": mex.params.get("mode", ""),
+            "market_mode": mex.params.get("market_mode", ""),
+            "preset": mex.params.get("preset", ""),
+            "engine_version": ENGINE_VERSION,
+            "error_code": mex.error_code,
+            "error_message": mex.error_message,
+            "export_ready": bool(eff_status == "COMPLETED" and complete),
+            "replayed": bool(replayed),
+        }
+
+    def _prepare_experiment_recovery_mode(self, mex: ManagedExperiment) -> tuple[bool, bool]:
+        """Inspect batch_dir strictly read-only to decide (already_complete, use_resume).
+
+        - Complete on disk -> (True, False)
+        - progress.json exists -> validate_batch_resume_readonly(); valid -> (False, True), corrupt -> mark FAILED & raise!
+        - No progress.json and dir absent/empty -> (False, False) (fresh start, NEVER via resume=True!)
+        - No progress.json but dir has stray/corrupt files -> mark FAILED & raise!
+        """
+        complete, _, _ = self._is_disk_batch_complete(mex.batch_dir, expected_batch_id=mex.batch_id)
+        if complete:
+            return True, False
+        prog_file = mex.batch_dir / "progress.json"
+        if prog_file.exists():
+            try:
+                validate_batch_resume_readonly(
+                    mode=str(mex.params["mode"]),
+                    out_dir=mex.batch_dir,
+                    preset=str(mex.params["preset"]),
+                    shocks=list(mex.params["shocks"]),
+                    seeds=[int(s) for s in mex.params["seeds"]],
+                    experiments=list(mex.params["experiments"]),
+                    include_ablations=bool(mex.params.get("include_ablations", False)),
+                    market_mode=str(mex.params["market_mode"]),
+                    require_completed=False,
+                )
+            except Exception as exc:
+                with self._lock:
+                    mex.status = "FAILED"
+                    mex.error_code = "CORRUPT_CHECKPOINT"
+                    mex.error_message = str(exc)
+                    self._persist_experiment_job(mex)
+                raise ConflictError("CORRUPT_CHECKPOINT", f"批次 {mex.batch_id} 已有断点损坏，拒绝恢复或覆盖：{exc}") from exc
+            return False, True
+
+        if mex.batch_dir.exists():
+            stray = [p.name for p in mex.batch_dir.iterdir() if not p.name.startswith(".")]
+            if stray:
+                msg = f"批次 {mex.batch_id} 目录缺少 progress.json 但存在残留文件 {stray[:5]}，拒绝覆盖或静默新跑"
+                with self._lock:
+                    mex.status = "FAILED"
+                    mex.error_code = "CORRUPT_PARTIAL_DIR"
+                    mex.error_message = msg
+                    self._persist_experiment_job(mex)
+                raise ConflictError("CORRUPT_PARTIAL_DIR", msg)
+        return False, False
+
+    def _cleanup_legacy_exp_idem(self, scope_key: str) -> None:
+        self._legacy_exp_idem.pop(scope_key, None)
+        df = self._durable_idem_file(scope_key)
+        if df.exists():
+            try:
+                df.unlink()
+            except Exception:
+                pass
+        self._save_idem_best_effort()
 
     def start_experiment_background(
         self,
@@ -1994,90 +2531,315 @@ class SimManager:
         batch_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        eff_mmode = str(market_mode or ("DYNAMIC" if mode.startswith("dynamic") else "LEGACY")).strip().upper()
+        req_bid = _validate_batch_id(batch_id) if batch_id is not None else None
+        eff_mmode = str(
+            market_mode or ("DYNAMIC" if (mode.startswith("dynamic") or mode.startswith("group_")) else "LEGACY")
+        ).strip().upper()
         payload = {
             "mode": mode,
             "market_mode": eff_mmode,
             "preset": preset,
-            "shocks": shocks,
-            "seeds": seeds,
-            "experiments": experiments,
-            "batch_id": batch_id,
+            "shocks": list(shocks) if shocks is not None else None,
+            "seeds": [int(s) for s in seeds] if seeds is not None else None,
+            "experiments": list(experiments) if experiments is not None else None,
+            "batch_id": req_bid,
         }
-        scope_key = self._idem_scope_key("create_experiment", idempotency_key) if idempotency_key else None
         req_hash = canonical_sha256(payload)
+        scope_key = self._idem_scope_key("create_experiment", idempotency_key) if idempotency_key else None
+
+        # Pre-validate parameters & build immutable plan digest BEFORE acquiring/writing anything
+        provisional_bid = req_bid or f"BT-{int(time.time())}-{uuid.uuid4().hex[:6]}-{mode}-{preset}"
+        plan = self._resolve_experiment_plan(
+            mode=mode,
+            market_mode=eff_mmode,
+            preset=preset,
+            shocks=shocks,
+            seeds=seeds,
+            experiments=experiments,
+            batch_id=provisional_bid,
+        )
+
+        # Single-flight per-scope serialization so concurrent same-key requests spawn AT MOST ONE worker!
         slot: _InFlightIdem | None = None
         if scope_key is not None:
-            replay, slot = self._acquire_idem_slot(scope_key, req_hash)
-            if replay is not None:
-                return replay
+            while True:
+                with self._lock:
+                    inflight = self._exp_inflight.get(scope_key)
+                    if inflight is None:
+                        slot = _InFlightIdem(request_hash=req_hash)
+                        self._exp_inflight[scope_key] = slot
+                        break
+                    if inflight.request_hash != req_hash:
+                        raise ConflictError("IDEMPOTENCY_CONFLICT", "相同 Idempotency-Key 正在以不同回测参数执行")
+                finished = inflight.done_event.wait(timeout=30.0)
+                if not finished:
+                    raise ConflictError("IDEMPOTENCY_IN_PROGRESS", "相同 Idempotency-Key 的回测派发正在进行中，请稍后重试")
+                if inflight.response is not None:
+                    return deepcopy(inflight.response)
+                if inflight.error is not None:
+                    raise inflight.error
+
+        def _finish_slot(*, response: dict[str, Any] | None = None, error: BaseException | None = None) -> None:
+            if scope_key is None or slot is None:
+                return
+            with self._lock:
+                slot.response = deepcopy(response) if response is not None else None
+                slot.error = error
+                if self._exp_inflight.get(scope_key) is slot:
+                    self._exp_inflight.pop(scope_key, None)
+                slot.done_event.set()
 
         try:
-            cfg = load_scenarios_config(eff_mmode)
-            if preset not in cfg["presets"]:
-                raise ValidationError("INVALID_PRESET", f"未知市场规模: {preset}")
-            if shocks:
-                for sh in shocks:
-                    if sh not in cfg["shocks"]:
-                        raise ValidationError("INVALID_SHOCK", f"未知冲击: {sh}")
-
-            bid = batch_id or f"BT-{int(time.time())}-{uuid.uuid4().hex[:6]}-{mode}-{preset}"
-            batch_dir = self.backtests_dir / bid
-            mex = ManagedExperiment(
-                batch_id=bid,
-                batch_dir=batch_dir,
-                status="RUNNING",
-                meta={
-                    "batch_id": bid,
-                    "engine_version": ENGINE_VERSION,
-                    "market_mode": eff_mmode,
-                    "mode": mode,
-                    "preset": preset,
-                    "shocks": shocks or [],
-                    "seeds": seeds or [],
-                },
-            )
-            resp = {"batch_id": bid, "status": "RUNNING", "mode": mode, "market_mode": eff_mmode, "preset": preset, "engine_version": ENGINE_VERSION}
-            if scope_key is not None:
-                self._store_durable_standalone_idem(
-                    scope_key, op="create_experiment", key=idempotency_key or "", req_hash=req_hash, response=resp
-                )
+            mex: ManagedExperiment | None = None
+            use_resume = False
+            need_dispatch = False
+            my_token = ""
 
             with self._lock:
-                self._experiments[bid] = mex
+                existing_bid = self._exp_jobs_by_scope.get(scope_key) if scope_key is not None else None
+                if existing_bid is not None and existing_bid in self._experiments:
+                    mex = self._experiments[existing_bid]
+                    if mex.request_hash != req_hash:
+                        raise ConflictError("IDEMPOTENCY_CONFLICT", "相同 Idempotency-Key 携带了不同的回测请求参数")
+                    # Live worker already active -> reuse without launching 2nd worker!
+                    if mex.status in ("ACCEPTED", "RUNNING") and mex.worker_thread is not None and mex.worker_thread.is_alive():
+                        resp = self._build_experiment_action_response(mex, replayed=True)
+                        _finish_slot(response=resp)
+                        return resp
+                    # Check if already completed on disk
+                    if mex.status == "COMPLETED":
+                        complete, _, _ = self._is_disk_batch_complete(mex.batch_dir, expected_batch_id=mex.batch_id)
+                        if complete:
+                            resp = self._build_experiment_action_response(mex, replayed=True)
+                            _finish_slot(response=resp)
+                            return resp
+                        mex.status = "FAILED"
+                        mex.error_code = "MISSING_COMPLETED_ARTIFACTS"
+                        mex.error_message = "已标记完成的批次缺少完整的 manifest.json / summary.json"
+                        self._persist_experiment_job(mex)
+                        raise ConflictError("MISSING_COMPLETED_ARTIFACTS", mex.error_message)
+                    if mex.status == "FAILED":
+                        if mex.error_code in ("CORRUPT_CHECKPOINT", "CORRUPT_PARTIAL_DIR", "MISSING_COMPLETED_ARTIFACTS"):
+                            raise ConflictError(mex.error_code, mex.error_message)
+                        resp = self._build_experiment_action_response(mex, replayed=True)
+                        _finish_slot(response=resp)
+                        return resp
+                    # Recoverable: DISPATCH_FAILED | INTERRUPTED | dead-worker RUNNING/ACCEPTED
+                    need_dispatch = True
 
-            def _worker() -> None:
-                try:
-                    run_backtest_batch(
-                        batch_id=bid,
-                        mode=mode,
-                        market_mode=eff_mmode,
-                        out_dir=batch_dir,
-                        preset=preset,
-                        shocks=shocks,
-                        seeds=seeds,
-                        experiments=experiments,
-                        include_ablations=(mode in ("full", "dynamic_quick", "dynamic_full", "dynamic_val")),
-                        max_workers=1,
-                        resume=False,
+                elif scope_key is not None and scope_key in self._legacy_exp_idem:
+                    # Migrate legacy v0.4.1 orphaned/stale create_experiment receipt into atomic .experiment_jobs registry!
+                    leg = self._legacy_exp_idem[scope_key]
+                    if leg.get("request_hash") != req_hash:
+                        raise ConflictError("IDEMPOTENCY_CONFLICT", "相同 Idempotency-Key 与历史回测凭据参数冲突")
+                    leg_bid = str((leg.get("response") or {}).get("batch_id") or req_bid or provisional_bid)
+                    leg_bid = _validate_batch_id(leg_bid)
+                    if leg_bid in self._experiments and self._experiments[leg_bid].scope_key != scope_key:
+                        raise ConflictError("BATCH_ID_CONFLICT", f"批次 {leg_bid} 已被其他幂等键占用")
+                    now_utc = _utc_now_iso()
+                    mex = ManagedExperiment(
+                        batch_id=leg_bid,
+                        batch_dir=self.backtests_dir / leg_bid,
+                        scope_key=scope_key,
+                        idempotency_key=idempotency_key,
+                        request_hash=req_hash,
+                        plan_digest=plan["plan_digest"],
+                        total_jobs_planned=int(plan["total_jobs_planned"]),
+                        accepted=True,
+                        status="INTERRUPTED",
+                        attempt_no=1,
+                        worker_token="",
+                        error_code="LEGACY_ORPHANED_RECEIPT",
+                        error_message="已从旧版孤立回执迁移至原子任务登记表并核验恢复",
+                        created_at_utc=now_utc,
+                        updated_at_utc=now_utc,
+                        params={k: plan[k] for k in ("mode", "market_mode", "preset", "shocks", "seeds", "experiments", "include_ablations", "max_workers")},
+                        meta={
+                            "batch_id": leg_bid,
+                            "engine_version": ENGINE_VERSION,
+                            "market_mode": plan["market_mode"],
+                            "mode": plan["mode"],
+                            "preset": plan["preset"],
+                            "shocks": list(plan["shocks"]),
+                            "seeds": list(plan["seeds"]),
+                            "exploratory": plan["mode"] == "group_e_supplement",
+                        },
                     )
+                    self._experiments[leg_bid] = mex
+                    self._exp_jobs_by_scope[scope_key] = leg_bid
+                    self._persist_experiment_job(mex)
+                    self._cleanup_legacy_exp_idem(scope_key)
+                    need_dispatch = True
+
+                else:
+                    # Brand-new logical batch: enforce strict batch_id & directory collision guard!
+                    bid = req_bid or provisional_bid
+                    if bid in self._experiments:
+                        raise ConflictError("BATCH_ID_CONFLICT", f"批次 {bid} 已被其他请求占用，拒绝覆盖")
+                    batch_dir = self.backtests_dir / bid
+                    if batch_dir.exists():
+                        existing_entries = [p.name for p in batch_dir.iterdir() if not p.name.startswith(".")]
+                        if existing_entries:
+                            raise ConflictError("BATCH_ID_CONFLICT", f"批次目录 {bid} 已存在非空产物，拒绝覆盖已有结果")
+                    if bid in self._discover_disk_batches():
+                        raise ConflictError("BATCH_ID_CONFLICT", f"批次 {bid} 已存在于历史产物目录中，拒绝覆盖")
+
+                    now_utc = _utc_now_iso()
+                    my_token = uuid.uuid4().hex
+                    mex = ManagedExperiment(
+                        batch_id=bid,
+                        batch_dir=batch_dir,
+                        scope_key=scope_key,
+                        idempotency_key=idempotency_key,
+                        request_hash=req_hash,
+                        plan_digest=plan["plan_digest"],
+                        total_jobs_planned=int(plan["total_jobs_planned"]),
+                        accepted=True,
+                        status="ACCEPTED",
+                        attempt_no=1,
+                        worker_token=my_token,
+                        error_code="",
+                        error_message="",
+                        created_at_utc=now_utc,
+                        updated_at_utc=now_utc,
+                        params={k: plan[k] for k in ("mode", "market_mode", "preset", "shocks", "seeds", "experiments", "include_ablations", "max_workers")},
+                        meta={
+                            "batch_id": bid,
+                            "engine_version": ENGINE_VERSION,
+                            "market_mode": plan["market_mode"],
+                            "mode": plan["mode"],
+                            "preset": plan["preset"],
+                            "shocks": list(plan["shocks"]),
+                            "seeds": list(plan["seeds"]),
+                            "exploratory": plan["mode"] == "group_e_supplement",
+                        },
+                    )
+                    # SINGLE ATOMIC COMMIT POINT: binds job recovery record + idempotency key in one atomic file!
+                    self._persist_experiment_job(mex)
+                    self._experiments[bid] = mex
+                    if scope_key is not None:
+                        self._exp_jobs_by_scope[scope_key] = bid
+                    use_resume = False
+                    need_dispatch = True
+
+            assert mex is not None
+            if need_dispatch and not my_token:
+                # Recovery path: strictly inspect disk read-only BEFORE bumping attempt_no or touching batch_dir!
+                already_done, use_resume = self._prepare_experiment_recovery_mode(mex)
+                if already_done:
                     with self._lock:
                         mex.status = "COMPLETED"
+                        mex.error_code = ""
+                        mex.error_message = ""
+                        self._persist_experiment_job(mex)
+                        resp = self._build_experiment_action_response(mex, replayed=True)
+                    _finish_slot(response=resp)
+                    return resp
+                with self._lock:
+                    mex.attempt_no += 1
+                    my_token = uuid.uuid4().hex
+                    mex.worker_token = my_token
+                    mex.status = "ACCEPTED"
+                    mex.error_code = ""
+                    mex.error_message = ""
+                    self._persist_experiment_job(mex)
+
+            attempt_no = int(mex.attempt_no)
+            bid = mex.batch_id
+            batch_dir = mex.batch_dir
+            run_params = deepcopy(mex.params)
+            started_event = threading.Event()
+
+            with self._lock:
+                ehook_pre = self._exp_hook
+            if ehook_pre is not None:
+                ehook_pre("before_dispatch", bid, attempt_no, my_token)
+
+            def _worker(expected_token: str = my_token, expected_attempt: int = attempt_no, resume_flag: bool = use_resume) -> None:
+                with self._lock:
+                    ehook = self._exp_hook
+                if ehook is not None:
+                    ehook("before_worker_running", bid, expected_attempt, expected_token)
+                with self._lock:
+                    if mex.worker_token != expected_token:
+                        started_event.set()
+                        return
+                    mex.status = "RUNNING"
+                    mex.error_code = ""
+                    mex.error_message = ""
+                    self._persist_experiment_job(mex)
+                started_event.set()
+                try:
+                    with self._lock:
+                        ehook2 = self._exp_hook
+                    if ehook2 is not None:
+                        ehook2("after_worker_running", bid, expected_attempt, expected_token)
+                    run_backtest_batch(
+                        batch_id=bid,
+                        mode=str(run_params["mode"]),
+                        market_mode=str(run_params["market_mode"]),
+                        out_dir=batch_dir,
+                        preset=str(run_params["preset"]),
+                        shocks=list(run_params["shocks"]),
+                        seeds=[int(s) for s in run_params["seeds"]],
+                        experiments=list(run_params["experiments"]),
+                        include_ablations=bool(run_params.get("include_ablations", False)),
+                        max_workers=int(run_params.get("max_workers", 1)),
+                        resume=resume_flag,
+                        allow_overwrite=False,
+                    )
+                    with self._lock:
+                        ehook3 = self._exp_hook
+                    if ehook3 is not None:
+                        ehook3("before_terminal_commit", bid, expected_attempt, expected_token)
+                    with self._lock:
+                        # Stale worker guard: ignore delayed write-backs from superseded attempts!
+                        if mex.worker_token != expected_token:
+                            return
+                        mex.status = "COMPLETED"
+                        mex.error_code = ""
+                        mex.error_message = ""
+                        self._persist_experiment_job(mex)
                 except Exception as exc:
                     with self._lock:
+                        ehook4 = self._exp_hook
+                    if ehook4 is not None:
+                        try:
+                            ehook4("before_failed_commit", bid, expected_attempt, expected_token)
+                        except Exception:
+                            pass
+                    with self._lock:
+                        if mex.worker_token != expected_token:
+                            return
                         mex.status = "FAILED"
+                        mex.error_code = type(exc).__name__
                         mex.error_message = f"{type(exc).__name__}: {exc}"
+                        self._persist_experiment_job(mex)
 
-            th = threading.Thread(target=_worker, name=f"bt-{bid[:16]}", daemon=True)
-            mex.worker_thread = th
-            th.start()
+            th = threading.Thread(target=_worker, name=f"bt-{bid[:16]}-a{attempt_no}", daemon=True)
+            with self._lock:
+                mex.worker_thread = th
+            try:
+                th.start()
+            except BaseException as start_exc:
+                with self._lock:
+                    if mex.worker_token == my_token:
+                        mex.status = "DISPATCH_FAILED"
+                        mex.error_code = "WORKER_DISPATCH_FAILED"
+                        mex.error_message = f"{type(start_exc).__name__}: {start_exc}"
+                        mex.worker_thread = None
+                        self._persist_experiment_job(mex)
+                _finish_slot(error=start_exc)
+                raise
 
-            if scope_key is not None:
-                self._finish_idem_slot(scope_key, slot, response=resp)
+            # Wait briefly for worker takeover so returned status reflects true RUNNING (or fast terminal) state!
+            started_event.wait(timeout=10.0)
+            with self._lock:
+                resp = self._build_experiment_action_response(mex, replayed=False)
+            _finish_slot(response=resp)
             return resp
         except BaseException as exc:
-            if scope_key is not None:
-                self._finish_idem_slot(scope_key, slot, error=exc)
+            _finish_slot(error=exc)
             raise
 
 
@@ -2225,6 +2987,11 @@ def build_sim_routes(
         batch_id = request.path_params["batch_id"]
         fmt = request.query_params.get("format", "markdown")
         exp = await run_in_threadpool(sim_manager.get_experiment, batch_id)
+        if not exp.get("export_ready"):
+            raise ConflictError(
+                "EXPERIMENT_NOT_READY",
+                f"回测批次 {batch_id} 当前状态为 {exp.get('status')}，尚未完成，暂不可导出",
+            )
         if fmt == "json":
             return JSONResponse(
                 exp,

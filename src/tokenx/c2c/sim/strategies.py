@@ -975,6 +975,7 @@ class BuyerDynamicTaskStrategy(_BuyerStaticGridBase):
         *,
         static_demand: bool = False,
         short_grid: bool = True,
+        grid_1h: bool = False,
         prior_only: bool = False,
         uniform_start: bool = False,
         hold_rate: bool = False,
@@ -984,6 +985,7 @@ class BuyerDynamicTaskStrategy(_BuyerStaticGridBase):
         super().__init__(overrides=overrides)
         self._static_demand = bool(static_demand)
         self._short_grid = bool(short_grid)
+        self._grid_1h = bool(grid_1h)
         self._prior_only = bool(prior_only)
         self._uniform_start = bool(uniform_start)
         self._hold_rate = bool(hold_rate)
@@ -998,6 +1000,8 @@ class BuyerDynamicTaskStrategy(_BuyerStaticGridBase):
             self.name = "B4_HOLD_RATE"
         elif self._no_wait:
             self.name = "B4_NO_WAIT"
+        elif self._grid_1h:
+            self.name = "B4_1H"
         elif not self._short_grid:
             self.name = "B4_2H"
         else:
@@ -1011,6 +1015,12 @@ class BuyerDynamicTaskStrategy(_BuyerStaticGridBase):
         if "grid_seconds" in self.overrides:
             return [int(x) for x in self.overrides["grid_seconds"]]
         p = obs.strategy_params
+        if self._grid_1h:
+            if obs.contract_type == "WEEKLY":
+                g = [int(x) for x in p.get("weekly_short_grid_seconds", [1800, 3600, 7200, 14400, 28800])]
+            else:
+                g = [int(x) for x in p.get("fixed_short_grid_seconds", [1800, 3600, 7200, 14400, 21600])]
+            return g[1:] if (g and g[0] == 1800) else g
         if self._short_grid:
             if obs.contract_type == "WEEKLY":
                 return [int(x) for x in p.get("weekly_short_grid_seconds", [1800, 3600, 7200, 14400, 28800])]
@@ -1749,6 +1759,7 @@ STRATEGY_REGISTRY: dict[str, Any] = {
     "B4_UNIFORM_START": lambda overrides=None: BuyerDynamicTaskStrategy(uniform_start=True, short_grid=True, overrides=overrides),
     "B4_HOLD_RATE": lambda overrides=None: BuyerDynamicTaskStrategy(hold_rate=True, short_grid=True, overrides=overrides),
     "B4_NO_WAIT": lambda overrides=None: BuyerDynamicTaskStrategy(no_wait=True, short_grid=True, overrides=overrides),
+    "B4_1H": lambda overrides=None: BuyerDynamicTaskStrategy(grid_1h=True, short_grid=True, overrides=overrides),
     "B4_2H": lambda overrides=None: BuyerDynamicTaskStrategy(static_demand=False, short_grid=False, overrides=overrides),
     "S0": SellerHoldStrategy,
     "S0_HOLD": SellerHoldStrategy,
@@ -1768,7 +1779,7 @@ STRATEGY_REGISTRY: dict[str, Any] = {
 
 BUYER_STRATEGIES: tuple[str, ...] = (
     "B0", "B1", "B1_4H", "B2", "B3", "B3_L0", "B3_SHORT",
-    "B4", "B4_STATIC", "B4_PRIOR_ONLY", "B4_UNIFORM_START", "B4_HOLD_RATE", "B4_NO_WAIT", "B4_2H",
+    "B4", "B4_STATIC", "B4_PRIOR_ONLY", "B4_UNIFORM_START", "B4_HOLD_RATE", "B4_NO_WAIT", "B4_1H", "B4_2H",
 )
 SELLER_STRATEGIES: tuple[str, ...] = ("S0", "S1", "S2", "S2_D60", "S3", "S4", "S4_NOBOOK")
 

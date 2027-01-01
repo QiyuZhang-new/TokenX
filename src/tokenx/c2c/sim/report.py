@@ -272,6 +272,33 @@ def render_backtest_markdown(summary: dict[str, Any]) -> str:
             )
         lines.append("")
 
+    # Group E summary section (9 supplemental arms on D0_BASE & D3_ULTRASHORT, exploratory)
+    ge = summary.get("group_e_summary")
+    if isinstance(ge, dict) and ge.get("env_arm_stats"):
+        lines.append("## 8.2 E 组补充对照实验汇总（探索性 · 基于已看过 D 组种子 `5001–5064`，名义区间）")
+        lines.append("")
+        lines.append("| 环境 | 策略臂 | 样本数 | 总福利合计 W (分) | 均值 W (分) | 成功总笔数 | 3600s 成功 | 5400s 成功 |")
+        lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+        for env_k, amap in ge["env_arm_stats"].items():
+            for arm_k, st in amap.items():
+                lines.append(
+                    f"| {env_k} | {arm_k} | {st['n_seeds']} | {st['sum_welfare_fen']} | {st['mean_welfare_fen']:.2f} | "
+                    f"{st['sum_settled_count']} | {st['settled_entry_3600_count']} | {st['settled_entry_5400_count']} |"
+                )
+        lines.append("")
+        if ge.get("within_batch_comparisons"):
+            lines.append("### 8.2.1 E 组批内配对结果（跨批联合对比见研究分析报告）")
+            lines.append("")
+            lines.append("| 对比项 | 样本数 | 均值差 (分) | 中位数 (分) | 名义 95% CI (分) | 跨零 | 胜/平/负 |")
+            lines.append("|---|---:|---:|---:|---|---|---:|")
+            for cid, bs in ge["within_batch_comparisons"].items():
+                lines.append(
+                    f"| {cid} | {bs['n_seeds']} | {_fmt_fen(bs['mean'])} | {_fmt_fen(bs['median'])} | "
+                    f"[{bs['ci95_low']}, {bs['ci95_high']}] | {'是' if bs['ci_crosses_zero'] else '否'} | "
+                    f"{bs['win_count']}/{bs['tie_count']}/{bs['loss_count']} |"
+                )
+            lines.append("")
+
     # Section 9: Worst case & replay
     wc = summary.get("worst_case_detail")
     if wc:

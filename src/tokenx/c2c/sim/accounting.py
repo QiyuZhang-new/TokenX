@@ -65,6 +65,7 @@ def reconcile_simulation_run(
     settlements = audit["settlements"]
     sell_orders = audit["sell_orders"]
     buy_orders = audit["buy_orders"]
+    buy_order_tiers_rows = audit.get("buy_order_tiers") or []
     ledger_entries = audit["ledger_entries"]
     market_events = audit["market_events"]
 
@@ -149,6 +150,8 @@ def reconcile_simulation_run(
         "post_close": _empty_win_bucket(),
     }
     agent_side_by_id = {a.agent_id: a.side for a in blueprint.agents}
+    task_index_by_id = {str(t.task_id): idx for idx, t in enumerate(blueprint.tasks)}
+    completed_task_indices: list[int] = []
     lot_available_at_by_id: dict[str, int] = {
         lot.lot_id: (int(lot.available_at_s) if lot.available_at_s is not None else int(blueprint.start_time_s))
         for a in blueprint.agents
@@ -171,6 +174,9 @@ def reconcile_simulation_run(
         agent_tasks_total[aid] += 1
         agent_task_value_total[aid] += val_all
         if tr["completed"]:
+            t_idx = task_index_by_id.get(str(tr.get("task_id")))
+            if t_idx is not None:
+                completed_task_indices.append(t_idx)
             req_u = int(tr["required_units"])
             val_f = val_all
             use_at = use_at_all
@@ -1152,6 +1158,8 @@ def reconcile_simulation_run(
     affected_exposure_per_agent: list[dict[str, Any]] = []
     affected_self_use_ids: list[str] = []
     affected_repriced_ids: list[str] = []
+    affected_decision_quotes: dict[str, dict[str, Any]] = {}
+    affected_completed_tasks_in_window: dict[str, list[int]] = {}
     if blueprint.shocks:
         for aid in sorted(affected_agent_ids):
             as_, ae = agent_shock_windows[aid]
@@ -1223,19 +1231,51 @@ def reconcile_simulation_run(
                 op["action"] in ("PLACE_BUY", "PLACE_SELL") and bool(op.get("ok")) for op in own_win_opps
             )
             relisted_win = cancelled_win and placed_win
+            # Strict chronological cancel-before-place check inside [as_, ae)
+            seen_cancel_seq = False
+            seq_relisted_win = False
+            for op in own_win_opps:
+                if op["action"] in ("CANCEL_BUY", "CANCEL_SELL") and bool(op.get("ok")):
+                    seen_cancel_seq = True
+                elif seen_cancel_seq and op["action"] in ("PLACE_BUY", "PLACE_SELL") and bool(op.get("ok")):
+                    seq_relisted_win = True
+                    break
 
             # Distinguish true repricing (cancel + place at different quote, OR auto-markdown) from pure self-use cancel!
+            own_decs_win = [
+                d for d in decisions_by_agent.get(aid, [])
+                if as_ <= int(d["sim_time_s"]) < ae and bool(d.get("ok"))
+            ]
+            prev_decs_before = [
+                d for d in decisions_by_agent.get(aid, [])
+                if int(d["sim_time_s"]) < as_ and bool(d.get("ok")) and d["action"] in ("PLACE_BUY", "PLACE_SELL")
+            ]
+            prev_quote = prev_decs_before[-1].get("quote") if prev_decs_before else None
+            prev_quote_hash = canonical_sha256(prev_quote) if prev_quote is not None else None
+            prev_quote_price = (
+                int(prev_quote.get("ask_price_fen"))
+                if isinstance(prev_quote, dict) and prev_quote.get("ask_price_fen") is not None
+                else None
+            )
+            win_place_quotes: list[list[Any]] = []
+            for d in own_decs_win:
+                if d["action"] in ("PLACE_BUY", "PLACE_SELL"):
+                    q_now = d.get("quote")
+                    q_hash = canonical_sha256(q_now) if q_now is not None else None
+                    q_price = (
+                        int(q_now.get("ask_price_fen"))
+                        if isinstance(q_now, dict) and q_now.get("ask_price_fen") is not None
+                        else None
+                    )
+                    win_place_quotes.append([int(d["sim_time_s"]), str(d["action"]), q_hash, q_price])
+            affected_decision_quotes[aid] = {
+                "pre_last_quote_hash": prev_quote_hash,
+                "pre_last_ask_price_fen": prev_quote_price,
+                "window_place_quotes": win_place_quotes,
+            }
+
             repriced_win = any(op["action"] == "AUTO_MARKDOWN" for op in own_win_opps)
             if not repriced_win and relisted_win:
-                own_decs_win = [
-                    d for d in decisions_by_agent.get(aid, [])
-                    if as_ <= int(d["sim_time_s"]) < ae and bool(d.get("ok"))
-                ]
-                prev_decs_before = [
-                    d for d in decisions_by_agent.get(aid, [])
-                    if int(d["sim_time_s"]) < as_ and bool(d.get("ok")) and d["action"] in ("PLACE_BUY", "PLACE_SELL")
-                ]
-                prev_quote = prev_decs_before[-1].get("quote") if prev_decs_before else None
                 for d in own_decs_win:
                     if d["action"] in ("PLACE_BUY", "PLACE_SELL"):
                         q_now = d.get("quote")
@@ -1252,7 +1292,9 @@ def reconcile_simulation_run(
             ]
             locked_win = len(win_trades) > 0
             settled_win = any(tr_r["status"] == "SETTLED" for tr_r in win_trades)
-            self_used_win = any(as_ <= ts_u < ae for ts_u in completed_tasks_by_agent.get(aid, []))
+            win_self_use_ts = sorted(ts_u for ts_u in completed_tasks_by_agent.get(aid, []) if as_ <= ts_u < ae)
+            affected_completed_tasks_in_window[aid] = win_self_use_ts
+            self_used_win = len(win_self_use_ts) > 0
             if self_used_win:
                 affected_self_use_ids.append(aid)
 
@@ -1279,6 +1321,7 @@ def reconcile_simulation_run(
                     "encountered_two_sided_compatible_quote": two_sided_compat,
                     "cancelled_in_window": cancelled_win,
                     "relisted_in_window": relisted_win,
+                    "sequential_relisted_in_window": seq_relisted_win,
                     "repriced_in_window": repriced_win,
                     "locked_in_window": locked_win,
                     "settled_in_window": settled_win,
@@ -1304,6 +1347,7 @@ def reconcile_simulation_run(
         "encountered_two_sided_compatible_quote_count": _cnt_exp("encountered_two_sided_compatible_quote"),
         "cancelled_in_window_count": _cnt_exp("cancelled_in_window"),
         "relisted_in_window_count": _cnt_exp("relisted_in_window"),
+        "sequential_relisted_in_window_count": _cnt_exp("sequential_relisted_in_window"),
         "repriced_in_window_count": _cnt_exp("repriced_in_window"),
         "locked_in_window_count": _cnt_exp("locked_in_window"),
         "settled_in_window_count": _cnt_exp("settled_in_window"),
@@ -1367,12 +1411,33 @@ def reconcile_simulation_run(
         ]
         for op in opps
     ]
+    tiers_by_buy_order: dict[str, dict[int, tuple[int, int]]] = defaultdict(dict)
+    for bt_row in buy_order_tiers_rows:
+        tiers_by_buy_order[str(bt_row["buy_order_id"])][int(bt_row["tier_index"])] = (
+            int(bt_row["min_remaining_s"]),
+            int(bt_row["limit_fen"]),
+        )
+    matched_tier_details: dict[str, list[int]] = {}
+    for tr_row in traceable_trades:
+        bo_id = tr_row.get("buy_order_id")
+        ti_idx = tr_row.get("matched_tier_index")
+        if bo_id and ti_idx is not None and str(bo_id) in tiers_by_buy_order:
+            tmap = tiers_by_buy_order[str(bo_id)]
+            if int(ti_idx) in tmap:
+                m_rem, m_lim = tmap[int(ti_idx)]
+                min_all_h = min(v[0] for v in tmap.values())
+                matched_tier_details[str(tr_row["trade_id"])] = [m_rem, m_lim, min_all_h]
+
     compact_order_intervals = {
         "sells": [[sid, int(s0), int(s1)] for sid, s0, s1 in sell_intervals_tagged],
         "buys": [[bid, int(b0), int(b1)] for bid, b0, b1 in buy_intervals_tagged],
         "lot_seller_first_consume_s": dict(sorted((str(k), int(v)) for k, v in lot_seller_first_consume_s.items())),
         "affected_self_use_in_window_ids": sorted(affected_self_use_ids),
         "affected_repriced_in_window_ids": sorted(affected_repriced_ids),
+        "completed_task_indices": sorted(completed_task_indices),
+        "affected_decision_quotes": dict(sorted(affected_decision_quotes.items())),
+        "affected_completed_tasks_in_window": dict(sorted(affected_completed_tasks_in_window.items())),
+        "matched_tier_details": dict(sorted(matched_tier_details.items())),
     }
 
     # Optional D4 buyer order delay audit (present whenever buyer_order_delay_s > 0 or intervention active)

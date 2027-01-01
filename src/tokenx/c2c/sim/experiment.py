@@ -166,6 +166,31 @@ GROUP_D_ENV_SPECS: tuple[tuple[str, str, tuple[tuple[str, str, str, str, str | N
     ),
 )
 
+# Group E (9 supplemental jobs per seed across D0_BASE & D3_ULTRASHORT on 5001..5064 = 576 runs)
+GROUP_E_ENV_SPECS: tuple[tuple[str, str, tuple[tuple[str, str, str, str, str | None, str | None], ...]], ...] = (
+    (
+        "D0_BASE",
+        "BASE",
+        (
+            ("SS_S4", "single_seller", "B2", "S2", None, "S4"),
+            ("MW_B4_1H_S4", "market_wide", "B4_1H", "S4", None, None),
+        ),
+    ),
+    (
+        "D3_ULTRASHORT",
+        "BASE",
+        (
+            ("MW_B4_S2", "market_wide", "B4", "S2", None, None),
+            ("MW_B4_2H_S2", "market_wide", "B4_2H", "S2", None, None),
+            ("MW_B4_S3", "market_wide", "B4", "S3", None, None),
+            ("MW_B4_2H_S3", "market_wide", "B4_2H", "S3", None, None),
+            ("SB_B4_S4", "single_buyer", "B2", "S4", "B4", None),
+            ("SB_B4_2H_S4", "single_buyer", "B2", "S4", "B4_2H", None),
+            ("MW_B4_1H_S4", "market_wide", "B4_1H", "S4", None, None),
+        ),
+    ),
+)
+
 # Per-process exogenous world cache keyed strictly by full effective config digest + world parameters
 # (NEVER mixes strategy arm or software version into PRNG substreams; returns isolated defensive copies of mutable dicts)
 _WORLD_CACHE: dict[tuple[str, str, str, str, int, str, str], Any] = {}
@@ -651,10 +676,38 @@ def _validate_resumed_run_record(
     if not isinstance(mds, list) or len(mds) != int(mm["markdown_triggered_count"]):
         _fail("markdown_events.length", mm["markdown_triggered_count"], len(mds) if isinstance(mds, list) else type(mds).__name__)
 
-    # Recompute consumption_window_split, delivery_rates_4way, retry_lot_outcomes consistency
+    # Recompute consumption_window_split, delivery_rates_4way, retry_lot_outcomes & full task split from blueprint + raw indices
     cws = rec["consumption_window_split"]
     if not isinstance(cws, dict) or "in_trading" not in cws or "post_close" not in cws:
         _fail("consumption_window_split", "<in_trading+post_close dict>", type(cws).__name__)
+    trade_end_bp = int(expected_bp.effective_trade_end_s)
+    if _strict_int(cws.get("trade_end_s"), "consumption_window_split.trade_end_s", rkey) != trade_end_bp:
+        _fail("consumption_window_split.trade_end_s", trade_end_bp, cws.get("trade_end_s"))
+    if _strict_int(cws.get("consumption_end_s"), "consumption_window_split.consumption_end_s", rkey) != int(expected_bp.effective_consumption_end_s):
+        _fail("consumption_window_split.consumption_end_s", int(expected_bp.effective_consumption_end_s), cws.get("consumption_end_s"))
+
+    exp_in_tot = 0
+    exp_post_tot = 0
+    exp_in_vtot = 0
+    exp_post_vtot = 0
+    exp_agent_tot: Counter[str] = Counter()
+    for t_obj in expected_bp.tasks:
+        exp_agent_tot[t_obj.agent_id] += 1
+        if int(t_obj.use_at) < trade_end_bp:
+            exp_in_tot += 1
+            exp_in_vtot += int(t_obj.value_fen)
+        else:
+            exp_post_tot += 1
+            exp_post_vtot += int(t_obj.value_fen)
+    if _strict_int(cws["in_trading"]["tasks_total"], "consumption_window_split.in_trading.tasks_total", rkey) != exp_in_tot:
+        _fail("consumption_window_split.in_trading.tasks_total", exp_in_tot, cws["in_trading"]["tasks_total"])
+    if _strict_int(cws["post_close"]["tasks_total"], "consumption_window_split.post_close.tasks_total", rkey) != exp_post_tot:
+        _fail("consumption_window_split.post_close.tasks_total", exp_post_tot, cws["post_close"]["tasks_total"])
+    if _strict_int(cws["in_trading"]["task_value_total_fen"], "consumption_window_split.in_trading.task_value_total_fen", rkey) != exp_in_vtot:
+        _fail("consumption_window_split.in_trading.task_value_total_fen", exp_in_vtot, cws["in_trading"]["task_value_total_fen"])
+    if _strict_int(cws["post_close"]["task_value_total_fen"], "consumption_window_split.post_close.task_value_total_fen", rkey) != exp_post_vtot:
+        _fail("consumption_window_split.post_close.task_value_total_fen", exp_post_vtot, cws["post_close"]["task_value_total_fen"])
+
     in_tc = _strict_int(cws["in_trading"]["tasks_completed"], "consumption_window_split.in_trading.tasks_completed", rkey)
     post_tc = _strict_int(cws["post_close"]["tasks_completed"], "consumption_window_split.post_close.tasks_completed", rkey)
     if in_tc + post_tc != _strict_int(mm["tasks_completed"], "market_metrics.tasks_completed", rkey):
@@ -667,6 +720,62 @@ def _validate_resumed_run_record(
     post_tv = _strict_int(cws["post_close"]["task_value_completed_fen"], "consumption_window_split.post_close.task_value_completed_fen", rkey)
     if in_tv + post_tv != sum_comp_val:
         _fail("consumption_window_split.task_value_sum", sum_comp_val, in_tv + post_tv)
+    if in_tv != _strict_int(mm["in_trading_task_value_fen"], "market_metrics.in_trading_task_value_fen", rkey):
+        _fail("market_metrics.in_trading_task_value_fen", in_tv, mm["in_trading_task_value_fen"])
+    if post_tv != _strict_int(mm["post_close_task_value_fen"], "market_metrics.post_close_task_value_fen", rkey):
+        _fail("market_metrics.post_close_task_value_fen", post_tv, mm["post_close_task_value_fen"])
+
+    # Verify per-agent task totals & in_trading/post_close sums match raw completed_task_indices!
+    oi_raw = rec.get("order_intervals")
+    if isinstance(oi_raw, dict) and "completed_task_indices" in oi_raw:
+        cti = oi_raw["completed_task_indices"]
+        if not isinstance(cti, list) or len(cti) != len(set(cti)):
+            _fail("order_intervals.completed_task_indices", "<unique int list>", cti)
+        exp_in_c = 0
+        exp_post_c = 0
+        exp_in_cv = 0
+        exp_post_cv = 0
+        exp_ag_in_c: Counter[str] = Counter()
+        exp_ag_post_c: Counter[str] = Counter()
+        exp_ag_in_v: Counter[str] = Counter()
+        exp_ag_post_v: Counter[str] = Counter()
+        for idx_raw in cti:
+            t_idx = _strict_int(idx_raw, "order_intervals.completed_task_indices[]", rkey)
+            if t_idx < 0 or t_idx >= len(expected_bp.tasks):
+                _fail("order_intervals.completed_task_indices[]", f"0..{len(expected_bp.tasks)-1}", t_idx)
+            t_obj = expected_bp.tasks[t_idx]
+            if int(t_obj.use_at) < trade_end_bp:
+                exp_in_c += 1
+                exp_in_cv += int(t_obj.value_fen)
+                exp_ag_in_c[t_obj.agent_id] += 1
+                exp_ag_in_v[t_obj.agent_id] += int(t_obj.value_fen)
+            else:
+                exp_post_c += 1
+                exp_post_cv += int(t_obj.value_fen)
+                exp_ag_post_c[t_obj.agent_id] += 1
+                exp_ag_post_v[t_obj.agent_id] += int(t_obj.value_fen)
+        if in_tc != exp_in_c:
+            _fail("consumption_window_split.in_trading.tasks_completed", exp_in_c, in_tc)
+        if post_tc != exp_post_c:
+            _fail("consumption_window_split.post_close.tasks_completed", exp_post_c, post_tc)
+        if in_tv != exp_in_cv:
+            _fail("consumption_window_split.in_trading.task_value_completed_fen", exp_in_cv, in_tv)
+        if post_tv != exp_post_cv:
+            _fail("consumption_window_split.post_close.task_value_completed_fen", exp_post_cv, post_tv)
+        for a in agents:
+            aid = a["agent_id"]
+            if _strict_int(a["tasks_total"], f"agents[{aid}].tasks_total", rkey) != exp_agent_tot[aid]:
+                _fail(f"agents[{aid}].tasks_total", exp_agent_tot[aid], a["tasks_total"])
+            if _strict_int(a["in_trading_tasks_completed"], f"agents[{aid}].in_trading_tasks_completed", rkey) != exp_ag_in_c[aid]:
+                _fail(f"agents[{aid}].in_trading_tasks_completed", exp_ag_in_c[aid], a["in_trading_tasks_completed"])
+            if _strict_int(a["post_close_tasks_completed"], f"agents[{aid}].post_close_tasks_completed", rkey) != exp_ag_post_c[aid]:
+                _fail(f"agents[{aid}].post_close_tasks_completed", exp_ag_post_c[aid], a["post_close_tasks_completed"])
+            if _strict_int(a["in_trading_task_value_fen"], f"agents[{aid}].in_trading_task_value_fen", rkey) != exp_ag_in_v[aid]:
+                _fail(f"agents[{aid}].in_trading_task_value_fen", exp_ag_in_v[aid], a["in_trading_task_value_fen"])
+            if _strict_int(a["post_close_task_value_fen"], f"agents[{aid}].post_close_task_value_fen", rkey) != exp_ag_post_v[aid]:
+                _fail(f"agents[{aid}].post_close_task_value_fen", exp_ag_post_v[aid], a["post_close_task_value_fen"])
+    elif job.market_mode == "DYNAMIC":
+        _fail("order_intervals.completed_task_indices", "<present list>", "<missing>")
 
     d4 = rec["delivery_rates_4way"]
     uniq_lck_lots = len({str(t["lot_id"]) for t in trades})
@@ -684,13 +793,34 @@ def _validate_resumed_run_record(
     if d4["by_attempt"]["numerator"] != settled_cnt or d4["by_attempt"]["denominator"] != len(trades):
         _fail("delivery_rates_4way.by_attempt", (settled_cnt, len(trades)), d4["by_attempt"])
 
-    # Verify DYNAMIC intraday_15m_bins & shock_window_activity directly against blueprint, trades & opportunity_events!
+    # Verify EVERY field of DYNAMIC intraday_15m_bins & shock_window_activity directly from blueprint + raw events!
+    # Defeats forged integrity digests (e.g., eligible_buyers_in_bin 3->999 or 3->2 with recomputed digest)!
     if job.market_mode == "DYNAMIC":
         bins = rec["intraday_15m_bins"]
         trade_dur_s = max(900, int(expected_bp.effective_trade_end_s) - int(expected_bp.start_time_s))
         exp_num_bins = max(1, (trade_dur_s + 899) // 900)
         if not isinstance(bins, list) or len(bins) != exp_num_bins:
             _fail("intraday_15m_bins.length", exp_num_bins, len(bins) if isinstance(bins, list) else type(bins).__name__)
+        if not isinstance(oi_raw, dict):
+            _fail("order_intervals", "dict", type(oi_raw).__name__)
+        for req_oi in ("sells", "buys", "lot_seller_first_consume_s", "affected_decision_quotes", "affected_completed_tasks_in_window"):
+            if req_oi not in oi_raw:
+                _fail(f"order_intervals.{req_oi}", "<present>", "<missing>")
+        sells_iv = oi_raw["sells"]
+        buys_iv = oi_raw["buys"]
+        first_cons = oi_raw["lot_seller_first_consume_s"]
+        if not isinstance(sells_iv, list) or not isinstance(buys_iv, list) or not isinstance(first_cons, dict):
+            _fail("order_intervals.types", "(list, list, dict)", (type(sells_iv).__name__, type(buys_iv).__name__, type(first_cons).__name__))
+
+        interv_bp = expected_bp.metadata.get("intervention") if isinstance(expected_bp.metadata, dict) else None
+        delay_s = int(interv_bp.get("buyer_order_delay_s", 0)) if isinstance(interv_bp, dict) else 0
+        buyer_spends: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        attempts_by_lot: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for t in trades:
+            attempts_by_lot[str(t["lot_id"])].append(t)
+            if t.get("status") == "SETTLED" and t.get("executed_at_s") is not None:
+                buyer_spends[str(t["buyer_user_id"])].append((int(t["executed_at_s"]), int(t["actual_paid_fen"])))
+
         seen_bin_idx: set[int] = set()
         tr_by_bin: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for t in trades:
@@ -705,6 +835,7 @@ def _validate_resumed_run_record(
                 _fail("opportunity_events.row", "12-element list", ev)
             bi_o = max(0, min(exp_num_bins - 1, _strict_int(ev[1], "opportunity_events.bin_index", rkey)))
             opps_by_bi[bi_o].append(ev)
+
         for b in bins:
             bi = _strict_int(b.get("bin_index"), "intraday_15m_bins.bin_index", rkey)
             if bi < 0 or bi >= exp_num_bins or bi in seen_bin_idx:
@@ -714,37 +845,314 @@ def _validate_resumed_run_record(
             b_end = min(int(expected_bp.effective_trade_end_s), b_start + 900)
             exp_new_b = sum(1 for a in expected_bp.agents if a.side == "BUYER" and b_start <= a.entry_time_s < b_end)
             exp_new_s = sum(1 for a in expected_bp.agents if a.side == "SELLER" and b_start <= a.entry_time_s < b_end)
+            exp_cum_b = sum(1 for a in expected_bp.agents if a.side == "BUYER" and a.entry_time_s < b_end)
+            exp_cum_s = sum(1 for a in expected_bp.agents if a.side == "SELLER" and a.entry_time_s < b_end)
+
+            exp_sellable = 0
+            exp_es_ids: set[str] = set()
+            for lr in lots:
+                lid = str(lr["lot_id"])
+                if int(lr["available_at_s"]) >= b_end or int(lr["quota_expires_at_s"]) <= b_start:
+                    continue
+                if lr.get("settled_at_s") is not None and int(lr["settled_at_s"]) < b_start:
+                    continue
+                fc = first_cons.get(lid)
+                if fc is not None and int(fc) < b_start:
+                    continue
+                exp_sellable += 1
+                exp_es_ids.add(str(lr["seller_user_id"]))
+
+            exp_eb = sum(
+                1
+                for a in expected_bp.agents
+                if a.side == "BUYER"
+                and int(a.entry_time_s) + delay_s < b_end
+                and (int(a.initial_cash_fen) - sum(p for te, p in buyer_spends.get(a.agent_id, []) if te < b_start)) > 0
+            )
+            exp_oa = sum(1 for _, s0, s1 in sells_iv if int(s0) < b_end and int(s1) >= b_start)
+            exp_ob = sum(1 for _, b0, b1 in buys_iv if int(b0) < b_end and int(b1) >= b_start)
+            exp_rs = len({str(sid) for sid, s0, s1 in sells_iv if int(s0) < b_end and int(s1) >= b_start})
+            exp_rb = len({str(bid) for bid, b0, b1 in buys_iv if int(b0) < b_end and int(b1) >= b_start})
+
+            bin_evs = opps_by_bi[bi]
+            exp_act_b = len({str(ev[2]) for ev in bin_evs if str(ev[3]) == "BUYER"})
+            exp_act_s = len({str(ev[2]) for ev in bin_evs if str(ev[3]) == "SELLER"})
+            cat_exp = Counter(str(ev[7]) for ev in bin_evs)
+            comp_sp = [int(ev[8]) for ev in bin_evs if ev[8] is not None]
+            uncr_sp = [int(ev[8]) for ev in bin_evs if str(ev[7]) == "PRICE_NOT_CROSSING" and ev[8] is not None]
+            exp_min_sp = min(comp_sp) if comp_sp else None
+            exp_min_uncr = min(uncr_sp) if uncr_sp else None
+
             exp_locks = len(tr_by_bin[bi])
             exp_set = sum(1 for x in tr_by_bin[bi] if x.get("status") == "SETTLED")
-            if _strict_int(b.get("new_buyers"), f"intraday_15m_bins[{bi}].new_buyers", rkey) != exp_new_b:
-                _fail(f"intraday_15m_bins[{bi}].new_buyers", exp_new_b, b.get("new_buyers"))
-            if _strict_int(b.get("new_sellers"), f"intraday_15m_bins[{bi}].new_sellers", rkey) != exp_new_s:
-                _fail(f"intraday_15m_bins[{bi}].new_sellers", exp_new_s, b.get("new_sellers"))
-            if _strict_int(b.get("locks"), f"intraday_15m_bins[{bi}].locks", rkey) != exp_locks:
-                _fail(f"intraday_15m_bins[{bi}].locks", exp_locks, b.get("locks"))
-            if _strict_int(b.get("settled"), f"intraday_15m_bins[{bi}].settled", rkey) != exp_set:
-                _fail(f"intraday_15m_bins[{bi}].settled", exp_set, b.get("settled"))
-            if _strict_int(b.get("delivery_failed"), f"intraday_15m_bins[{bi}].delivery_failed", rkey) != (exp_locks - exp_set):
-                _fail(f"intraday_15m_bins[{bi}].delivery_failed", exp_locks - exp_set, b.get("delivery_failed"))
-            cat_exp = Counter(str(ev[7]) for ev in opps_by_bi[bi])
+            exp_fr = dict(Counter(str(x["failure_code"]) for x in tr_by_bin[bi] if x.get("status") != "SETTLED"))
+
+            for b_fld, b_exp in (
+                ("bin_start_offset_s", bi * 900),
+                ("bin_end_offset_s", b_end - int(expected_bp.start_time_s)),
+                ("new_entries", exp_new_b + exp_new_s),
+                ("new_buyers", exp_new_b),
+                ("new_sellers", exp_new_s),
+                ("active_buyers", exp_cum_b),
+                ("active_sellers", exp_cum_s),
+                ("cumulative_entered_buyers", exp_cum_b),
+                ("cumulative_entered_sellers", exp_cum_s),
+                ("acting_buyers_in_bin", exp_act_b),
+                ("acting_sellers_in_bin", exp_act_s),
+                ("eligible_buyers_in_bin", exp_eb),
+                ("eligible_sellers_in_bin", len(exp_es_ids)),
+                ("resting_order_buyers_in_bin", exp_rb),
+                ("resting_order_sellers_in_bin", exp_rs),
+                ("sellable_lots", exp_sellable),
+                ("open_bids", exp_ob),
+                ("open_asks", exp_oa),
+                ("spread_samples_count", len(comp_sp)),
+                ("spread_zero_count", sum(1 for x in comp_sp if x == 0)),
+                ("uncrossed_spread_samples_count", len(uncr_sp)),
+                ("cancels_reprices", int(cat_exp.get("CANCEL_OR_REPRICE", 0))),
+                ("locks", exp_locks),
+                ("settled", exp_set),
+                ("delivery_failed", exp_locks - exp_set),
+            ):
+                got_v = _strict_int(b.get(b_fld), f"intraday_15m_bins[{bi}].{b_fld}", rkey)
+                if got_v != b_exp:
+                    _fail(f"intraday_15m_bins[{bi}].{b_fld}", b_exp, got_v)
+            if b.get("best_compatible_spread_fen") != exp_min_sp:
+                _fail(f"intraday_15m_bins[{bi}].best_compatible_spread_fen", exp_min_sp, b.get("best_compatible_spread_fen"))
+            if b.get("uncrossed_compatible_spread_min_fen") != exp_min_uncr:
+                _fail(f"intraday_15m_bins[{bi}].uncrossed_compatible_spread_min_fen", exp_min_uncr, b.get("uncrossed_compatible_spread_min_fen"))
+            if dict(b.get("failed_by_reason") or {}) != exp_fr:
+                _fail(f"intraday_15m_bins[{bi}].failed_by_reason", exp_fr, b.get("failed_by_reason"))
             obc = b.get("opportunities_by_category") or {}
             for cname in ("CROSSED_LOCKED", "PRICE_NOT_CROSSING", "TERM_INCOMPATIBLE", "ONE_SIDED_ONLY", "CONTRACT_MISMATCH", "CANCEL_OR_REPRICE"):
                 if _strict_int(obc.get(cname), f"intraday_15m_bins[{bi}].opportunities_by_category.{cname}", rkey) != int(cat_exp.get(cname, 0)):
                     _fail(f"intraday_15m_bins[{bi}].opportunities_by_category.{cname}", int(cat_exp.get(cname, 0)), obc.get(cname))
 
+        # Full semantic verification of shock_window_activity (market_wide + affected_agents + affected_agent_exposure)!
         swa = rec["shock_window_activity"]
         if not isinstance(swa, dict) or swa.get("shock_name") != expected_bp.shock_name:
             _fail("shock_window_activity.shock_name", expected_bp.shock_name, swa.get("shock_name") if isinstance(swa, dict) else type(swa).__name__)
         mw_phases = swa.get("market_wide") or {}
+        aff_phases = swa.get("affected_agents") or {}
         if expected_bp.shocks:
+            exp_m_start = min(int(s.trigger_at_s) for s in expected_bp.shocks)
+            exp_m_end = max(int(s.end_at_s) for s in expected_bp.shocks)
+            exp_aff_win = {aid: (int(s.trigger_at_s), int(s.end_at_s)) for s in expected_bp.shocks for aid in s.affected_agents}
+            exp_aff_ids = set(exp_aff_win.keys())
+            if swa.get("market_earliest_shock_s") != exp_m_start or swa.get("market_latest_shock_end_s") != exp_m_end:
+                _fail("shock_window_activity.bounds", (exp_m_start, exp_m_end), (swa.get("market_earliest_shock_s"), swa.get("market_latest_shock_end_s")))
+            if _strict_int(swa.get("affected_agent_count"), "shock_window_activity.affected_agent_count", rkey) != len(exp_aff_ids):
+                _fail("shock_window_activity.affected_agent_count", len(exp_aff_ids), swa.get("affected_agent_count"))
             exp_ph_set = {"PRE_SHOCK", "IN_SHOCK", "POST_SHOCK"}
+            if set(mw_phases.keys()) != exp_ph_set:
+                _fail("shock_window_activity.market_wide.phases", sorted(exp_ph_set), sorted(mw_phases.keys()))
+            if set(aff_phases.keys()) != exp_ph_set:
+                _fail("shock_window_activity.affected_agents.phases", sorted(exp_ph_set), sorted(aff_phases.keys()))
+
+            m_bounds = {
+                "PRE_SHOCK": (int(expected_bp.start_time_s), exp_m_start),
+                "IN_SHOCK": (exp_m_start, exp_m_end),
+                "POST_SHOCK": (exp_m_end, trade_end_bp + 1),
+            }
+            for ph in ("PRE_SHOCK", "IN_SHOCK", "POST_SHOCK"):
+                lo_m, hi_m = m_bounds[ph]
+                pm_tr = [t for t in trades if lo_m <= int(t["locked_at_s"]) < hi_m]
+                pm_opps = [ev for ev in opps_ev if str(ev[10]) == ph]
+                pm_pres = sum(1 for a in expected_bp.agents if a.entry_time_s < hi_m)
+                pm_got = mw_phases[ph]
+                pm_lk, pm_st = len(pm_tr), sum(1 for x in pm_tr if x.get("status") == "SETTLED")
+                for pf, pe in (
+                    ("present_agents", pm_pres),
+                    ("locks", pm_lk),
+                    ("settled", pm_st),
+                    ("delivery_failed", pm_lk - pm_st),
+                ):
+                    if _strict_int(pm_got.get(pf), f"shock_window_activity.market_wide.{ph}.{pf}", rkey) != pe:
+                        _fail(f"shock_window_activity.market_wide.{ph}.{pf}", pe, pm_got.get(pf))
+                if dict(pm_got.get("order_actions") or {}) != dict(Counter(str(ev[5]) for ev in pm_opps)):
+                    _fail(f"shock_window_activity.market_wide.{ph}.order_actions", dict(Counter(str(ev[5]) for ev in pm_opps)), pm_got.get("order_actions"))
+                if dict(pm_got.get("opportunities_by_category") or {}) != dict(Counter(str(ev[7]) for ev in pm_opps)):
+                    _fail(f"shock_window_activity.market_wide.{ph}.opportunities_by_category", dict(Counter(str(ev[7]) for ev in pm_opps)), pm_got.get("opportunities_by_category"))
+                exp_pm_fr = dict(Counter(str(x["failure_code"]) for x in pm_tr if x.get("status") != "SETTLED"))
+                if dict(pm_got.get("failed_by_reason") or {}) != exp_pm_fr:
+                    _fail(f"shock_window_activity.market_wide.{ph}.failed_by_reason", exp_pm_fr, pm_got.get("failed_by_reason"))
+
+                # affected_agents phase
+                pa_tr = []
+                for t in trades:
+                    if t["buyer_user_id"] not in exp_aff_ids and t["seller_user_id"] not in exp_aff_ids:
+                        continue
+                    lt = int(t["locked_at_s"])
+                    for chk_id in (t["buyer_user_id"], t["seller_user_id"]):
+                        if chk_id in exp_aff_win:
+                            a0, a1 = exp_aff_win[chk_id]
+                            tph = "PRE_SHOCK" if lt < a0 else ("IN_SHOCK" if lt < a1 else "POST_SHOCK")
+                            if tph == ph:
+                                pa_tr.append(t)
+                                break
+                pa_opps = [ev for ev in opps_ev if str(ev[11]) == ph and str(ev[2]) in exp_aff_ids]
+                pa_got = aff_phases[ph]
+                pa_lk, pa_st = len(pa_tr), sum(1 for x in pa_tr if x.get("status") == "SETTLED")
+                for pf, pe in (
+                    ("present_agents", len(exp_aff_ids)),
+                    ("locks", pa_lk),
+                    ("settled", pa_st),
+                    ("delivery_failed", pa_lk - pa_st),
+                ):
+                    if _strict_int(pa_got.get(pf), f"shock_window_activity.affected_agents.{ph}.{pf}", rkey) != pe:
+                        _fail(f"shock_window_activity.affected_agents.{ph}.{pf}", pe, pa_got.get(pf))
+                if dict(pa_got.get("order_actions") or {}) != dict(Counter(str(ev[5]) for ev in pa_opps)):
+                    _fail(f"shock_window_activity.affected_agents.{ph}.order_actions", dict(Counter(str(ev[5]) for ev in pa_opps)), pa_got.get("order_actions"))
+                if dict(pa_got.get("opportunities_by_category") or {}) != dict(Counter(str(ev[7]) for ev in pa_opps)):
+                    _fail(f"shock_window_activity.affected_agents.{ph}.opportunities_by_category", dict(Counter(str(ev[7]) for ev in pa_opps)), pa_got.get("opportunities_by_category"))
+                exp_pa_fr = dict(Counter(str(x["failure_code"]) for x in pa_tr if x.get("status") != "SETTLED"))
+                if dict(pa_got.get("failed_by_reason") or {}) != exp_pa_fr:
+                    _fail(f"shock_window_activity.affected_agents.{ph}.failed_by_reason", exp_pa_fr, pa_got.get("failed_by_reason"))
+
+            # Recompute affected_agent_exposure per-agent & aggregated counters from raw events!
+            lot_by_seller = {str(l["seller_user_id"]): l for l in lots}
+            sells_by_s: dict[str, list[tuple[int, int]]] = defaultdict(list)
+            for sid, s0, s1 in sells_iv:
+                sells_by_s[str(sid)].append((int(s0), int(s1)))
+            buys_by_b: dict[str, list[tuple[int, int]]] = defaultdict(list)
+            for bid_u, b0, b1 in buys_iv:
+                buys_by_b[str(bid_u)].append((int(b0), int(b1)))
+            aff_dec_q = oi_raw.get("affected_decision_quotes") or {}
+            aff_comp_t = oi_raw.get("affected_completed_tasks_in_window") or {}
+            exp_per_agent: list[dict[str, Any]] = []
+            for aid in sorted(exp_aff_ids):
+                a0, a1 = exp_aff_win[aid]
+                side_a = expected_agents[aid].side
+                starts_after_close = a0 >= trade_end_bp
+                already_settled = False
+                already_self_consumed = False
+                already_expired = False
+                locked_pending = False
+                open_listed = False
+                unsold_unlisted = False
+                if side_a == "SELLER" and aid in lot_by_seller:
+                    lr = lot_by_seller[aid]
+                    lid = str(lr["lot_id"])
+                    if lr.get("settled_at_s") is not None and int(lr["settled_at_s"]) <= a0:
+                        already_settled = True
+                    elif int(lr["quota_expires_at_s"]) <= a0:
+                        already_expired = True
+                    elif first_cons.get(lid) is not None and int(first_cons[lid]) <= a0:
+                        already_self_consumed = True
+                    else:
+                        for tr_r in attempts_by_lot.get(lid, []):
+                            lt_s = int(tr_r["locked_at_s"])
+                            ex_s = int(tr_r["executed_at_s"]) if tr_r.get("executed_at_s") is not None else (int(tr_r["delivery_deadline_at_s"]) + 1)
+                            if lt_s <= a0 < ex_s:
+                                locked_pending = True
+                                break
+                        if not locked_pending:
+                            for s0, s1 in sells_by_s.get(aid, []):
+                                if s0 <= a0 < s1:
+                                    open_listed = True
+                                    break
+                            if not open_listed and int(lr["available_at_s"]) <= a0:
+                                unsold_unlisted = True
+                has_unsold_listable = (not starts_after_close) and (unsold_unlisted or open_listed)
+                win_end_t = min(a1, trade_end_bp)
+                if side_a == "SELLER":
+                    had_open_win = (not starts_after_close) and any(s0 < win_end_t and s1 > a0 for s0, s1 in sells_by_s.get(aid, []))
+                else:
+                    had_open_win = (not starts_after_close) and any(b0 < win_end_t and b1 > a0 for b0, b1 in buys_by_b.get(aid, []))
+                own_opps = [ev for ev in opps_ev if str(ev[2]) == aid and a0 <= int(ev[0]) < a1]
+                two_sided = any(str(ev[7]) in ("CROSSED_LOCKED", "PRICE_NOT_CROSSING") for ev in own_opps)
+                cancelled_w = any(str(ev[5]) in ("CANCEL_BUY", "CANCEL_SELL") and int(ev[6]) == 1 for ev in own_opps)
+                placed_w = any(str(ev[5]) in ("PLACE_BUY", "PLACE_SELL") and int(ev[6]) == 1 for ev in own_opps)
+                relisted_w = cancelled_w and placed_w
+                seen_c = False
+                seq_relisted_w = False
+                for ev in own_opps:
+                    if str(ev[5]) in ("CANCEL_BUY", "CANCEL_SELL") and int(ev[6]) == 1:
+                        seen_c = True
+                    elif seen_c and str(ev[5]) in ("PLACE_BUY", "PLACE_SELL") and int(ev[6]) == 1:
+                        seq_relisted_w = True
+                        break
+                repriced_w = any(str(ev[5]) == "AUTO_MARKDOWN" for ev in own_opps)
+                if not repriced_w and relisted_w:
+                    dq_info = aff_dec_q.get(aid) or {}
+                    prev_h = dq_info.get("pre_last_quote_hash")
+                    for wq in dq_info.get("window_place_quotes", []):
+                        if prev_h is None or wq[2] != prev_h:
+                            repriced_w = True
+                            break
+                w_tr = [tr_r for tr_r in trades if (tr_r["buyer_user_id"] == aid or tr_r["seller_user_id"] == aid) and a0 <= int(tr_r["locked_at_s"]) < a1]
+                locked_w = len(w_tr) > 0
+                settled_w = any(tr_r.get("status") == "SETTLED" for tr_r in w_tr)
+                self_used_w = len(aff_comp_t.get(aid) or []) > 0
+                true_rep_a = (not starts_after_close) and (has_unsold_listable or had_open_win or side_a == "BUYER") and two_sided
+                exp_per_agent.append(
+                    {
+                        "agent_id": aid,
+                        "side": side_a,
+                        "window_start_s": a0,
+                        "window_end_s": a1,
+                        "shock_starts_at_or_after_close": starts_after_close,
+                        "already_settled_before_shock": already_settled,
+                        "already_self_consumed_before_shock": already_self_consumed,
+                        "already_expired_before_shock": already_expired,
+                        "locked_pending_delivery_at_shock": locked_pending,
+                        "open_order_listed_at_shock": open_listed,
+                        "unsold_full_unlisted_lot_at_shock": unsold_unlisted,
+                        "has_unsold_listable_lot_at_shock": has_unsold_listable,
+                        "had_open_order_in_window": had_open_win,
+                        "encountered_two_sided_compatible_quote": two_sided,
+                        "cancelled_in_window": cancelled_w,
+                        "relisted_in_window": relisted_w,
+                        "sequential_relisted_in_window": seq_relisted_w,
+                        "repriced_in_window": repriced_w,
+                        "locked_in_window": locked_w,
+                        "settled_in_window": settled_w,
+                        "self_used_in_window": self_used_w,
+                        "true_repricing_testable": true_rep_a,
+                    }
+                )
+            exp_aae = {
+                "affected_count": len(exp_per_agent),
+                "shock_starts_at_or_after_close_count": sum(1 for x in exp_per_agent if x["shock_starts_at_or_after_close"]),
+                "already_settled_before_shock_count": sum(1 for x in exp_per_agent if x["already_settled_before_shock"]),
+                "already_self_consumed_before_shock_count": sum(1 for x in exp_per_agent if x["already_self_consumed_before_shock"]),
+                "already_expired_before_shock_count": sum(1 for x in exp_per_agent if x["already_expired_before_shock"]),
+                "locked_pending_delivery_at_shock_count": sum(1 for x in exp_per_agent if x["locked_pending_delivery_at_shock"]),
+                "open_order_listed_at_shock_count": sum(1 for x in exp_per_agent if x["open_order_listed_at_shock"]),
+                "unsold_full_unlisted_lot_at_shock_count": sum(1 for x in exp_per_agent if x["unsold_full_unlisted_lot_at_shock"]),
+                "has_unsold_listable_lot_at_shock_count": sum(1 for x in exp_per_agent if x["has_unsold_listable_lot_at_shock"]),
+                "had_open_order_in_window_count": sum(1 for x in exp_per_agent if x["had_open_order_in_window"]),
+                "encountered_two_sided_compatible_quote_count": sum(1 for x in exp_per_agent if x["encountered_two_sided_compatible_quote"]),
+                "cancelled_in_window_count": sum(1 for x in exp_per_agent if x["cancelled_in_window"]),
+                "relisted_in_window_count": sum(1 for x in exp_per_agent if x["relisted_in_window"]),
+                "sequential_relisted_in_window_count": sum(1 for x in exp_per_agent if x["sequential_relisted_in_window"]),
+                "repriced_in_window_count": sum(1 for x in exp_per_agent if x["repriced_in_window"]),
+                "locked_in_window_count": sum(1 for x in exp_per_agent if x["locked_in_window"]),
+                "settled_in_window_count": sum(1 for x in exp_per_agent if x["settled_in_window"]),
+                "self_used_in_window_count": sum(1 for x in exp_per_agent if x["self_used_in_window"]),
+                "true_repricing_testable_agents_count": sum(1 for x in exp_per_agent if x["true_repricing_testable"]),
+                "true_repricing_testable": sum(1 for x in exp_per_agent if x["true_repricing_testable"]) > 0,
+            }
+            got_aae = swa.get("affected_agent_exposure") or {}
+            for ek, ev_exp in exp_aae.items():
+                if got_aae.get(ek) != ev_exp:
+                    _fail(f"shock_window_activity.affected_agent_exposure.{ek}", ev_exp, got_aae.get(ek))
+            if got_aae.get("per_agent") != exp_per_agent:
+                _fail("shock_window_activity.affected_agent_exposure.per_agent", exp_per_agent, got_aae.get("per_agent"))
+            if bool(swa.get("true_repricing_testable")) != exp_aae["true_repricing_testable"]:
+                _fail("shock_window_activity.true_repricing_testable", exp_aae["true_repricing_testable"], swa.get("true_repricing_testable"))
         else:
-            exp_ph_set = {"NO_SHOCK"}
-        if set(mw_phases.keys()) != exp_ph_set:
-            _fail("shock_window_activity.market_wide.phases", sorted(exp_ph_set), sorted(mw_phases.keys()))
-        mw_locks_sum = sum(_strict_int(p.get("locks"), f"shock_window_activity.market_wide.{k}.locks", rkey) for k, p in mw_phases.items())
-        if mw_locks_sum != len(trades):
-            _fail("shock_window_activity.market_wide.locks_sum", len(trades), mw_locks_sum)
+            if set(mw_phases.keys()) != {"NO_SHOCK"}:
+                _fail("shock_window_activity.market_wide.phases", ["NO_SHOCK"], sorted(mw_phases.keys()))
+            ns = mw_phases["NO_SHOCK"]
+            if _strict_int(ns.get("locks"), "shock_window_activity.market_wide.NO_SHOCK.locks", rkey) != len(trades):
+                _fail("shock_window_activity.market_wide.NO_SHOCK.locks", len(trades), ns.get("locks"))
+            if _strict_int(ns.get("settled"), "shock_window_activity.market_wide.NO_SHOCK.settled", rkey) != settled_cnt:
+                _fail("shock_window_activity.market_wide.NO_SHOCK.settled", settled_cnt, ns.get("settled"))
+            if _strict_int(ns.get("delivery_failed"), "shock_window_activity.market_wide.NO_SHOCK.delivery_failed", rkey) != (len(trades) - settled_cnt):
+                _fail("shock_window_activity.market_wide.NO_SHOCK.delivery_failed", len(trades) - settled_cnt, ns.get("delivery_failed"))
+            if bool(swa.get("true_repricing_testable")):
+                _fail("shock_window_activity.true_repricing_testable", False, swa.get("true_repricing_testable"))
 
     # Recompute canonical economic result_digest AND record_integrity_digest!
     recomputed_res_digest = _compute_canonical_economic_digest(rec)
@@ -1187,17 +1595,29 @@ def build_experiment_jobs(
     sample_shock = shocks[0] if shocks else None
 
     # Group D: 36 jobs per seed across 8 exogenous environments (unambiguous env__shock__s<seed>__<arm> keys!)
-    if "group_d_36job" in experiments:
+    if "group_d_36job" in experiments or "group_e_9job" in experiments:
+        env_specs = GROUP_E_ENV_SPECS if "group_e_9job" in experiments else GROUP_D_ENV_SPECS
+        is_e = "group_e_9job" in experiments
         for seed in seeds:
             tb, ts = select_target_agents(preset, seed, scenarios_cfg, market_mode=mm)
-            for env_name, env_shock, arm_specs in GROUP_D_ENV_SPECS:
+            for env_name, env_shock, arm_specs in env_specs:
                 targets_by_shock_seed[(env_shock, seed)] = (tb, ts)
-                is_rep_d = (seed == sample_seed and env_name in ("D0_BASE", "D3_ULTRASHORT", "D4_DELAY_SELLER_RETURN"))
+                is_rep_d = (
+                    seed == sample_seed
+                    and env_name in ("D0_BASE", "D3_ULTRASHORT", "D4_DELAY_SELLER_RETURN")
+                )
                 for arm_id, exp_kind, bg_b, bg_s, tb_st, ts_st in arm_specs:
                     rkey = f"{env_name}__{env_shock}__s{seed}__{arm_id}"
                     if rkey in jobs_by_key:
                         continue
-                    keep_a = bool(is_rep_d and arm_id in ("REF_B2_S2", "SB_B4", "MW_B4_S4"))
+                    keep_a = bool(
+                        is_rep_d
+                        and (
+                            arm_id in ("SS_S4", "MW_B4_1H_S4", "MW_B4_S3", "SB_B4_S4")
+                            if is_e
+                            else arm_id in ("REF_B2_S2", "SB_B4", "MW_B4_S4")
+                        )
+                    )
                     jobs_by_key[rkey] = RunJob(
                         run_key=rkey,
                         experiment=exp_kind,
@@ -1337,6 +1757,196 @@ def build_experiment_jobs(
     return list(jobs_by_key.values()), targets_by_shock_seed
 
 
+def validate_batch_resume_readonly(
+    *,
+    mode: str,
+    out_dir: str | Path,
+    preset: str = "standard",
+    shocks: list[str] | None = None,
+    seeds: list[int] | None = None,
+    experiments: list[str] | None = None,
+    include_ablations: bool = False,
+    bootstrap_resamples: int | None = None,
+    scenarios_cfg: dict[str, Any] | None = None,
+    strategy_params: dict[str, Any] | None = None,
+    market_mode: str | None = None,
+    require_completed: bool = False,
+) -> dict[str, Any]:
+    """Strictly read-only preflight validation of a batch checkpoint BEFORE writing a single byte to disk."""
+    if market_mode is None:
+        eff_market_mode = "DYNAMIC" if (mode.startswith("dynamic") or mode.startswith("group_")) else "LEGACY"
+    else:
+        eff_market_mode = str(market_mode).strip().upper()
+
+    sc_cfg = scenarios_cfg or load_scenarios_config(eff_market_mode)
+    sp_cfg = strategy_params or load_strategy_params(eff_market_mode)
+    use_v04_bootstrap = eff_market_mode == "DYNAMIC" or mode in ("legacy_base_2001_2120",)
+    eff_bootstrap = int(bootstrap_resamples) if bootstrap_resamples is not None else (10000 if use_v04_bootstrap else 2000)
+
+    if shocks is None:
+        if mode in ("primary", "legacy_b1_4h", "legacy_base_2001_2120", "dynamic_val", "group_b_ablation", "group_e_supplement"):
+            shocks = ["BASE"]
+        elif mode in ("group_d_shift", "quick", "dynamic_quick"):
+            shocks = ["BASE", "SELLER_RETURN"]
+        else:
+            shocks = list(ALL_SHOCKS)
+    if seeds is None:
+        if mode in ("quick", "dynamic_quick"):
+            seeds = list(sp_cfg.get("dev_seeds", [7, 11, 23]))
+        elif mode == "legacy_base_2001_2120":
+            seeds = list(range(2001, 2121))
+        elif mode in ("dynamic_val", "group_b_ablation"):
+            s0 = int(sp_cfg.get("validation_seeds_start", 3001))
+            cnt = int(sp_cfg.get("validation_seeds_count", 120))
+            seeds = list(range(s0, s0 + cnt))
+        elif mode == "group_c_oos":
+            seeds = list(range(4001, 4121))
+        elif mode in ("group_d_shift", "group_e_supplement"):
+            seeds = list(range(5001, 5065))
+        else:
+            s0 = int(sp_cfg.get("eval_seeds_start", 1001))
+            cnt = int(sp_cfg.get("eval_seeds_count", 30))
+            seeds = list(range(s0, s0 + cnt))
+    if experiments is None:
+        if mode == "primary":
+            experiments = ["primary"]
+        elif mode == "legacy_b1_4h":
+            experiments = ["b1_4h_only"]
+        elif mode == "legacy_base_2001_2120":
+            experiments = ["legacy_4arm"]
+        elif mode == "group_b_ablation":
+            experiments = ["group_b_5arm"]
+        elif mode == "group_c_oos":
+            experiments = ["group_c_10arm"]
+        elif mode == "group_d_shift":
+            experiments = ["group_d_36job"]
+        elif mode == "group_e_supplement":
+            experiments = ["group_e_9job"]
+        elif mode in ("dynamic_quick", "dynamic_full", "dynamic_val") or eff_market_mode == "DYNAMIC":
+            experiments = ["dynamic_17"]
+        else:
+            experiments = ["single_buyer", "single_seller", "market_wide"]
+
+    out_path = Path(out_dir)
+    progress_file = out_path / "progress.json"
+    if not progress_file.exists():
+        raise ValueError(f"指定了 --resume 但未找到可信断点文件 {progress_file}，拒绝将目录当作全新批次执行")
+    try:
+        saved = _strict_json_loads(progress_file.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"断点检查点 {progress_file} 损坏、含重复键或非有限值，拒绝续跑（原目录已完整保留）：{exc}") from exc
+    if not isinstance(saved, dict):
+        raise ValueError(f"{progress_file} 根节点必须为 JSON 对象（原目录已完整保留）")
+
+    code_fingerprint = compute_code_fingerprint()
+    economic_config_payload = {
+        "engine_version": ENGINE_VERSION,
+        "audit_schema_version": AUDIT_SCHEMA_VERSION,
+        "progress_schema_version": PROGRESS_SCHEMA_VERSION,
+        "market_mode": eff_market_mode,
+        "mode": mode,
+        "preset": preset,
+        "shocks": list(shocks),
+        "seeds": list(seeds),
+        "experiments": list(experiments),
+        "include_ablations": bool(include_ablations),
+        "bootstrap_resamples": eff_bootstrap,
+        "bootstrap_rule": "v04_unified_rule" if use_v04_bootstrap else "legacy_v032_rule",
+        "scenario_version": sc_cfg.get("config_version", "sim-scenarios-v1.0"),
+        "strategy_params_version": sp_cfg.get("params_version", "strategy-params-v1.0-frozen"),
+        "scenarios_config": sc_cfg,
+        "strategy_params": sp_cfg,
+    }
+    config_digest = canonical_sha256(economic_config_payload)
+    jobs, _ = build_experiment_jobs(
+        mode=mode,
+        preset=preset,
+        shocks=shocks,
+        seeds=seeds,
+        experiments=experiments,
+        include_ablations=include_ablations,
+        out_dir=out_path,
+        scenarios_cfg=sc_cfg,
+        market_mode=eff_market_mode,
+    )
+    planned_keys = sorted(j.run_key for j in jobs)
+    jobs_by_key = {j.run_key: j for j in jobs}
+
+    mismatches: list[str] = []
+    if saved.get("progress_schema_version") != PROGRESS_SCHEMA_VERSION:
+        mismatches.append(
+            f"progress_schema_version: expected={PROGRESS_SCHEMA_VERSION!r}, actual={saved.get('progress_schema_version')!r} "
+            "(旧版本断点禁止跨版本静默续跑)"
+        )
+    if saved.get("engine_version") != ENGINE_VERSION:
+        mismatches.append(f"engine_version: expected={ENGINE_VERSION!r}, actual={saved.get('engine_version')!r}")
+    if saved.get("code_fingerprint") != code_fingerprint:
+        mismatches.append(f"code_fingerprint: expected={code_fingerprint}, actual={saved.get('code_fingerprint')}")
+    if saved.get("config_digest") != config_digest:
+        mismatches.append(f"config_digest: expected={config_digest}, actual={saved.get('config_digest')}")
+    if saved.get("planned_run_keys") != planned_keys:
+        mismatches.append(f"planned_run_keys: expected_len={len(planned_keys)}, actual_len={len(saved.get('planned_run_keys') or [])}")
+    if saved.get("total_jobs") != len(planned_keys):
+        mismatches.append(f"total_jobs: expected={len(planned_keys)}, actual={saved.get('total_jobs')!r}")
+    if mismatches:
+        raise ValueError(f"断点校验失败 [{progress_file}]（原目录已完整保留）：{'; '.join(mismatches)}")
+
+    raw_completed = saved.get("completed_runs")
+    raw_failed = saved.get("failed_runs", {})
+    if not isinstance(raw_completed, dict) or not isinstance(raw_failed, dict):
+        raise ValueError(f"{progress_file} 缺少有效的 completed_runs / failed_runs 字典")
+    if saved.get("completed_count") != len(raw_completed) or saved.get("failed_count") != len(raw_failed):
+        raise ValueError(f"{progress_file} 计数与记录条数冲突（原目录已完整保留）")
+    overlap_cf = sorted(set(raw_completed.keys()) & set(raw_failed.keys()))
+    if overlap_cf:
+        raise ValueError(f"{progress_file} completed_runs 与 failed_runs 键重叠: {overlap_cf[:5]}")
+    planned_set_check = set(planned_keys)
+    if set(raw_completed.keys()) - planned_set_check or set(raw_failed.keys()) - planned_set_check:
+        raise ValueError(f"{progress_file} 存在未知运行键（原目录已完整保留）")
+
+    for rk, rec in raw_completed.items():
+        job_obj = jobs_by_key[rk]
+        bp_exp = _get_cached_world(
+            preset=job_obj.preset,
+            shock_name=job_obj.shock_name,
+            master_seed=int(job_obj.master_seed),
+            scenarios_cfg=sc_cfg,
+            market_mode=eff_market_mode,
+            env_name=job_obj.env_name,
+            target_buyer_id=job_obj.target_buyer_id,
+        )
+        _validate_resumed_run_record(rk, rec, job_obj, bp_exp)
+
+    if require_completed:
+        if len(raw_completed) != len(planned_keys) or len(raw_failed) != 0:
+            raise ValueError(
+                f"批次 {out_path.name} 标记为已完成，但断点记录残缺: completed={len(raw_completed)}/{len(planned_keys)}, failed={len(raw_failed)}"
+            )
+        mf_path = out_path / "manifest.json"
+        if not mf_path.exists():
+            raise ValueError(f"批次 {out_path.name} 缺少 manifest.json，不可视作已完成")
+        mf = _strict_json_loads(mf_path.read_text(encoding="utf-8"))
+        if (
+            mf.get("code_fingerprint") != code_fingerprint
+            or mf.get("config_digest") != config_digest
+            or mf.get("completed_jobs") != len(planned_keys)
+            or mf.get("validation_ok") is not True
+        ):
+            raise ValueError(f"批次 {out_path.name} 的 manifest.json 与冻结计划或校验状态不符")
+        for req_f in mf.get("files", []):
+            if not (out_path / req_f).exists():
+                raise ValueError(f"批次 {out_path.name} 缺少声明文件 {req_f}")
+
+    return {
+        "total_jobs": len(planned_keys),
+        "completed_count": len(raw_completed),
+        "failed_count": len(raw_failed),
+        "config_digest": config_digest,
+        "code_fingerprint": code_fingerprint,
+        "planned_run_keys": planned_keys,
+    }
+
+
 def run_backtest_batch(
     *,
     batch_id: str,
@@ -1353,6 +1963,7 @@ def run_backtest_batch(
     scenarios_cfg: dict[str, Any] | None = None,
     strategy_params: dict[str, Any] | None = None,
     market_mode: str | None = None,
+    allow_overwrite: bool = True,
 ) -> dict[str, Any]:
     """Run a code-fingerprinted, atomically checkpointed paired backtest batch with strict integrity guards."""
     from tokenx.c2c.sim.report import render_backtest_markdown
@@ -1369,7 +1980,7 @@ def run_backtest_batch(
     eff_bootstrap = int(bootstrap_resamples) if bootstrap_resamples is not None else (10000 if use_v04_bootstrap else 2000)
 
     if shocks is None:
-        if mode in ("primary", "legacy_b1_4h", "legacy_base_2001_2120", "dynamic_val", "group_b_ablation"):
+        if mode in ("primary", "legacy_b1_4h", "legacy_base_2001_2120", "dynamic_val", "group_b_ablation", "group_e_supplement"):
             shocks = ["BASE"]
         elif mode == "group_d_shift":
             shocks = ["BASE", "SELLER_RETURN"]
@@ -1388,7 +1999,7 @@ def run_backtest_batch(
             seeds = list(range(s0, s0 + cnt))
         elif mode == "group_c_oos":
             seeds = list(range(4001, 4121))
-        elif mode == "group_d_shift":
+        elif mode in ("group_d_shift", "group_e_supplement"):
             seeds = list(range(5001, 5065))
         else:
             s0 = int(strategy_params.get("eval_seeds_start", 1001))
@@ -1407,6 +2018,8 @@ def run_backtest_batch(
             experiments = ["group_c_10arm"]
         elif mode == "group_d_shift":
             experiments = ["group_d_36job"]
+        elif mode == "group_e_supplement":
+            experiments = ["group_e_9job"]
         elif mode in ("dynamic_quick", "dynamic_full", "dynamic_val") or eff_market_mode == "DYNAMIC":
             experiments = ["dynamic_17"]
         else:
@@ -1473,6 +2086,12 @@ def run_backtest_batch(
     jobs_by_key = {j.run_key: j for j in jobs}
 
     # STRICT READ-ONLY --resume GUARD: validate EVERYTHING BEFORE creating/writing ANY file on disk!
+    if not resume and not allow_overwrite and out_path.exists():
+        existing_items = [p.name for p in out_path.iterdir() if not p.name.startswith(".")]
+        if existing_items:
+            raise ValueError(
+                f"目标批次目录 {out_path} 非空（含 {existing_items[:5]}），正常新跑禁止覆盖已有产物；如需续跑请显式使用 --resume"
+            )
     if resume:
         if not progress_file.exists():
             raise ValueError(
@@ -1781,6 +2400,7 @@ def _aggregate_batch_results(
     is_group_b = "group_b_5arm" in experiments
     is_group_c = "group_c_10arm" in experiments
     is_group_d = "group_d_36job" in experiments
+    is_group_e = "group_e_9job" in experiments
 
     def get_run(shock: str, seed: int, arm_id: str, env_name: str = "") -> dict[str, Any] | None:
         if env_name:
@@ -2669,6 +3289,89 @@ def _aggregate_batch_results(
             },
         }
 
+    # Group E summary (9 supplemental arms across D0_BASE & D3_ULTRASHORT, exploratory on seen Group D seeds)
+    group_e_summary: dict[str, Any] | None = None
+    if is_group_e:
+        e_env_arm_stats: dict[str, dict[str, Any]] = {}
+        e_comp_map: dict[str, list[dict[str, Any]]] = {}
+
+        def _add_e_pair(comp_id: str, sd: int, aid: str, sa: str, sb: str, va: int, vb: int) -> None:
+            row = {
+                "shock_name": "GROUP_E",
+                "experiment": "group_e_supplement",
+                "comparison": comp_id,
+                "master_seed": sd,
+                "agent_id": aid,
+                "strategy_a": sa,
+                "strategy_b": sb,
+                "a_utility_fen": int(va),
+                "b_utility_fen": int(vb),
+                "diff_fen": int(va) - int(vb),
+            }
+            paired_rows.append(row)
+            e_comp_map.setdefault(comp_id, []).append(row)
+
+        for env_name, env_shock, arm_specs in GROUP_E_ENV_SPECS:
+            em: dict[str, Any] = {}
+            for arm_id, _, _, _, _, _ in arm_specs:
+                runs_e = [get_run(env_shock, sd, arm_id, env_name=env_name) for sd in sorted(seeds)]
+                runs_e = [r for r in runs_e if r is not None]
+                if not runs_e:
+                    continue
+                n_e = len(runs_e)
+                settled_5400 = sum(
+                    1 for r in runs_e for t in r.get("trades", []) if t.get("status") == "SETTLED" and int(t.get("entry_term_s", 0)) == 5400
+                )
+                settled_3600 = sum(
+                    1 for r in runs_e for t in r.get("trades", []) if t.get("status") == "SETTLED" and int(t.get("entry_term_s", 0)) == 3600
+                )
+                em[arm_id] = {
+                    "n_seeds": n_e,
+                    "sum_welfare_fen": sum(int(r["welfare_fen"]) for r in runs_e),
+                    "mean_welfare_fen": round(sum(int(r["welfare_fen"]) for r in runs_e) / n_e, 2),
+                    "sum_buyer_utility_fen": sum(int(r["by_side"]["BUYER"]["utility_sum_fen"]) for r in runs_e),
+                    "mean_buyer_total_utility_fen": round(sum(int(r["by_side"]["BUYER"]["utility_sum_fen"]) for r in runs_e) / n_e, 2),
+                    "mean_seller_total_utility_fen": round(sum(int(r["by_side"]["SELLER"]["utility_sum_fen"]) for r in runs_e) / n_e, 2),
+                    "sum_settled_count": sum(int(r["market_metrics"]["settled_count"]) for r in runs_e),
+                    "mean_settled_count": round(sum(int(r["market_metrics"]["settled_count"]) for r in runs_e) / n_e, 2),
+                    "settled_entry_3600_count": settled_3600,
+                    "settled_entry_5400_count": settled_5400,
+                    "mean_tasks_completed": round(sum(int(r["market_metrics"]["tasks_completed"]) for r in runs_e) / n_e, 2),
+                }
+            e_env_arm_stats[env_name] = em
+
+        for sd in sorted(seeds):
+            tb, ts = select_target_agents(preset, sd, scenarios_cfg, market_mode=market_mode)
+            r_s2_b4 = get_run("BASE", sd, "MW_B4_S2", env_name="D3_ULTRASHORT")
+            r_s2_2h = get_run("BASE", sd, "MW_B4_2H_S2", env_name="D3_ULTRASHORT")
+            r_s3_b4 = get_run("BASE", sd, "MW_B4_S3", env_name="D3_ULTRASHORT")
+            r_s3_2h = get_run("BASE", sd, "MW_B4_2H_S3", env_name="D3_ULTRASHORT")
+            r_sb_b4 = get_run("BASE", sd, "SB_B4_S4", env_name="D3_ULTRASHORT")
+            r_sb_2h = get_run("BASE", sd, "SB_B4_2H_S4", env_name="D3_ULTRASHORT")
+            if r_s2_b4 and r_s2_2h:
+                _add_e_pair("D3_S2_MW_B4_minus_B4_2H_W", sd, "MARKET", "D3:B4+S2", "D3:B4_2H+S2", r_s2_b4["welfare_fen"], r_s2_2h["welfare_fen"])
+            if r_s3_b4 and r_s3_2h:
+                _add_e_pair("D3_S3_MW_B4_minus_B4_2H_W", sd, "MARKET", "D3:B4+S3", "D3:B4_2H+S3", r_s3_b4["welfare_fen"], r_s3_2h["welfare_fen"])
+            if r_sb_b4 and r_sb_2h:
+                _add_e_pair("D3_SB_B4_S4_minus_B4_2H_S4_U", sd, tb, "D3:SB_B4(S4)", "D3:SB_B4_2H(S4)", _agent_row(r_sb_b4, tb)["net_utility_fen"], _agent_row(r_sb_2h, tb)["net_utility_fen"])
+                _add_e_pair("D3_SB_B4_S4_minus_B4_2H_S4_W", sd, "MARKET", "D3:SB_B4(S4)", "D3:SB_B4_2H(S4)", r_sb_b4["welfare_fen"], r_sb_2h["welfare_fen"])
+
+        group_e_summary = {
+            "sample_nature": "exploratory_supplement_on_seen_group_d_seeds",
+            "nominal_ci_note": "E 组为已看过 D 组种子上的探索性补充实验，区间为名义区间，跨批联合对比见 analyze_v042_research.py。",
+            "env_arm_stats": e_env_arm_stats,
+            "within_batch_comparisons": {
+                cid: paired_bootstrap_summary(
+                    rows,
+                    n_resamples=bootstrap_resamples,
+                    bootstrap_seed=derive_seed(20261231, "GROUP_E", cid),
+                    rate_label=("总福利低于对照比例" if rows and rows[0]["agent_id"] == "MARKET" else "相对跑输率 (ΔU<0)"),
+                    unified_v04_rule=unified_v04_bootstrap,
+                )
+                for cid, rows in e_comp_map.items()
+            },
+        }
+
     return {
         "synthetic_data": True,
         "engine_version": ENGINE_VERSION,
@@ -2715,6 +3418,7 @@ def _aggregate_batch_results(
         "markdown_diagnostics_by_shock": markdown_diagnostics_by_shock,
         "shock_vs_base_did": shock_vs_base_did,
         "group_d_summary": group_d_summary,
+        "group_e_summary": group_e_summary,
         "stress_diagnosis": stress_diagnosis,
         "paired_rows": paired_rows,
     }

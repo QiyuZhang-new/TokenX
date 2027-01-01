@@ -13,22 +13,23 @@ CORE_TEST_BIN := core/build/tokenx_c2c_core_test
 
 CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Werror -I$(CORE_INC)
 
-.PHONY: help build-c2c-core c2c-demo test-c2c c2c-check clean-c2c sim-demo sim-check backtest-quick backtest backtest-full backtest-dynamic-quick backtest-v04-suite backtest-v041-suite
+.PHONY: help build-c2c-core c2c-demo test-c2c c2c-check clean-c2c sim-demo sim-check backtest-quick backtest backtest-full backtest-dynamic-quick backtest-v04-suite backtest-v041-suite backtest-v042-suite
 
 help:
-	@echo "TokenX v0.4.1 C2C Quota Market & Multi-Agent Simulation targets:"
+	@echo "TokenX v0.4.2 C2C Quota Market & Multi-Agent Simulation targets:"
 	@echo "  make build-c2c-core       Build C++20 CPython extension"
 	@echo "  make c2c-demo             Build and start local simulated trading terminal ($(HOST):$(PORT))"
-	@echo "  make sim-demo             Start local terminal with preconfigured v0.4.1 simulation & backtest tab"
-	@echo "  make test-c2c             Run C++20 core tests and full v0.1..v0.4.1 test suite"
+	@echo "  make sim-demo             Start local terminal with preconfigured v0.4.2 simulation & backtest tab"
+	@echo "  make test-c2c             Run C++20 core tests and full v0.1..v0.4.2 test suite"
 	@echo "  make c2c-check            Run v0.1+v0.2 end-to-end real-HTTP verification on isolated temp SQLite DB"
-	@echo "  make sim-check            Run v0.4.1 deterministic cases, isolation, replay, and live HTTP sim verification"
+	@echo "  make sim-check            Run v0.4.2 deterministic cases, isolation, replay, and live HTTP sim verification"
 	@echo "  make backtest-quick       Run LEGACY dev-seed (7,11,23) paired backtest across BASE & SELLER_RETURN"
 	@echo "  make backtest             Run LEGACY 30-seed (1001..1030) BASE primary test (B2 vs B1)"
 	@echo "  make backtest-full        Run LEGACY multi-shock & ablation paired backtest matrix"
 	@echo "  make backtest-dynamic-quick Run DYNAMIC 17-arm dev-seed (7,11,23) quick backtest (102 runs)"
-	@echo "  make backtest-v04-suite   Run full v0.4.0 8-batch (7,464 runs) suite into BT_V04_DIR"
-	@echo "  make backtest-v041-suite  Run full v0.4.1 A/B/C/D 11-batch (16,368 runs) suite into BT_V041_DIR"
+	@echo "  make backtest-v04-suite   Run v0.4.0 8-batch (7,464 runs) suite (BT_V04_DIR, BT_V04_ONLY, BT_RESUME=0|1)"
+	@echo "  make backtest-v041-suite  Run v0.4.1 A-D 11-batch (16,368 runs) suite (BT_V041_DIR, BT_V041_ONLY, BT_RESUME=0|1)"
+	@echo "  make backtest-v042-suite  Run v0.4.2 A-E 12-batch (16,944 runs) suite (BT_V042_DIR, BT_V042_ONLY, BT_RESUME=0|1)"
 	@echo "  make clean-c2c            Remove compiled artifacts"
 
 build-c2c-core: $(CORE_EXT)
@@ -66,43 +67,59 @@ BT_SEEDS ?= 1001-1030
 BT_QUICK_DIR ?= data/c2c/backtests/quick_latest
 BT_PRIMARY_DIR ?= data/c2c/backtests/primary_base_30
 BT_FULL_DIR ?= data/c2c/backtests/full_matrix
-BT_RESUME ?=
+BT_RESUME ?= 0
+
+# Strictly parse BT_RESUME (0/false/empty -> off; 1/true -> --resume; anything else -> fail)
+ifneq ($(strip $(BT_RESUME)),)
+  ifeq ($(filter 0 1 false true FALSE TRUE,$(strip $(BT_RESUME))),)
+    $(error Invalid BT_RESUME='$(BT_RESUME)': expected 0 or 1)
+  endif
+endif
+BT_RESUME_FLAG := $(if $(filter 1 true TRUE,$(strip $(BT_RESUME))),--resume,)
 
 sim-demo: build-c2c-core
 	@mkdir -p $(dir $(SIM_DB)) $(SIM_RUNS_DIR) $(SIM_BACKTESTS_DIR)
 	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli sim-demo --host $(HOST) --port $(PORT) --db $(SIM_DB) --sim-dir $(SIM_RUNS_DIR) --backtest-dir $(SIM_BACKTESTS_DIR)
 
 sim-check: build-c2c-core
-	@echo "=== Running TokenX v0.3.2 Simulation & HTTP Verification ==="
+	@echo "=== Running TokenX v0.4.2 Simulation & HTTP Verification ==="
 	PYTHONPATH=src $(PYTHON) scripts/sim_check.py
 
 backtest-quick: build-c2c-core
-	@echo "=== Running TokenX v0.3.2 Quick Paired Backtest (dev seeds 7,11,23) ==="
-	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-quick --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_QUICK_DIR) $(if $(BT_RESUME),--resume,)
+	@echo "=== Running TokenX Quick Paired Backtest (dev seeds 7,11,23) ==="
+	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-quick --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_QUICK_DIR) $(BT_RESUME_FLAG)
 
 backtest: build-c2c-core
-	@echo "=== Running TokenX v0.3.2 Primary Paired Backtest (BASE, 30 eval seeds 1001..1030, B2 vs B1) ==="
-	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_PRIMARY_DIR) $(if $(BT_RESUME),--resume,)
+	@echo "=== Running TokenX Primary Paired Backtest (BASE, 30 eval seeds 1001..1030, B2 vs B1) ==="
+	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_PRIMARY_DIR) $(BT_RESUME_FLAG)
 
 backtest-full: build-c2c-core
-	@echo "=== Running TokenX v0.3.2 Full Paired Backtest Matrix ==="
-	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-full --preset $(BT_PRESET) --shocks $(BT_SHOCKS) --seeds $(BT_SEEDS) --workers $(SIM_WORKERS) --out-dir $(BT_FULL_DIR) $(if $(BT_RESUME),--resume,)
+	@echo "=== Running TokenX Full Paired Backtest Matrix ==="
+	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-full --preset $(BT_PRESET) --shocks $(BT_SHOCKS) --seeds $(BT_SEEDS) --workers $(SIM_WORKERS) --out-dir $(BT_FULL_DIR) $(BT_RESUME_FLAG)
 
 BT_V04_DIR ?= data/c2c/backtests/v040_suite
+BT_V04_ONLY ?=
 BT_V041_DIR ?= data/c2c/backtests/v041_suite
-BT_DYN_QUICK_DIR ?= data/c2c/backtests/v040_dynamic_quick
+BT_V041_ONLY ?=
+BT_V042_DIR ?= data/c2c/backtests/v042_suite
+BT_V042_ONLY ?=
+BT_DYN_QUICK_DIR ?= data/c2c/backtests/v042_dynamic_quick
 
 backtest-dynamic-quick: build-c2c-core
-	@echo "=== Running TokenX v0.4.1 DYNAMIC Quick Backtest (dev seeds 7,11,23, 17 arms = 102 runs) ==="
-	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-stage --stage dynamic_quick --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_DYN_QUICK_DIR) $(if $(BT_RESUME),--resume,)
+	@echo "=== Running TokenX v0.4.2 DYNAMIC Quick Backtest (dev seeds 7,11,23, 17 arms = 102 runs) ==="
+	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-stage --stage dynamic_quick --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_DYN_QUICK_DIR) $(BT_RESUME_FLAG)
 
 backtest-v04-suite: build-c2c-core
 	@echo "=== Running TokenX v0.4.0 Compat 8-Batch Suite (7,464 runs) ==="
-	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-v04-suite --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_V04_DIR) $(if $(BT_RESUME),--resume,)
+	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-v04-suite --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_V04_DIR) $(if $(filter command line environment override,$(origin BT_V04_ONLY)),--only "$(BT_V04_ONLY)",$(if $(BT_V04_ONLY),--only "$(BT_V04_ONLY)",)) $(BT_RESUME_FLAG)
 
 backtest-v041-suite: build-c2c-core
-	@echo "=== Running TokenX v0.4.1 Full A/B/C/D 11-Batch Suite (16,368 runs) ==="
-	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-v041-suite --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_V041_DIR) $(if $(BT_RESUME),--resume,)
+	@echo "=== Running TokenX v0.4.1 A-D 11-Batch Suite (16,368 runs) ==="
+	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-v041-suite --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_V041_DIR) $(if $(filter command line environment override,$(origin BT_V041_ONLY)),--only "$(BT_V041_ONLY)",$(if $(BT_V041_ONLY),--only "$(BT_V041_ONLY)",)) $(BT_RESUME_FLAG)
+
+backtest-v042-suite: build-c2c-core
+	@echo "=== Running TokenX v0.4.2 A-E 12-Batch Suite (16,944 runs) ==="
+	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-v042-suite --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_V042_DIR) $(if $(filter command line environment override,$(origin BT_V042_ONLY)),--only "$(BT_V042_ONLY)",$(if $(BT_V042_ONLY),--only "$(BT_V042_ONLY)",)) $(BT_RESUME_FLAG)
 
 clean-c2c:
 	rm -rf core/build src/tokenx/c2c/_tokenx_c2c_core*.so
