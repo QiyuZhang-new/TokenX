@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import shutil
 from collections import defaultdict
@@ -73,12 +74,15 @@ def _load_bundle_payload(public_dir: Path) -> dict[str, Any]:
         "d3_grid_mechanism": business["d3_grid_mechanism"],
         "fee_stress_summary": {
             "m_minus_r_100bps_decomp": business["fee_stress_test"]["m_minus_r_100bps_decomp"],
+            "lot_pair_attribution_100bps_10_15": business["fee_stress_test"]["lot_pair_attribution_100bps_10_15"],
+            "m_minus_r_bootstrap_10k": business["fee_stress_test"]["m_minus_r_bootstrap_10k"],
+            "lead_scan_0_500": business["fee_stress_test"]["lead_scan_0_500"],
             "min_breakeven_bps": business["fee_stress_test"]["min_breakeven_bps"],
         },
     }
 
     return {
-        "bundle_version": "v0.5-site-bundle-1",
+        "bundle_version": "v0.5.1-site-bundle-1",
         "exchange_grid": exchange_grid,
         "business": business_compact,
         "price_freq": {k: dict(v) for k, v in price_freq.items()},
@@ -89,7 +93,7 @@ def _load_bundle_payload(public_dir: Path) -> dict[str, Any]:
     }
 
 
-def _render_index_html(*, offline: bool, css_text: str = "", js_text: str = "", bundle_json: str = "") -> str:
+def _render_index_html(*, offline: bool, build_marker: str, css_text: str = "", calc_js_text: str = "", js_text: str = "", bundle_json: str = "") -> str:
     survey_href = "./tokenx_v05_survey.html" if offline else "./survey.html"
     mode_badge = "离线自包含单文件版（file:// 零 fetch）" if offline else "静态网页版（支持子路径 /TokenX/）"
     head_assets = (
@@ -98,16 +102,17 @@ def _render_index_html(*, offline: bool, css_text: str = "", js_text: str = "", 
         else '<link rel="stylesheet" href="./assets/styles.css" />'
     )
     body_scripts = (
-        f"<script>window.__TOKENX_V05_BUNDLE__ = {bundle_json};</script>\n<script>\n{js_text}\n</script>"
+        f"<script>window.__TOKENX_V05_BUNDLE__ = {bundle_json};</script>\n<script>\n{calc_js_text}\n</script>\n<script>\n{js_text}\n</script>"
         if offline
-        else '<script src="./assets/app.js"></script>'
+        else '<script src="./assets/calculator.js"></script>\n  <script src="./assets/app.js"></script>'
     )
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TokenX v0.5｜同一包 AI 额度，晚 1 秒为什么会换一个成交对象？</title>
+  <meta name="tokenx-build" content="{build_marker}" />
+  <title>TokenX v0.5.1｜同一包 AI 额度，晚 1 秒为什么会换一个成交对象？</title>
   {head_assets}
 </head>
 <body>
@@ -115,7 +120,7 @@ def _render_index_html(*, offline: bool, css_text: str = "", js_text: str = "", 
     <div class="topbar-inner">
       <div class="brand">
         <span class="brand-title">TokenX</span>
-        <span class="brand-tag">v0.5 · 个人 AI 额度跨期限撮合与决策工作台</span>
+        <span class="brand-tag">v0.5.1 · 个人 AI 额度跨期限撮合与决策工作台</span>
       </div>
       <nav class="nav-tabs" aria-label="主工作区切换">
         <button type="button" class="nav-btn active" data-tab="workbench" aria-selected="true">1. 撮合现场</button>
@@ -158,7 +163,7 @@ def _render_index_html(*, offline: bool, css_text: str = "", js_text: str = "", 
 """
 
 
-def _render_survey_html(*, offline: bool, css_text: str = "", survey_js_text: str = "") -> str:
+def _render_survey_html(*, offline: bool, build_marker: str, css_text: str = "", survey_js_text: str = "") -> str:
     back_href = "./tokenx_v05_offline.html" if offline else "./index.html"
     head_assets = (
         f"<style>\n{css_text}\n</style>"
@@ -175,7 +180,8 @@ def _render_survey_html(*, offline: bool, css_text: str = "", survey_js_text: st
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TokenX v0.5｜AI 套餐额度使用匿名小调查（独立无锚定）</title>
+  <meta name="tokenx-build" content="{build_marker}" />
+  <title>TokenX v0.5.1｜AI 套餐额度使用匿名小调查（独立无锚定）</title>
   {head_assets}
 </head>
 <body>
@@ -208,13 +214,25 @@ def _render_survey_html(*, offline: bool, css_text: str = "", survey_js_text: st
 
 def build_site(public_dir: Path, site_dir: Path, offline_dir: Path) -> dict[str, Any]:
     bundle = _load_bundle_payload(public_dir)
-    bundle_json = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"))
-    # Escape </script> if it ever appeared inside JSON
-    bundle_json_safe = bundle_json.replace("</", "<\\/")
-
     css_text = (SRC_DIR / "styles.css").read_text(encoding="utf-8")
+    calc_js = (SRC_DIR / "calculator.js").read_text(encoding="utf-8")
     app_js = (SRC_DIR / "app.js").read_text(encoding="utf-8")
     survey_js = (SRC_DIR / "survey.js").read_text(encoding="utf-8")
+
+    # Deterministic content-based deployment marker (v0.5.1-<12hex>) for online verification
+    marker_hash = hashlib.sha256(
+        (
+            bundle["exchange_grid"]["code_fingerprint"]
+            + json.dumps(bundle["business"]["fee_stress_summary"]["lot_pair_attribution_100bps_10_15"]["total"], sort_keys=True)
+            + calc_js
+            + app_js
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+    build_marker = f"v0.5.1-{marker_hash}"
+    bundle["build_marker"] = build_marker
+
+    bundle_json = json.dumps(bundle, ensure_ascii=False, separators=(",", ":"))
+    bundle_json_safe = bundle_json.replace("</", "<\\/")
 
     # Clean & write site/ (whitelist-only static site)
     if site_dir.exists():
@@ -223,11 +241,12 @@ def build_site(public_dir: Path, site_dir: Path, offline_dir: Path) -> dict[str,
     (site_dir / "data").mkdir(parents=True, exist_ok=True)
 
     (site_dir / "assets" / "styles.css").write_text(css_text, encoding="utf-8")
+    (site_dir / "assets" / "calculator.js").write_text(calc_js, encoding="utf-8")
     (site_dir / "assets" / "app.js").write_text(app_js, encoding="utf-8")
     (site_dir / "assets" / "survey.js").write_text(survey_js, encoding="utf-8")
     (site_dir / "data" / "bundle.json").write_text(bundle_json + "\n", encoding="utf-8")
-    (site_dir / "index.html").write_text(_render_index_html(offline=False), encoding="utf-8")
-    (site_dir / "survey.html").write_text(_render_survey_html(offline=False), encoding="utf-8")
+    (site_dir / "index.html").write_text(_render_index_html(offline=False, build_marker=build_marker), encoding="utf-8")
+    (site_dir / "survey.html").write_text(_render_survey_html(offline=False, build_marker=build_marker), encoding="utf-8")
     (site_dir / ".nojekyll").write_text("", encoding="utf-8")
 
     # Write self-contained double-click offline HTMLs (zero fetch under file://)
@@ -235,15 +254,23 @@ def build_site(public_dir: Path, site_dir: Path, offline_dir: Path) -> dict[str,
     offline_main = offline_dir / "tokenx_v05_offline.html"
     offline_survey = offline_dir / "tokenx_v05_survey.html"
     offline_main.write_text(
-        _render_index_html(offline=True, css_text=css_text, js_text=app_js, bundle_json=bundle_json_safe),
+        _render_index_html(
+            offline=True,
+            build_marker=build_marker,
+            css_text=css_text,
+            calc_js_text=calc_js,
+            js_text=app_js,
+            bundle_json=bundle_json_safe,
+        ),
         encoding="utf-8",
     )
     offline_survey.write_text(
-        _render_survey_html(offline=True, css_text=css_text, survey_js_text=survey_js),
+        _render_survey_html(offline=True, build_marker=build_marker, css_text=css_text, survey_js_text=survey_js),
         encoding="utf-8",
     )
 
     return {
+        "build_marker": build_marker,
         "site_dir": str(site_dir),
         "offline_main": str(offline_main),
         "offline_main_kb": round(offline_main.stat().st_size / 1024.0, 1),

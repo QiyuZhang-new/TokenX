@@ -2,8 +2,8 @@
   "algorithm": "sha256",
   "files": {
     "business_v05_summary.json": {
-      "bytes": 625163,
-      "sha256": "3bf3b2c452f9e67154eebeffd5cad9e06fc1f780c720befa5ed2a2a97a391c9a"
+      "bytes": 643543,
+      "sha256": "144d858b07dc5a56ea736b93df430152e30c161394cd8f6c0a46f289437fe7c0"
     },
     "case_3039_2h_vs_05h.json": {
       "bytes": 534,
@@ -19,7 +19,11 @@
     },
     "exchange_grid.json": {
       "bytes": 467206,
-      "sha256": "0cac057101c1c96b48a97715d2650a119e2c60ee7cf5417ac92c93b1c5c16e4f"
+      "sha256": "f9ec5e93f7d2ce34dab186c95bcb73c3c3b60b66a967e2c029f0b16ef08913af"
+    },
+    "group_c_lot_pairs.csv": {
+      "bytes": 525923,
+      "sha256": "b1aceee3ff61212f19de7eaa4464e3ee8b4603b8c128e41a65729d0f504e0d44"
     },
     "group_c_price_freq.csv": {
       "bytes": 112910,
@@ -39,11 +43,11 @@
     },
     "manifest.json": {
       "bytes": 1066,
-      "sha256": "ff0660e335f749a006cdaa5ff950adbd575d4b84b63227173e85713f4e4403d1"
+      "sha256": "5b1e7c0e95f1b81c2c1675c2866a5cba7b3ba71f86292571a891b435a87661e8"
     },
     "recompute_v05_public.py": {
-      "bytes": 11375,
-      "sha256": "5400f5ed6902996ae41d9edc8aa38802995e061142fa535e5d3572eedf5574e8"
+      "bytes": 22059,
+      "sha256": "ea71f947e47591b0a9600931fa06c2f4b4adab2b44c2023923ff18f1a76b302c"
     }
   }
 }

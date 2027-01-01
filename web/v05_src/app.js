@@ -82,7 +82,7 @@
       wb.submitClicks = 0;
       wb.settleClicks = 0;
       wb.cancelClicks = 0;
-      wb.outOfRangeMsg = `已开启新分支 #${wb.branchSeq}（${reason}），原分支历史完整保留，未改写已成交记录。`;
+      wb.outOfRangeMsg = `已开启新分支 #${wb.branchSeq} 预览（${reason}），原成交历史完整保留，未改写已成交记录；请再次点击「确认下单并冻结」以在新分支执行锁定。`;
     } else {
       wb.outOfRangeMsg = "";
     }
@@ -702,255 +702,196 @@
     }
   }
 
-  // ---------- Panel 2: "我能用完吗？" Local Expiry Decision Calculator ----------
-  function getCalcDefault() {
-    return {
-      contract: "WEEKLY", // WEEKLY | FIXED
-      remaining: "30",
-      resetHours: "4",
-      startDelay: "0.25",
-      workHours: "3.5",
-      deliveryWaitMin: "10",
-      slowSpeed: "4",
-      fastSpeed: "8",
-      taskNeed: "35",
-      altChoice: "ALT_TOOL", // WAIT | ALT_TOOL | BUY
-      avoidableCost: "20",
-      buyPrice: "15",
-      friction: "1",
-      sellerPrice: "14",
-      sellerSelfValue: "6",
-      sellerFeePct: "1",
-      tagNote: "示例",
-    };
-  }
-
-  let calc = getCalcDefault();
-
-  function parseOptionalNum(v) {
-    if (v === "" || v == null) return null;
-    const n = Number(v);
-    return Number.isFinite(n) ? n : null;
-  }
+  // ---------- Panel 2: "我能用完吗？" Local Expiry Decision Calculator (shared pure module) ----------
+  const CalcAPI = window.TokenXCalculator;
+  let calc = CalcAPI.getCalcDefault();
 
   function renderCalculator() {
-    const unit = calc.contract === "WEEKLY" ? "%" : "点";
-    const rem = parseOptionalNum(calc.remaining);
-    const resetH = parseOptionalNum(calc.resetHours);
-    const delayH = parseOptionalNum(calc.startDelay) || 0;
-    const workH = parseOptionalNum(calc.workHours);
-    const waitMin = parseOptionalNum(calc.deliveryWaitMin);
-    const slowSp = parseOptionalNum(calc.slowSpeed);
-    const fastSp = parseOptionalNum(calc.fastSpeed);
-    const need = parseOptionalNum(calc.taskNeed);
-    const avoidCost = parseOptionalNum(calc.avoidableCost);
-    const buyP = parseOptionalNum(calc.buyPrice);
-    const fric = parseOptionalNum(calc.friction) || 0;
-    const sellP = parseOptionalNum(calc.sellerPrice);
-    const sellSelf = parseOptionalNum(calc.sellerSelfValue);
-    const sellFeePct = parseOptionalNum(calc.sellerFeePct) || 0;
+    const r = CalcAPI.evaluateExpiryDecision(calc);
+    const unit = r.unit;
+    const tl = r.timeline;
+    const fmtH = (v) => (v != null ? `${Number(v).toFixed(2)} h` : "待补充");
+    const fmtU = (v) => (v != null ? `${Number(v).toFixed(2)} ${unit}` : "待补充");
+    const badgeBool = (b) =>
+      b === true
+        ? `<span class="badge badge-teal">✓ 可完成</span>`
+        : b === false
+          ? `<span class="badge badge-warn">✕ 无法完成</span>`
+          : `<span class="badge badge-muted">待补充</span>`;
 
-    // Natural remaining usable hours vs post-delivery guaranteed hours (NO double-counting delivery wait!)
-    const natWindow = resetH != null ? Math.max(0, resetH - delayH) : null;
-    const natHours = natWindow != null && workH != null ? Math.min(workH, natWindow) : natWindow;
-    const waitH = (waitMin != null ? Math.max(0, waitMin) : 10) / 60;
-    // Delivery happens concurrently with start delay if user hasn't started yet; only subtract max(delayH, waitH)!
-    const buyWindow = resetH != null ? Math.max(0, resetH - Math.max(delayH, waitH)) : null;
-    const buyHours = buyWindow != null && workH != null ? Math.min(workH, buyWindow) : buyWindow;
-
-    const minSpeed = rem != null && natHours != null && natHours > 0 ? rem / natHours : null;
-    const useSlow = slowSp != null && natHours != null && rem != null ? Math.min(rem, slowSp * natHours) : null;
-    const useFast = fastSp != null && natHours != null && rem != null ? Math.min(rem, fastSp * natHours) : null;
-    const idleMin = useFast != null && rem != null ? Math.max(0, rem - useFast) : null;
-    const idleMax = useSlow != null && rem != null ? Math.max(0, rem - useSlow) : null;
-
-    // Shortfall & buy decision WITHOUT double-counting missed-task loss and purchase cost
-    let buyDecisionTitle = "待补充必要参数";
-    let buyDecisionTone = "alert-amber";
-    let buyDecisionBody = "";
-
-    const effectiveOwnCap =
-      useSlow != null && useFast != null ? (useSlow + useFast) / 2 : useFast != null ? useFast : useSlow;
-    const shortfall = need != null && effectiveOwnCap != null ? Math.max(0, need - effectiveOwnCap) : null;
-
-    if (rem == null || resetH == null) {
-      buyDecisionTitle = "待补充：请先填入剩余额度与距重置时间";
-      buyDecisionBody = "系统不会代填厂商固定 token 换算率；填入你的剩余比例/点数及倒计时后即可本地计算。";
-    } else if (slowSp == null && fastSp == null) {
-      buyDecisionTitle = "待补充消耗速度（给出临界速度阈值）";
-      buyDecisionBody =
-        minSpeed != null
-          ? `在当前自然可用时长 ${natHours.toFixed(2)} 小时内，你至少需要达到 <strong>${minSpeed.toFixed(2)} ${unit}/小时</strong> 才能用完现有 ${rem} ${unit}；若实际速度低于该阈值则会剩余闲置。`
-          : "可用工作时长为 0，现有额度将全部面临到期闲置。";
-    } else if (shortfall !== null && shortfall <= 0) {
-      buyDecisionTitle = "结论：无需购买（自有额度足以覆盖本次需求）";
-      buyDecisionTone = "alert-ok";
-      buyDecisionBody = `按你填写的消耗速度（${slowSp ?? "-"} ~ ${fastSp ?? "-"} ${unit}/h），自有可完成量约 ${effectiveOwnCap.toFixed(1)} ${unit}，已覆盖需求 ${need} ${unit}。继续自用即可，不需要额外付费或承担交割风险。`;
-    } else if (calc.altChoice === "WAIT") {
-      buyDecisionTitle = "结论：建议等待重置（无需购买）";
-      buyDecisionTone = "alert-ok";
-      buyDecisionBody =
-        "你已标明任务可等待至周期重置，零现金支出且零交割/合规风险，不应购买二手额度。";
-    } else {
-      const gapDesc = shortfall != null ? `预计任务缺口约 ${shortfall.toFixed(1)} ${unit}` : "任务需求量待补充";
-      if (avoidCost == null) {
-        buyDecisionTitle = "待补充任务价值/替代成本（给出盈亏平衡阈值）";
-        buyDecisionTone = "alert-amber";
-        const thresholdText = buyP != null ? `¥${(buyP + fric).toFixed(2)}` : "拟买价 + 交易摩擦";
-        buyDecisionBody = `${gapDesc}。因未填写「完成该任务的可避免损失或替代方案成本」，系统不捏造报价；<strong>仅当你确认该缺口的可避免成本高于 ${thresholdText}</strong> 且买后保证时长（${buyHours != null ? buyHours.toFixed(2) : "-"} 小时）足够完成缺口时，追加购买才可能划算。`;
-      } else {
-        const maxReasonableBid = Math.max(0, avoidCost - fric);
-        if (buyP == null) {
-          buyDecisionTitle = `假设最高合理出价：¥${maxReasonableBid.toFixed(2)}（基于自填替代成本）`;
-          buyDecisionTone = "alert";
-          buyDecisionBody = `${gapDesc}。在<strong>不重复计算错过损失与买价</strong>的口径下：不买的代价 = ¥${avoidCost.toFixed(2)}（替代工具/官方加购或可避免损失），买入总成本 = 买价 + 摩擦 ¥${fric.toFixed(2)}，故净收益非负要求买价 ≤ ¥${maxReasonableBid.toFixed(2)}。`;
-        } else if (buyP + fric < avoidCost) {
-          buyDecisionTitle = `在假设条件下：买入较替代方案节省约 ¥${(avoidCost - buyP - fric).toFixed(2)}`;
-          buyDecisionTone = "alert-ok";
-          buyDecisionBody = `${gapDesc}。对比单一基准：不买需承担 ¥${avoidCost.toFixed(2)}（可避免损失或替代成本），买入总支出 ¥${(buyP + fric).toFixed(2)}（买价 ¥${buyP.toFixed(2)} + 摩擦 ¥${fric.toFixed(2)}，不双计错过损失）。前提：交割后保证时长 ${buyHours != null ? buyHours.toFixed(2) : "-"} 小时内确能用完所需部分，且存在合规可交割渠道。`;
-        } else {
-          buyDecisionTitle = `结论：无需购买（买价 + 摩擦 ¥${(buyP + fric).toFixed(2)} ≥ 替代/可避免成本 ¥${avoidCost.toFixed(2)}）`;
-          buyDecisionTone = "alert-warn";
-          buyDecisionBody = `${gapDesc}。当前卖价加上摩擦高于你自填的替代方案成本或任务价值（最高合理出价仅 ¥${maxReasonableBid.toFixed(2)}），建议直接采用替代工具、官方加购或等待重置。`;
+    const tierRows = [
+      { name: "慢档", data: r.slow },
+      { name: "快档", data: r.fast },
+    ]
+      .map(({ name, data }) => {
+        if (!data) {
+          return `<tr><td><strong>${name}</strong></td><td colspan="5" style="color:var(--text-muted);">未填写${name}速度（独立计算，绝不代填或取均值）</td></tr>`;
         }
-      }
-    }
-
-    // Seller net recovery reference
-    let sellerText = "待补充卖方假设售价或自用机会成本。";
-    if (sellP != null && sellSelf != null) {
-      const feeAmt = (sellP * sellFeePct) / 100;
-      const netRecovery = sellP - feeAmt - fric;
-      const netGain = netRecovery - sellSelf;
-      sellerText =
-        netGain > 0
-          ? `假设以 ¥${sellP.toFixed(2)} 售出，扣假设手续费 ¥${feeAmt.toFixed(2)}（${sellFeePct}%）与摩擦 ¥${fric.toFixed(2)} 后净回收 <strong>¥${netRecovery.toFixed(2)}</strong>，高于留作自用价值 ¥${sellSelf.toFixed(2)}（净增 +¥${netGain.toFixed(2)}）。`
-          : `假设以 ¥${sellP.toFixed(2)} 售出，扣假设费用与摩擦后净回收 <strong>¥${netRecovery.toFixed(2)}</strong>，<strong>不高于</strong>留作自用价值 ¥${sellSelf.toFixed(2)}（差 ¥${netGain.toFixed(2)}），此时卖方不应出售。`;
-    }
+        return `
+          <tr>
+            <td><strong>${name}</strong>（<span class="mono">${data.speed} ${unit}/h</span>）</td>
+            <td class="mono">${data.noBuyMaxDoable.toFixed(2)} ${unit}</td>
+            <td>${badgeBool(data.noBuyCanFinish)}</td>
+            <td class="mono">${data.noBuyIdle.toFixed(2)} ${unit}</td>
+            <td class="mono">${data.withBuyMaxDoable.toFixed(2)} ${unit}</td>
+            <td>${badgeBool(data.withBuyCanFinish)}</td>
+          </tr>`;
+      })
+      .join("");
 
     const root = document.getElementById("calculator-root");
     root.innerHTML = `
       <div class="section-header">
         <div>
-          <h1>我能用完吗？私密本地到期决策试算器</h1>
+          <h1>我能用完吗？私密本地到期决策试算器（两阶段串行模型）</h1>
           <p class="section-sub">
-            即使现实中没有任何可转让平台，也能在 30 秒内算清本周期剩余额度会不会浪费、需要多快使用、以及遇到触限时该等待、换替代工具还是加购。
+            第一阶段按单人串行时间轴分别验证慢/快两档可行性（不重复计重叠分钟、不用过期额度、不把买入当作提速）；仅当买入确实使任务变为可完成时，第二阶段才对比报价、摩擦与单一替代成本。
           </p>
         </div>
         <div class="btn-group">
-          <button type="button" class="pill-btn" data-calc-preset="no_need">示例：用得完（无需买）</button>
-          <button type="button" class="pill-btn" data-calc-preset="rush">示例：紧急赶工缺口</button>
-          <button type="button" class="pill-btn" data-calc-preset="blank">示例：缺价值/速度（看阈值）</button>
+          <button type="button" class="pill-btn" data-calc-preset="positive">示例：买入可行省 ¥4</button>
+          <button type="button" class="pill-btn" data-calc-preset="infeasible_old">示例：买也做不完（28&lt;35）</button>
+          <button type="button" class="pill-btn" data-calc-preset="split">示例：慢快分歧（4 vs 10）</button>
+          <button type="button" class="pill-btn" data-calc-preset="own_1pp">示例：唯一任务 1 pp（无需买）</button>
+          <button type="button" class="pill-btn" data-calc-preset="blank">示例：缺速度/价值（看阈值）</button>
           <button type="button" class="btn btn-sm" id="btn-calc-reset">重置计算器</button>
         </div>
       </div>
 
       <div class="alert" style="margin-top:0;">
-        <strong>隐私与口径声明：</strong>全部计算在你的浏览器本地完成，<strong>默认不保存、不上传</strong>。
-        标注：<span class="badge badge-blue">自填</span> 由用户输入 · <span class="badge badge-amber">示例</span> 内置教学案例 · <span class="badge badge-muted">不代填厂商 token 换算率</span>。
+        <strong>隐私与口径声明：</strong>纯本地浏览器计算（默认不保存、不上传），与自动化单元测试共用同一纯函数 <code>calculator.js</code>。
+        时间轴以「当前 t = 0」统一起算：工作时段 <code>[开始延迟, 开始延迟 + 可工作时长]</code>，交割等待与开始延迟允许重叠不重复扣减。
       </div>
 
       <div class="grid-2">
         <div class="card">
           <div class="card-title">
-            <span>1. 输入你的额度与时间条件</span>
-            <span class="badge badge-amber">当前模式：${esc(calc.tagNote)}</span>
+            <span>1. 输入自有额度、待购包与统一时间轴</span>
+            <span class="badge badge-amber">当前：${esc(calc.tagNote)}</span>
           </div>
           <div class="controls-grid">
             <div class="field">
-              <label for="c-contract">额度计量类型</label>
+              <label for="c-contract">额度计量类型（FIXED / WEEKLY 分开）</label>
               <select id="c-contract">
-                <option value="WEEKLY" ${calc.contract === "WEEKLY" ? "selected" : ""}>周订阅剩余比例（% / pp）</option>
-                <option value="FIXED" ${calc.contract === "FIXED" ? "selected" : ""}>明确点数包（点）</option>
+                <option value="WEEKLY" ${calc.contract === "WEEKLY" ? "selected" : ""}>WEEKLY 周订阅百分点（pp / %）</option>
+                <option value="FIXED" ${calc.contract === "FIXED" ? "selected" : ""}>FIXED 明确点数包（点）</option>
               </select>
             </div>
             <div class="field">
-              <label for="c-rem">当前剩余额度（${unit}）[自填]</label>
-              <input id="c-rem" type="number" min="0" step="any" value="${esc(calc.remaining)}" placeholder="如 30" />
+              <label for="c-rem">自有剩余额度（${unit}）[必填]</label>
+              <input id="c-rem" type="number" min="0" step="any" value="${esc(calc.ownRemaining)}" />
             </div>
             <div class="field">
-              <label for="c-reset">距重置自然倒计时（小时）[自填]</label>
-              <input id="c-reset" type="number" min="0" step="0.1" value="${esc(calc.resetHours)}" placeholder="如 4" />
+              <label for="c-reset">自有距重置/到期时间（h）[必填]</label>
+              <input id="c-reset" type="number" min="0" step="0.1" value="${esc(calc.ownResetHours)}" />
             </div>
             <div class="field">
-              <label for="c-delay">预计开始工作延迟（小时）[自填]</label>
-              <input id="c-delay" type="number" min="0" step="0.1" value="${esc(calc.startDelay)}" placeholder="0 表示马上开始" />
+              <label for="c-buyq">待购整包额度（${unit}）</label>
+              <input id="c-buyq" type="number" min="0" step="any" value="${esc(calc.buyQuota)}" placeholder="如 15 或 30" />
             </div>
             <div class="field">
-              <label for="c-work">实际可投入工作时长（小时）[自填]</label>
-              <input id="c-work" type="number" min="0" step="0.1" value="${esc(calc.workHours)}" placeholder="如 3.5" />
+              <label for="c-buyexp">待购包原到期时间（h，留空默认同自有重置）</label>
+              <input id="c-buyexp" type="number" min="0" step="0.1" value="${esc(calc.buyExpiryHours)}" placeholder="默认同自有重置" />
             </div>
             <div class="field">
-              <label for="c-wait">若买入：交割等待上限（分钟）</label>
-              <input id="c-wait" type="number" min="0" max="120" step="1" value="${esc(calc.deliveryWaitMin)}" />
+              <label for="c-wait">交割等待上限（分钟，0=立即可交割）</label>
+              <input id="c-wait" type="number" min="0" max="240" step="1" value="${esc(calc.deliveryWaitMin)}" />
             </div>
             <div class="field">
-              <label for="c-slow">慢档消耗速度（${unit}/小时，可留空）</label>
+              <label for="c-delay">预计开始工作延迟（h，与等待可重叠）</label>
+              <input id="c-delay" type="number" min="0" step="0.1" value="${esc(calc.startDelayHours)}" />
+            </div>
+            <div class="field">
+              <label for="c-work">实际可连续工作时长（h）[必填]</label>
+              <input id="c-work" type="number" min="0" step="0.1" value="${esc(calc.workHours)}" />
+            </div>
+            <div class="field">
+              <label for="c-deadline">任务截止时间（h，留空默认取较晚包到期）</label>
+              <input id="c-deadline" type="number" min="0" step="0.1" value="${esc(calc.taskDeadlineHours)}" placeholder="留空默认两包较晚到期" />
+            </div>
+            <div class="field">
+              <label for="c-slow">慢档消耗速度（${unit}/h，独立计算）</label>
               <input id="c-slow" type="number" min="0" step="any" value="${esc(calc.slowSpeed)}" placeholder="留空查看阈值" />
             </div>
             <div class="field">
-              <label for="c-fast">快档消耗速度（${unit}/小时，可留空）</label>
+              <label for="c-fast">快档消耗速度（${unit}/h，独立计算）</label>
               <input id="c-fast" type="number" min="0" step="any" value="${esc(calc.fastSpeed)}" placeholder="留空查看阈值" />
             </div>
             <div class="field">
-              <label for="c-need">本次任务总需求（${unit}，可留空）</label>
-              <input id="c-need" type="number" min="0" step="any" value="${esc(calc.taskNeed)}" placeholder="如 35" />
+              <label for="c-need">本次唯一任务需求（${unit}，消耗≤需求）</label>
+              <input id="c-need" type="number" min="0" step="any" value="${esc(calc.taskNeed)}" />
             </div>
             <div class="field">
               <label for="c-alt">若不购买，优先备选方案</label>
               <select id="c-alt">
-                <option value="WAIT" ${calc.altChoice === "WAIT" ? "selected" : ""}>等待周期重置</option>
+                <option value="WAIT" ${calc.altChoice === "WAIT" ? "selected" : ""}>等待周期重置（无成本）</option>
                 <option value="ALT_TOOL" ${calc.altChoice === "ALT_TOOL" ? "selected" : ""}>使用替代工具 / 官方加购</option>
                 <option value="BUY" ${calc.altChoice === "BUY" ? "selected" : ""}>考虑追加购买（假设可交割）</option>
               </select>
             </div>
             <div class="field">
-              <label for="c-avoid">可避免损失或替代方案成本（元，可留空）</label>
-              <input id="c-avoid" type="number" min="0" step="0.5" value="${esc(calc.avoidableCost)}" placeholder="留空显示临界阈值" />
+              <label for="c-avoid">单一替代成本或可避免损失（元，不双计）</label>
+              <input id="c-avoid" type="number" min="0" step="0.5" value="${esc(calc.avoidableCost)}" placeholder="留空显示阈值" />
             </div>
             <div class="field">
-              <label for="c-buyp">假设追加购买包售价（元，可留空）</label>
-              <input id="c-buyp" type="number" min="0" step="0.5" value="${esc(calc.buyPrice)}" placeholder="如 15" />
+              <label for="c-buyp">待购包售价（元，可留空）</label>
+              <input id="c-buyp" type="number" min="0" step="0.5" value="${esc(calc.buyPrice)}" />
             </div>
             <div class="field">
-              <label for="c-fric">交割/切换摩擦成本（元）</label>
+              <label for="c-fric">交易/切换摩擦（元）</label>
               <input id="c-fric" type="number" min="0" step="0.5" value="${esc(calc.friction)}" />
             </div>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-title"><span>2. 本地试算结果与买卖边界</span></div>
+          <div class="card-title"><span>2. 两阶段试算结果：可行性先于成本比较</span></div>
           <div class="kpi-strip">
             <div class="kpi-box">
-              <div class="kpi-label">到期前自然可用时长</div>
-              <div class="kpi-val mono" id="calc-nat-h">${natHours != null ? natHours.toFixed(2) + " h" : "待补充"}</div>
-              <div class="kpi-sub">min(工作时长, 重置−开始延迟)</div>
+              <div class="kpi-label">自有有效任务时长</div>
+              <div class="kpi-val mono" id="calc-nat-h">${tl ? fmtH(tl.ownTaskHours) : "参数异常"}</div>
+              <div class="kpi-sub">${tl ? `工作 [${tl.workStartHours}, ${tl.workEndHours}]h ∩ 截止 ${tl.taskDeadlineHours}h` : "请修正红色提示"}</div>
             </div>
             <div class="kpi-box">
-              <div class="kpi-label">若买入：交割后保证时长</div>
-              <div class="kpi-val mono" id="calc-buy-h">${buyHours != null ? buyHours.toFixed(2) + " h" : "待补充"}</div>
-              <div class="kpi-sub">交割等待与开始延迟取较大值，不重复扣减</div>
+              <div class="kpi-label">买包交割后可用时长</div>
+              <div class="kpi-val mono" id="calc-buy-h">${tl ? fmtH(tl.buyUsableHours) : "参数异常"}</div>
+              <div class="kpi-sub">${tl ? `串行总有效 ${tl.totalUsableWithBuyHours.toFixed(2)}h（重叠不双计）` : "-"}</div>
             </div>
             <div class="kpi-box">
-              <div class="kpi-label">预计自有可用区间</div>
-              <div class="kpi-val mono" id="calc-usable">${useSlow != null || useFast != null ? `${(useSlow ?? useFast).toFixed(1)} ~ ${(useFast ?? useSlow).toFixed(1)} ${unit}` : "待补充速度"}</div>
-              <div class="kpi-sub">预计闲置：${idleMin != null || idleMax != null ? `${(idleMin ?? idleMax).toFixed(1)} ~ ${(idleMax ?? idleMin).toFixed(1)} ${unit}` : "待补充"}</div>
+              <div class="kpi-label">用完自有最低速度</div>
+              <div class="kpi-val mono" id="calc-min-speed">${r.minSpeedToFinishOwn != null ? `${r.minSpeedToFinishOwn.toFixed(2)} ${unit}/h` : "无有效窗口"}</div>
+              <div class="kpi-sub">任务完成最低速度：${r.minSpeedToFinishTask != null ? `${r.minSpeedToFinishTask.toFixed(2)} ${unit}/h` : "-"}</div>
             </div>
             <div class="kpi-box">
-              <div class="kpi-label">用完所需最低速度</div>
-              <div class="kpi-val mono" id="calc-min-speed">${minSpeed != null ? `${minSpeed.toFixed(2)} ${unit}/h` : "待补充"}</div>
-              <div class="kpi-sub">低于此速度将发生到期浪费</div>
+              <div class="kpi-label">最高合理出价（仅可行时有效）</div>
+              <div class="kpi-val mono" id="calc-max-bid">${r.cost && r.cost.maxReasonableBid != null ? `¥${r.cost.maxReasonableBid.toFixed(2)}` : "待补充"}</div>
+              <div class="kpi-sub">替代成本 − 摩擦（绝不双计损失）</div>
             </div>
           </div>
 
-          <div class="alert ${buyDecisionTone}" id="calc-decision-box">
-            <strong>${esc(buyDecisionTitle)}</strong>
-            <div style="margin-top:4px;">${buyDecisionBody}</div>
+          <div class="table-wrap" style="margin:8px 0;">
+            <table>
+              <thead>
+                <tr>
+                  <th>速度档位（独立）</th>
+                  <th>不买最多完成</th>
+                  <th>不买可行？</th>
+                  <th>不买自有闲置</th>
+                  <th>买后串行最多</th>
+                  <th>买后可行？</th>
+                </tr>
+              </thead>
+              <tbody>${tierRows}</tbody>
+            </table>
+          </div>
+
+          <div class="alert ${r.tone}" id="calc-decision-box" data-calc-code="${esc(r.code)}">
+            <strong>${esc(r.title)}</strong>
+            <div style="margin-top:4px;">${esc(r.body)}</div>
           </div>
 
           <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:10px;">
-            <div style="font-weight:700;margin-bottom:6px;">卖方净回收对照（扣除自用机会成本与费用）</div>
+            <div style="font-weight:700;margin-bottom:6px;">卖方净回收对照（扣除自用机会成本与假设费用）</div>
             <div class="controls-grid" style="margin-bottom:6px;">
               <div class="field">
                 <label for="c-sellp">假设卖价（元）</label>
@@ -966,7 +907,7 @@
               </div>
             </div>
             <div style="font-size:13px;background:var(--surface-alt);padding:8px 10px;border-radius:6px;border:1px solid var(--border);" id="calc-seller-out">
-              ${sellerText}
+              ${esc(r.seller.text)}
             </div>
           </div>
         </div>
@@ -976,34 +917,24 @@
     const bind = (id, key) => {
       const el = root.querySelector(`#${id}`);
       if (!el) return;
-      el.addEventListener("input", () => {
+      const evt = el.tagName === "SELECT" ? "change" : "input";
+      el.addEventListener(evt, () => {
         calc[key] = el.value;
         calc.tagNote = "用户自填";
         renderCalculator();
-        // restore focus to edited element
         const refocus = document.getElementById(id);
-        if (refocus) {
-          refocus.focus();
-          if (refocus.setSelectionRange && refocus.type === "text") {
-            const len = refocus.value.length;
-            refocus.setSelectionRange(len, len);
-          }
-        }
+        if (refocus) refocus.focus();
       });
-      if (el.tagName === "SELECT") {
-        el.addEventListener("change", () => {
-          calc[key] = el.value;
-          calc.tagNote = "用户自填";
-          renderCalculator();
-        });
-      }
     };
     bind("c-contract", "contract");
-    bind("c-rem", "remaining");
-    bind("c-reset", "resetHours");
-    bind("c-delay", "startDelay");
-    bind("c-work", "workHours");
+    bind("c-rem", "ownRemaining");
+    bind("c-reset", "ownResetHours");
+    bind("c-buyq", "buyQuota");
+    bind("c-buyexp", "buyExpiryHours");
     bind("c-wait", "deliveryWaitMin");
+    bind("c-delay", "startDelayHours");
+    bind("c-work", "workHours");
+    bind("c-deadline", "taskDeadlineHours");
     bind("c-slow", "slowSpeed");
     bind("c-fast", "fastSpeed");
     bind("c-need", "taskNeed");
@@ -1018,26 +949,37 @@
     root.querySelectorAll("[data-calc-preset]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const p = btn.dataset.calcPreset;
-        if (p === "no_need") {
+        if (p === "positive") {
+          calc = CalcAPI.getCalcDefault();
+        } else if (p === "infeasible_old") {
           calc = {
-            ...getCalcDefault(),
-            remaining: "40", resetHours: "10", startDelay: "0", workHours: "8",
-            slowSpeed: "5", fastSpeed: "7", taskNeed: "30", altChoice: "WAIT",
-            avoidableCost: "10", buyPrice: "15", tagNote: "示例：自有够用",
+            ...CalcAPI.getCalcDefault(),
+            ownRemaining: "30", ownResetHours: "4", buyQuota: "30", buyExpiryHours: "4",
+            deliveryWaitMin: "10", startDelayHours: "0.25", workHours: "3.5", taskDeadlineHours: "4",
+            slowSpeed: "4", fastSpeed: "8", taskNeed: "35", altChoice: "ALT_TOOL",
+            avoidableCost: "20", buyPrice: "15", friction: "1",
+            tagNote: "示例：原默认反例（3.5h×8=28<35）",
           };
-        } else if (p === "rush") {
+        } else if (p === "split") {
           calc = {
-            ...getCalcDefault(),
-            remaining: "10", resetHours: "4", startDelay: "0.2", workHours: "3.5",
-            slowSpeed: "5", fastSpeed: "8", taskNeed: "35", altChoice: "BUY",
-            avoidableCost: "24", buyPrice: "15", tagNote: "示例：紧急赶工",
+            ...CalcAPI.getCalcDefault(),
+            slowSpeed: "4", fastSpeed: "10",
+            tagNote: "示例：慢快分歧（仅快档可行）",
+          };
+        } else if (p === "own_1pp") {
+          calc = {
+            ...CalcAPI.getCalcDefault(),
+            ownRemaining: "30", ownResetHours: "10", buyQuota: "30", buyExpiryHours: "10",
+            deliveryWaitMin: "10", startDelayHours: "0", workHours: "8", taskDeadlineHours: "10",
+            slowSpeed: "5", fastSpeed: "8", taskNeed: "1", altChoice: "ALT_TOOL",
+            tagNote: "示例：唯一任务 1 pp（闲置 29 pp）",
           };
         } else if (p === "blank") {
           calc = {
-            ...getCalcDefault(),
-            remaining: "30", resetHours: "4", startDelay: "0", workHours: "3",
-            slowSpeed: "", fastSpeed: "", taskNeed: "35", altChoice: "ALT_TOOL",
-            avoidableCost: "", buyPrice: "15", tagNote: "示例：缺价值与速度",
+            ...CalcAPI.getCalcDefault(),
+            ownRemaining: "30", ownResetHours: "4", workHours: "3",
+            slowSpeed: "", fastSpeed: "", taskNeed: "35", avoidableCost: "",
+            tagNote: "示例：缺速度与价值",
           };
         }
         renderCalculator();
@@ -1046,7 +988,7 @@
     const rbtn = root.querySelector("#btn-calc-reset");
     if (rbtn) {
       rbtn.addEventListener("click", () => {
-        calc = getCalcDefault();
+        calc = CalcAPI.getCalcDefault();
         renderCalculator();
       });
     }
@@ -1099,6 +1041,36 @@
       welfarePerWorld: worlds > 0 ? welfareSum / worlds : 0,
       participantsNetPerWorld: worlds > 0 ? (welfareSum - fee) / worlds : 0,
       totalWithPlatformPerWorld: worlds > 0 ? (welfareSum - cost) / worlds : 0,
+    };
+  }
+
+  function scanScopeLead0to500(scope, cOk, cFail) {
+    let rBreakevenBps = null;
+    let mBreakevenBps = null;
+    let firstMgtRBps = null;
+    let lastMleRBps = -1;
+    let equalCount = 0;
+
+    for (let bps = 0; bps <= 500; bps += 1) {
+      const rm = computeExactFeeMetrics("REF_B2_S2", scope, bps, cOk, cFail);
+      const mm = computeExactFeeMetrics("MW_B4_S4", scope, bps, cOk, cFail);
+      if (rBreakevenBps === null && rm.contrib >= 0) rBreakevenBps = bps;
+      if (mBreakevenBps === null && mm.contrib >= 0) mBreakevenBps = bps;
+      if (mm.contrib > rm.contrib) {
+        if (firstMgtRBps === null) firstMgtRBps = bps;
+      } else {
+        if (mm.contrib === rm.contrib) equalCount += 1;
+        lastMleRBps = bps;
+      }
+    }
+    const sustainedStartBps = lastMleRBps < 500 ? lastMleRBps + 1 : null;
+    return {
+      rBreakevenBps,
+      mBreakevenBps,
+      firstMgtRBps,
+      sustainedStartBps,
+      sustainedEndBps: sustainedStartBps !== null ? 500 : null,
+      equalCount,
     };
   }
 
@@ -1272,22 +1244,68 @@
         </div>
       `;
     } else {
-      // Commercial N/R/M + Interactive lossless fee stress test
+      // Commercial N/R/M + Interactive lossless fee stress test + live 0..500 bps integer scan
       const nrm = biz.group_c_nrm_comparison.by_arm_five_shock;
       const rM = computeExactFeeMetrics("REF_B2_S2", resState.shockScope, resState.feeBps, resState.cOk, resState.cFail);
       const mM = computeExactFeeMetrics("MW_B4_S4", resState.shockScope, resState.feeBps, resState.cOk, resState.cFail);
-      const rBe = findMinBreakevenBps("REF_B2_S2", resState.shockScope, resState.cOk, resState.cFail);
-      const mBe = findMinBreakevenBps("MW_B4_S4", resState.shockScope, resState.cOk, resState.cFail);
+      const scan = scanScopeLead0to500(resState.shockScope, resState.cOk, resState.cFail);
+      const rBe = scan.rBreakevenBps !== null ? scan.rBreakevenBps : findMinBreakevenBps("REF_B2_S2", resState.shockScope, resState.cOk, resState.cFail);
+      const mBe = scan.mBreakevenBps !== null ? scan.mBreakevenBps : findMinBreakevenBps("MW_B4_S4", resState.shockScope, resState.cOk, resState.cFail);
       const deltaFee = mM.fee - rM.fee;
       const deltaCostOk = mM.costOk - rM.costOk;
       const deltaCostFail = mM.costFail - rM.costFail;
-      const deltaContribPerW = mM.contribPerWorld - rM.contribPerWorld;
+      const deltaContribInt = mM.contrib - rM.contrib;
+      const deltaContribPerW = deltaContribInt / mM.worlds;
       const deltaWelfarePerW = mM.welfarePerWorld - rM.welfarePerWorld;
 
       const scopeLabel =
         resState.shockScope === "FIVE_SHOCK_EQ"
           ? "五情景等权汇总（600 世界-情景）"
           : `${resState.shockScope} 单情景（120 独立种子）`;
+
+      const dynLeadBtn =
+        scan.sustainedStartBps !== null
+          ? `<button type="button" class="pill-btn" id="btn-dyn-lead" data-bps="${scan.sustainedStartBps}">${scan.sustainedStartBps} bps（${scan.sustainedStartBps}–500 连续领先）</button>`
+          : `<button type="button" class="pill-btn" id="btn-dyn-lead" disabled>0–500 bps 内 M 未反超</button>`;
+
+      const leadSummaryText =
+        scan.firstMgtRBps === null
+          ? `当前情景与成本下，扫描 0–500 bps 所有整数费率，M 的样本总贡献均未严格超过 R（R/M 保本费率：${rBe != null ? rBe : ">2000"} / ${mBe != null ? mBe : ">2000"} bps）。`
+          : scan.sustainedStartBps === scan.firstMgtRBps
+            ? `当前情景与成本下，R/M 保本费率分别为 ${rBe} / ${mBe} bps；M 自 ${scan.firstMgtRBps}–500 bps 连续高于 R（样本均值比较，非统计显著或最优费率）。`
+            : scan.sustainedStartBps !== null
+              ? `当前情景与成本下，R/M 保本费率分别为 ${rBe} / ${mBe} bps；M 于 ${scan.firstMgtRBps} bps 首次严格高于 R，之后存在回落，自 ${scan.sustainedStartBps}–500 bps 连续领先（样本均值比较，非统计显著或最优费率）。`
+              : `当前情景与成本下，M 于 ${scan.firstMgtRBps} bps 曾高于 R，但 500 bps 以内未形成连续领先区间。`;
+
+      const curStatusNote =
+        deltaContribInt > 0
+          ? `当前 ${resState.feeBps} bps 下 M 样本贡献高于 R（+${deltaContribPerW.toFixed(3)} 分/世界；仅代表冻结路径样本均值，不代表统计显著或真实盈利）`
+          : deltaContribInt === 0
+            ? `当前 ${resState.feeBps} bps 下 M 与 R 样本总贡献恰好相等（0 分差）`
+            : `当前 ${resState.feeBps} bps 下 M 样本贡献低于 R（${deltaContribPerW.toFixed(3)} 分/世界；见下方逐包会计分解：共同成交降价占 57.26%，仅 M 成交占 29.35%）`;
+
+      const lpAttr = biz.fee_stress_summary.lot_pair_attribution_100bps_10_15;
+      const bs10k = biz.fee_stress_summary.m_minus_r_bootstrap_10k;
+      const lpLabels = [
+        ["both_settled", "两边都成功（均价 ¥18.62 → ¥16.38）"],
+        ["m_only_settled", "仅 M 成功（2,118 包为 3h，均价 ¥9.19）"],
+        ["r_only_settled", "仅 R 成功"],
+        ["neither_settled", "两边均未成功（含失败尝试成本）"],
+      ];
+      const lpRowsHtml = lpLabels
+        .map(([k, lbl]) => {
+          const g = lpAttr.groups[k];
+          return `
+            <tr>
+              <td>${esc(lbl)}</td>
+              <td class="mono">${fmtInt(g.lot_count)}</td>
+              <td class="mono">${fmtInt(g.r_paid_fen)}</td>
+              <td class="mono">${fmtInt(g.m_paid_fen)}</td>
+              <td class="mono">${g.delta_welfare_fen >= 0 ? "+" : ""}${fmtInt(g.delta_welfare_fen)} (${g.share_of_total_delta_welfare_pct}%)</td>
+              <td class="mono" style="color:var(--vermilion);font-weight:700;">${g.delta_contrib_fen >= 0 ? "+" : ""}${fmtInt(g.delta_contrib_fen)} (${g.share_of_total_delta_contrib_pct}%)</td>
+            </tr>`;
+        })
+        .join("");
 
       bodyHtml = `
         <div class="card">
@@ -1297,8 +1315,8 @@
           </div>
           <div class="chart-meta">
             <strong>问题：</strong>全市场推广动态策略后总福利大幅跃升，平台就一定更赚钱吗？<br/>
-            <strong>单位：</strong>模拟分 / 世界（逐笔取整 <code>fee_i = actual_paid_fen * rate_bps // 10000</code>，由打包的无损价格频次表在浏览器实时精确复算，与 Python 逐分一致） ·
-            <strong>性质：</strong>v0.5 新增事后冻结成交路径的探索性会计压力测试（费率不反向改变历史成交，严禁据此推断最优费率或真实利润）。
+            <strong>单位：</strong>模拟分 / 世界（逐笔取整 <code>fee_i = actual_paid_fen * rate_bps // 10000</code>，对当前情景实时扫描 0–500 bps 每个整数点，先按合计整数比较、显示时再舍入） ·
+            <strong>性质：</strong>v0.5.1 冻结成交路径下的事后探索性会计分解（不含价格弹性，不宣称统计显著或真实最优费率）。
           </div>
 
           <div class="controls-grid">
@@ -1308,9 +1326,9 @@
               <div class="btn-group" style="margin-top:4px;">
                 <button type="button" class="pill-btn" data-bps="0">0%</button>
                 <button type="button" class="pill-btn" data-bps="100">1% (100)</button>
-                <button type="button" class="pill-btn" data-bps="301">3.01% 稳定反转</button>
-                <button type="button" class="pill-btn" data-bps="300">3%</button>
-                <button type="button" class="pill-btn" data-bps="500">5%</button>
+                <button type="button" class="pill-btn" data-bps="300">3% (300)</button>
+                ${dynLeadBtn}
+                <button type="button" class="pill-btn" data-bps="500">5% (500)</button>
               </div>
             </div>
             <div class="field">
@@ -1335,26 +1353,30 @@
             </div>
           </div>
 
+          <div class="alert alert-amber" id="biz-lead-summary" style="margin-top:4px;">
+            <strong>当前切片动态阈值（${esc(scopeLabel)}）：</strong>${esc(leadSummaryText)}
+          </div>
+
           <div class="kpi-strip" id="biz-kpi-strip">
             <div class="kpi-box">
               <div class="kpi-label">基准市场 R 每世界贡献（${esc(scopeLabel)}）</div>
               <div class="kpi-val mono" id="biz-r-contrib" style="color:${rM.contribPerWorld >= 0 ? "var(--teal)" : "var(--vermilion)"};">${rM.contribPerWorld >= 0 ? "+" : ""}${rM.contribPerWorld.toFixed(3)} 分</div>
-              <div class="kpi-sub">费 ¥${fenToYuan(rM.fee)} − 成本 ¥${fenToYuan(rM.cost)} · 盈亏平衡 ${rBe != null ? rBe + " bps" : ">2000 bps"}</div>
+              <div class="kpi-sub">费 ¥${fenToYuan(rM.fee)} − 成本 ¥${fenToYuan(rM.cost)} · 保本 ${rBe != null ? rBe + " bps" : ">2000 bps"}</div>
             </div>
             <div class="kpi-box">
               <div class="kpi-label">动态市场 M 每世界贡献</div>
               <div class="kpi-val mono" id="biz-m-contrib" style="color:${mM.contribPerWorld >= 0 ? "var(--teal)" : "var(--vermilion)"};">${mM.contribPerWorld >= 0 ? "+" : ""}${mM.contribPerWorld.toFixed(3)} 分</div>
-              <div class="kpi-sub">费 ¥${fenToYuan(mM.fee)} − 成本 ¥${fenToYuan(mM.cost)} · 盈亏平衡 ${mBe != null ? mBe + " bps" : ">2000 bps"}</div>
+              <div class="kpi-sub">费 ¥${fenToYuan(mM.fee)} − 成本 ¥${fenToYuan(mM.cost)} · 保本 ${mBe != null ? mBe + " bps" : ">2000 bps"}</div>
             </div>
             <div class="kpi-box">
               <div class="kpi-label">M − R 平台每世界贡献差</div>
-              <div class="kpi-val mono" id="biz-mr-diff" style="color:${deltaContribPerW >= 0 ? "var(--teal)" : "var(--vermilion)"};">${deltaContribPerW >= 0 ? "+" : ""}${deltaContribPerW.toFixed(3)} 分</div>
+              <div class="kpi-val mono" id="biz-mr-diff" style="color:${deltaContribInt >= 0 ? "var(--teal)" : "var(--vermilion)"};">${deltaContribPerW >= 0 ? "+" : ""}${deltaContribPerW.toFixed(3)} 分</div>
               <div class="kpi-sub">同期原始福利差 +${deltaWelfarePerW.toFixed(2)} 分/世界</div>
             </div>
             <div class="kpi-box">
               <div class="kpi-label">M − R 差额拆解（总分）</div>
               <div class="kpi-val mono" style="font-size:13px;">费 ${deltaFee >= 0 ? "+" : ""}${fmtInt(deltaFee)} | 成 -${fmtInt(deltaCostOk)} | 败 -${fmtInt(deltaCostFail)}</div>
-              <div class="kpi-sub">${deltaContribPerW < 0 ? "新增低价短包推高单笔处理成本快于收费增速" : "当前费率/成本假设下 M 贡献已反超 R"}</div>
+              <div class="kpi-sub" id="biz-cur-status">${esc(curStatusNote)}</div>
             </div>
           </div>
 
@@ -1406,8 +1428,39 @@
               </tbody>
             </table>
           </div>
+
+          <div style="margin-top:12px;">
+            <div style="font-weight:700;font-size:13px;margin-bottom:6px;">
+              逐包配对事后会计分解（100 bps，10/15 成本，600 世界合计 7,200 包，各组贡献差已含对应失败成本）
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>逐包配对分组</th><th>包数</th><th>R 实付(分)</th><th>M 实付(分)</th><th>原始福利差 M−R (占比)</th><th>平台贡献差 M−R (占比)</th></tr>
+                </thead>
+                <tbody>
+                  ${lpRowsHtml}
+                  <tr style="font-weight:700;background:var(--surface-alt);">
+                    <td>合计（五情景 600 世界）</td>
+                    <td class="mono">${fmtInt(lpAttr.total.lot_count)}</td>
+                    <td class="mono">8,270,102</td>
+                    <td class="mono">9,185,861</td>
+                    <td class="mono">+${fmtInt(lpAttr.total.delta_welfare_fen)}</td>
+                    <td class="mono" style="color:var(--vermilion);">${fmtInt(lpAttr.total.delta_contrib_fen)}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div style="font-size:12px;color:var(--text-sec);margin-top:6px;">
+              <strong>种子级 10,000 次配对 Bootstrap（120 独立种子，默认成本 10/15）：</strong>
+              100 bps：均值 <code>${bs10k["100"].mean.toFixed(3)}</code>，95% CI <code>[${bs10k["100"].ci95[0].toFixed(3)}, ${bs10k["100"].ci95[1].toFixed(3)}]</code>（胜/平/负 <code>${bs10k["100"].wtl.join("/")}</code>）；
+              300 bps：均值 <code>${bs10k["300"].mean.toFixed(3)}</code>，95% CI <code>[${bs10k["300"].ci95[0].toFixed(3)}, ${bs10k["300"].ci95[1].toFixed(3)}]</code>（<code>${bs10k["300"].wtl.join("/")}</code>）；
+              301 bps：均值 <code>+${bs10k["301"].mean.toFixed(3)}</code>，95% CI <code>[${bs10k["301"].ci95[0].toFixed(3)}, +${bs10k["301"].ci95[1].toFixed(3)}]</code>（<code>${bs10k["301"].wtl.join("/")}</code>，<strong>区间跨零，非统计显著反超</strong>）。
+            </div>
+          </div>
+
           <div style="font-size:11px;color:var(--text-muted);margin-top:6px;">
-            * N 为五情景等权基准参考值（4,836.75 分/世界）。固定成本另列：若单位贡献 ≤ 0，放量无法覆盖固定成本。600 个配对情景不是 600 个真实营业日。
+            * N 为五情景等权基准参考值（4,836.75 分/世界）。固定成本另列（100,000 分月固成下 R/M 需 2,391/7,909 世界或 17,727/86,253 笔成功成交）；单位贡献 ≤ 0 时放量无法覆盖固定成本。
           </div>
 
           <details>
@@ -1526,6 +1579,11 @@
     window.addEventListener("hashchange", () => {
       setMainTab((window.location.hash || "").replace(/^#/, "") || "workbench", false);
     });
+
+    window.__TOKENX_V05_API__ = {
+      computeExactFeeMetrics,
+      scanScopeLead0to500,
+    };
 
     renderWorkbench();
     renderCalculator();

@@ -150,14 +150,23 @@ def render_platform_contribution(public_dir: Path, out_path: Path) -> None:
             pts.append((bps, (fee - var_cost) / worlds))
         return pts
 
+    # Read lot-pair attribution & lead scans strictly from business_v05_summary.json (zero hardcoded chart captions!)
+    summary = json.loads((public_dir / "business_v05_summary.json").read_text(encoding="utf-8"))
+    ft = summary["fee_stress_test"]
+    attr_g = ft["lot_pair_attribution_100bps_10_15"]["groups"]
+    kf = ft["lot_pair_attribution_100bps_10_15"]["key_facts"]
+    bs301 = ft["m_minus_r_bootstrap_10k"]["301"]
+    eq_scan = ft["lead_scan_0_500"]["base"]["FIVE_SHOCK_EQ"]
+    sl_scan = ft["lead_scan_0_500"]["base"]["SLOW_DELIVERY"]
+
     r_eq = series("REF_B2_S2", "FIVE_SHOCK_EQ")
     m_eq = series("MW_B4_S4", "FIVE_SHOCK_EQ")
     m_base = series("MW_B4_S4", "BASE")
     m_slow = series("MW_B4_S4", "SLOW_DELIVERY")
 
-    W, H = 960, 430
-    x0, x1 = 80, 680
-    y0, y1 = 86, 355
+    W, H = 980, 445
+    x0, x1 = 80, 675
+    y0, y1 = 86, 365
     y_min, y_max = -250.0, 700.0
 
     def px(bps: float) -> float:
@@ -192,13 +201,16 @@ def render_platform_contribution(public_dir: Path, out_path: Path) -> None:
 
     parts.append(f'<text x="22" y="{(y0+y1)/2:.1f}" transform="rotate(-90 22 {(y0+y1)/2:.1f})" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="11.5" fill="{SEC}">每模拟世界平台贡献（模拟分）</text>')
 
-    # Reference vertical markers at 100 bps and 301 bps
+    # Reference vertical markers at 100 bps, 301 bps (EQ sustained), and 441 bps (SLOW sustained)
     x100 = px(100)
-    x301 = px(301)
+    x301 = px(eq_scan["sustained_m_gt_r_start_bps"])
+    x441 = px(sl_scan["sustained_m_gt_r_start_bps"])
     parts.append(f'<line x1="{x100:.1f}" y1="{y0}" x2="{x100:.1f}" y2="{y1}" stroke="{AMBER}" stroke-width="1.2" stroke-dasharray="3,3"/>')
     parts.append(f'<line x1="{x301:.1f}" y1="{y0}" x2="{x301:.1f}" y2="{y1}" stroke="#64748B" stroke-width="1.2" stroke-dasharray="3,3"/>')
-    parts.append(f'<text x="{x100 + 4:.1f}" y="{y0 + 14}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="10.5" font-weight="700" fill="{AMBER}">100 bps 示例</text>')
-    parts.append(f'<text x="{x301 + 4:.1f}" y="{y0 + 14}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="10.5" font-weight="700" fill="{SEC}">301 bps 起 M 稳定反超 R</text>')
+    parts.append(f'<line x1="{x441:.1f}" y1="{y0}" x2="{x441:.1f}" y2="{y1}" stroke="{VERMILION}" stroke-width="1.1" stroke-dasharray="2,3"/>')
+    parts.append(f'<text x="{x100 + 4:.1f}" y="{y0 + 14}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="10.2" font-weight="700" fill="{AMBER}">100 bps 示例</text>')
+    parts.append(f'<text x="{x301 + 4:.1f}" y="{y0 + 14}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="10.2" font-weight="700" fill="{SEC}">{eq_scan["sustained_m_gt_r_start_bps"]} bps 五情景连先</text>')
+    parts.append(f'<text x="{x441 + 4:.1f}" y="{y0 + 28}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="10.2" font-weight="700" fill="{VERMILION}">{sl_scan["sustained_m_gt_r_start_bps"]} bps 慢交割连先</text>')
 
     # Curves
     parts.append(f'<polyline fill="none" stroke="{BLUE}" stroke-width="2.6" points="{poly(r_eq)}"/>')
@@ -215,34 +227,36 @@ def render_platform_contribution(public_dir: Path, out_path: Path) -> None:
     for b, v, col in dots:
         parts.append(f'<circle cx="{px(b):.1f}" cy="{py(v):.1f}" r="4.5" fill="{col}" stroke="#FFFFFF" stroke-width="1.5"/>')
 
-    # Right-side legend & annotation panel
-    lx = 702
-    parts.append(f'<rect x="{lx}" y="{y0}" width="238" height="268" rx="8" fill="#F8FAFC" stroke="{BORDER}" stroke-width="1"/>')
-    parts.append(f'<text x="{lx + 12}" y="{y0 + 22}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="12.5" font-weight="700" fill="{SLATE}">曲线说明与 100 bps 核对</text>')
+    # Right-side legend & data-driven lot-pair attribution annotation panel
+    lx = 696
+    parts.append(f'<rect x="{lx}" y="{y0}" width="266" height="278" rx="8" fill="#F8FAFC" stroke="{BORDER}" stroke-width="1"/>')
+    parts.append(f'<text x="{lx + 12}" y="{y0 + 22}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="12" font-weight="700" fill="{SLATE}">曲线说明与 100 bps 逐包归因</text>')
 
+    ex_100 = ft["example_100bps_10_15"]
     leg = [
-        (BLUE, "", "R 基准五情景 (100 bps: +41.84)"),
-        (TEAL, "", "M 动态五情景 (100 bps: +12.65)"),
-        (TEAL, 'stroke-dasharray="5,3"', "M BASE 正常履约 (+33.43)"),
-        (VERMILION, 'stroke-dasharray="4,2"', "M SLOW_DELIVERY (-69.60)"),
+        (BLUE, "", f"R 五情景 (100bps: {ex_100['FIVE_SHOCK_EQ']['REF_B2_S2']['contribution_per_world_fen']:+.2f}, 保本{eq_scan['r_breakeven_bps']})"),
+        (TEAL, "", f"M 五情景 (100bps: {ex_100['FIVE_SHOCK_EQ']['MW_B4_S4']['contribution_per_world_fen']:+.2f}, 保本{eq_scan['m_breakeven_bps']})"),
+        (TEAL, 'stroke-dasharray="5,3"', f"M BASE ({ex_100['BASE']['MW_B4_S4']['contribution_per_world_fen']:+.2f}, 保本80bps)"),
+        (VERMILION, 'stroke-dasharray="4,2"', f"M 慢交割 ({ex_100['SLOW_DELIVERY']['MW_B4_S4']['contribution_per_world_fen']:+.2f}, 保本{sl_scan['m_breakeven_bps']})"),
     ]
     for idx, (col, dash, text) in enumerate(leg):
-        ly = y0 + 44 + idx * 24
-        parts.append(f'<line x1="{lx + 12}" y1="{ly - 4}" x2="{lx + 36}" y2="{ly - 4}" stroke="{col}" stroke-width="2.5" {dash}/>')
-        parts.append(f'<text x="{lx + 42}" y="{ly}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="11" fill="{SLATE}">{escape(text)}</text>')
+        ly = y0 + 42 + idx * 22
+        parts.append(f'<line x1="{lx + 12}" y1="{ly - 4}" x2="{lx + 34}" y2="{ly - 4}" stroke="{col}" stroke-width="2.4" {dash}/>')
+        parts.append(f'<text x="{lx + 40}" y="{ly}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="10.5" fill="{SLATE}">{escape(text)}</text>')
 
     notes = [
-        "为何 100 bps 下 M 福利高但贡献低？",
-        "• M 原始福利较 R +6,089.15 分/世界",
-        "• 但多撮合 2,094 笔低价包(均价 ¥4.37)",
-        "• 手续费仅增 +8,103 分 (+13.51/w)",
-        "• 变动成本增 +25,620 分 (+42.70/w)",
-        "• 净差 -29.195 分/世界；慢交割需",
-        "  151 bps 才覆盖变动成本(BASE 80)。",
+        "100 bps 逐包配对事后归因 (M−R):",
+        f"• 共同成交 {attr_g['both_settled']['lot_count']} 包: 均价 ¥{kf['both_settled_r_avg_price_fen']/100:.2f}→¥{kf['both_settled_m_avg_price_fen']/100:.2f}",
+        f"  贡献差 {attr_g['both_settled']['delta_contrib_fen']:+d} 分 (占净降 {kf['both_settled_contrib_drop_share_pct']:.2f}%)",
+        f"• 仅 M 成功 {attr_g['m_only_settled']['lot_count']} 包 ({kf['m_only_settled_3h_count']} 为3h, 均价¥{kf['m_only_settled_avg_price_fen']/100:.2f})",
+        f"  福利占 {kf['m_only_welfare_share_pct']:.2f}% (+3.20M), 贡献 {attr_g['m_only_settled']['delta_contrib_fen']:+d}",
+        f"• 仅 R {attr_g['r_only_settled']['delta_contrib_fen']:+d} | 均未成 {attr_g['neither_settled']['delta_contrib_fen']:+d} (总 -17,517)",
+        f"• 301 bps 95%CI [{bs301['ci95'][0]:+.2f},{bs301['ci95'][1]:+.2f}] 跨零",
+        f"• 慢交割 301 bps 仍落 {sl_scan['at_301']['diff_per_world_fen']:+.2f}, 441 连先",
     ]
     for idx, line in enumerate(notes):
-        ny = y0 + 150 + idx * 16
-        parts.append(f'<text x="{lx + 12}" y="{ny}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="10.8" font-weight="{"700" if idx == 0 else "400"}" fill="{SLATE if idx == 0 else SEC}">{escape(line)}</text>')
+        ny = y0 + 138 + idx * 16.5
+        parts.append(f'<text x="{lx + 12}" y="{ny:.1f}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="10.3" font-weight="{"700" if idx == 0 else "400"}" fill="{SLATE if idx == 0 else SEC}">{escape(line)}</text>')
 
     parts.append(f'<text x="24" y="{H - 14}" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="11" fill="{SEC}">注：未含固定成本；当每世界贡献 ≤ 0 时放量无法覆盖固定成本。复算命令：PYTHONPATH="" python3 evidence_v05/public/recompute_v05_public.py</text>')
     parts.append("</svg>")

@@ -128,6 +128,16 @@ class TokenXv05IntegrityTests(unittest.TestCase):
             with self.assertRaises(survey_mod.SurveyValidationError):
                 survey_mod.analyze_survey([mixed], allow_synthetic=True)
 
+    def test_v051_calculator_unit_tests(self) -> None:
+        res = subprocess.run(
+            ["node", str(REPO_ROOT / "tests" / "c2c" / "test_v051_calculator.mjs")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("All 9 v0.5.1 calculator tests passed!", res.stdout)
+
     def test_verify_v05_tamper_suite(self) -> None:
         res = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "verify_v05.py")],
@@ -138,7 +148,7 @@ class TokenXv05IntegrityTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         payload = json.loads(res.stdout)
         self.assertTrue(payload["ok"])
-        self.assertEqual(len(payload["negative_tamper_tests_passed"]), 5)
+        self.assertEqual(len(payload["negative_tamper_tests_passed"]), 9)
         self.assertGreaterEqual(payload["boundary_cases_reexecuted"], 14)
 
 

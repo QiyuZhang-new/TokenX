@@ -1,10 +1,10 @@
 {
   "schema_version": "v0.5-business-public-1",
-  "generated_at_utc": "2027-01-01T14:22:07Z",
+  "generated_at_utc": "2027-01-01T15:38:00Z",
   "engine_version_reused": "0.4.2",
   "code_fingerprint_verified": "195ab597021339a3887101c4104610534de84449db433a8e62e407f998d9172c",
   "git_baseline_info": {
-    "head": "bfae2ef8b537a3dca5b2cc83c0d1839dc5d71ee1",
+    "head": "a8ba0139fa6716fd502fb89d590a5af8e82cfbfa",
     "branch": "main"
   },
   "source_audit": {
@@ -16,7 +16,7 @@
     "freeze_utc": "2027-01-01T11:56:59Z"
   },
   "runtime_measurement": {
-    "local_analysis_elapsed_s": 5.475,
+    "local_analysis_elapsed_s": 7.566,
     "runtime_external_llm_calls": 0,
     "cost_disclaimer": "运行期确定性计算调用 0 次外部大模型 API，但这绝不等于零成本（仍存在服务器、监控、对账与失败处理成本），严禁除以零宣称无限 ROI；开发期使用 AI 助手的 token 成本与运行期确定性工具成本严格分列。"
   },
@@ -397,13 +397,13 @@
             "monthly_lean": {
               "fixed_fen": 100000,
               "worlds_needed": 2391,
-              "settled_trades_needed": 17728,
+              "settled_trades_needed": 17727,
               "feasible": true
             },
             "monthly_ops": {
               "fixed_fen": 1000000,
               "worlds_needed": 23901,
-              "settled_trades_needed": 177274,
+              "settled_trades_needed": 177263,
               "feasible": true
             }
           }
@@ -439,13 +439,13 @@
             "monthly_lean": {
               "fixed_fen": 100000,
               "worlds_needed": 7909,
-              "settled_trades_needed": 86282,
+              "settled_trades_needed": 86253,
               "feasible": true
             },
             "monthly_ops": {
               "fixed_fen": 1000000,
               "worlds_needed": 79083,
-              "settled_trades_needed": 862813,
+              "settled_trades_needed": 862529,
               "feasible": true
             }
           }
@@ -489,7 +489,7 @@
             "monthly_ops": {
               "fixed_fen": 1000000,
               "worlds_needed": 17635,
-              "settled_trades_needed": 134319,
+              "settled_trades_needed": 134314,
               "feasible": true
             }
           }
@@ -531,7 +531,7 @@
             "monthly_ops": {
               "fixed_fen": 1000000,
               "worlds_needed": 29918,
-              "settled_trades_needed": 334337,
+              "settled_trades_needed": 334331,
               "feasible": true
             }
           }
@@ -575,7 +575,7 @@
             "monthly_ops": {
               "fixed_fen": 1000000,
               "worlds_needed": 17635,
-              "settled_trades_needed": 134319,
+              "settled_trades_needed": 134314,
               "feasible": true
             }
           }
@@ -611,13 +611,13 @@
             "monthly_lean": {
               "fixed_fen": 100000,
               "worlds_needed": 2940,
-              "settled_trades_needed": 32895,
+              "settled_trades_needed": 32893,
               "feasible": true
             },
             "monthly_ops": {
               "fixed_fen": 1000000,
               "worlds_needed": 29391,
-              "settled_trades_needed": 328948,
+              "settled_trades_needed": 328925,
               "feasible": true
             }
           }
@@ -661,7 +661,7 @@
             "monthly_ops": {
               "fixed_fen": 1000000,
               "worlds_needed": 17635,
-              "settled_trades_needed": 134319,
+              "settled_trades_needed": 134314,
               "feasible": true
             }
           }
@@ -747,7 +747,7 @@
             "monthly_ops": {
               "fixed_fen": 1000000,
               "worlds_needed": 17575,
-              "settled_trades_needed": 133869,
+              "settled_trades_needed": 133861,
               "feasible": true
             }
           }
@@ -783,13 +783,13 @@
             "monthly_lean": {
               "fixed_fen": 100000,
               "worlds_needed": 3138,
-              "settled_trades_needed": 35162,
+              "settled_trades_needed": 35164,
               "feasible": true
             },
             "monthly_ops": {
               "fixed_fen": 1000000,
               "worlds_needed": 31373,
-              "settled_trades_needed": 351618,
+              "settled_trades_needed": 351634,
               "feasible": true
             }
           }
@@ -894,10 +894,665 @@
       "delta_contrib_per_world_fen": -29.195,
       "r_avg_settled_price_fen": 1858.45,
       "m_avg_settled_price_fen": 1403.71,
-      "incremental_settled_trades": 2094,
-      "incremental_avg_price_fen": 437.33,
-      "min_bps_where_M_ge_R_at_base_cost": 281,
-      "reversal_threshold_note": "固定 c_ok=10, c_fail=15 时，需将费率提高至至少 281 bps 以上或大幅压低单笔处理成本，M 相对 R 的五情景均摊贡献才由负转正；具体见成本敏感性表。"
+      "net_settled_trades_delta": 2094,
+      "net_gmv_delta_per_net_trade_delta_fen": 437.33,
+      "m_only_settled_avg_price_fen": 918.98,
+      "both_settled_r_avg_price_fen": 1861.69,
+      "both_settled_m_avg_price_fen": 1637.62,
+      "first_m_gt_r_bps_base_eq": 281,
+      "sustained_m_gt_r_start_bps_base_eq": 301,
+      "reversal_threshold_note": "在基准教学成本（c_ok=10, c_fail=15）与五情景等权下，M 于 281 bps 首次严格高于 R，300 bps 微回落，自 301–500 bps 连续领先（但 301 bps 种子级 95% 区间跨零）；慢交割（SLOW_DELIVERY）下 301 bps 时 M 仍落后 R 21.258 分/世界，需至 427 bps 首次领先、441–500 bps 连续领先。以上均为冻结成交路径下的事后会计分解，不含真实价格弹性，不能视作统计显著或最优费率。"
+    },
+    "lot_pair_attribution_100bps_10_15": {
+      "nature": "基于 (shock_name, master_seed, lot_id) 逐包配对的事后会计分解（100 bps, c_ok=10, c_fail=15，600 世界合计），各组贡献差已含该组失败成本；不宣称各分组为独立因果效应。",
+      "groups": {
+        "both_settled": {
+          "lot_count": 4414,
+          "r_paid_fen": 8217502,
+          "m_paid_fen": 7228434,
+          "delta_welfare_fen": 461077,
+          "delta_contrib_fen": -10031,
+          "m_entry_3h_count": 0,
+          "r_avg_paid_fen": 1861.69,
+          "m_avg_paid_fen": 1637.62,
+          "share_of_total_delta_welfare_pct": 12.62,
+          "share_of_total_delta_contrib_pct": 57.26
+        },
+        "m_only_settled": {
+          "lot_count": 2130,
+          "r_paid_fen": 0,
+          "m_paid_fen": 1957427,
+          "delta_welfare_fen": 3198452,
+          "delta_contrib_fen": -5142,
+          "m_entry_3h_count": 2118,
+          "r_avg_paid_fen": 0.0,
+          "m_avg_paid_fen": 918.98,
+          "share_of_total_delta_welfare_pct": 87.55,
+          "share_of_total_delta_contrib_pct": 29.35
+        },
+        "r_only_settled": {
+          "lot_count": 36,
+          "r_paid_fen": 52600,
+          "m_paid_fen": 0,
+          "delta_welfare_fen": -60739,
+          "delta_contrib_fen": -154,
+          "m_entry_3h_count": 0,
+          "r_avg_paid_fen": 1461.11,
+          "m_avg_paid_fen": 0.0,
+          "share_of_total_delta_welfare_pct": -1.66,
+          "share_of_total_delta_contrib_pct": 0.88
+        },
+        "neither_settled": {
+          "lot_count": 620,
+          "r_paid_fen": 0,
+          "m_paid_fen": 0,
+          "delta_welfare_fen": 54700,
+          "delta_contrib_fen": -2190,
+          "m_entry_3h_count": 0,
+          "r_avg_paid_fen": 0.0,
+          "m_avg_paid_fen": 0.0,
+          "share_of_total_delta_welfare_pct": 1.5,
+          "share_of_total_delta_contrib_pct": 12.5
+        }
+      },
+      "total": {
+        "lot_count": 7200,
+        "delta_welfare_fen": 3653490,
+        "delta_contrib_fen": -17517
+      },
+      "key_facts": {
+        "m_only_settled_avg_price_fen": 918.98,
+        "m_only_settled_3h_count": 2118,
+        "m_only_welfare_share_pct": 87.55,
+        "both_settled_r_avg_price_fen": 1861.69,
+        "both_settled_m_avg_price_fen": 1637.62,
+        "both_settled_contrib_drop_share_pct": 57.26
+      }
+    },
+    "m_minus_r_bootstrap_10k": {
+      "100": {
+        "n": 120,
+        "mean": -29.195,
+        "ci95": [
+          -31.115,
+          -27.25
+        ],
+        "ci99": [
+          -31.718,
+          -26.61
+        ],
+        "ci95_crosses_zero": false,
+        "wtl": [
+          0,
+          0,
+          120
+        ]
+      },
+      "300": {
+        "n": 120,
+        "mean": -0.845,
+        "ci95": [
+          -8.912,
+          7.42
+        ],
+        "ci99": [
+          -11.542,
+          9.442
+        ],
+        "ci95_crosses_zero": true,
+        "wtl": [
+          57,
+          0,
+          63
+        ]
+      },
+      "301": {
+        "n": 120,
+        "mean": 0.652,
+        "ci95": [
+          -7.452,
+          8.907
+        ],
+        "ci99": [
+          -9.982,
+          10.895
+        ],
+        "ci95_crosses_zero": true,
+        "wtl": [
+          58,
+          0,
+          62
+        ]
+      }
+    },
+    "lead_scan_0_500": {
+      "base": {
+        "FIVE_SHOCK_EQ": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 71,
+          "m_breakeven_bps": 92,
+          "first_m_gt_r_bps": 281,
+          "sustained_m_gt_r_start_bps": 301,
+          "sustained_m_gt_r_range_bps": [
+            301,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 191682,
+            "m_contrib_fen": 192073,
+            "diff_contrib_fen": 391,
+            "r_per_world_fen": 319.47,
+            "m_per_world_fen": 320.122,
+            "diff_per_world_fen": 0.652
+          }
+        },
+        "BASE": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 62,
+          "m_breakeven_bps": 80,
+          "first_m_gt_r_bps": 241,
+          "sustained_m_gt_r_start_bps": 257,
+          "sustained_m_gt_r_range_bps": [
+            257,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 41001,
+            "m_contrib_fen": 41808,
+            "diff_contrib_fen": 807,
+            "r_per_world_fen": 341.675,
+            "m_per_world_fen": 348.4,
+            "diff_per_world_fen": 6.725
+          }
+        },
+        "DEADLINE_RUSH": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 62,
+          "m_breakeven_bps": 79,
+          "first_m_gt_r_bps": 234,
+          "sustained_m_gt_r_start_bps": 250,
+          "sustained_m_gt_r_range_bps": [
+            250,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 41001,
+            "m_contrib_fen": 42069,
+            "diff_contrib_fen": 1068,
+            "r_per_world_fen": 341.675,
+            "m_per_world_fen": 350.575,
+            "diff_per_world_fen": 8.9
+          }
+        },
+        "SELLER_RETURN": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 62,
+          "m_breakeven_bps": 80,
+          "first_m_gt_r_bps": 241,
+          "sustained_m_gt_r_start_bps": 257,
+          "sustained_m_gt_r_range_bps": [
+            257,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 41001,
+            "m_contrib_fen": 41815,
+            "diff_contrib_fen": 814,
+            "r_per_world_fen": 341.675,
+            "m_per_world_fen": 348.458,
+            "diff_per_world_fen": 6.783
+          }
+        },
+        "HEAVY_USE": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 62,
+          "m_breakeven_bps": 80,
+          "first_m_gt_r_bps": 270,
+          "sustained_m_gt_r_start_bps": 286,
+          "sustained_m_gt_r_range_bps": [
+            286,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 41078,
+            "m_contrib_fen": 41331,
+            "diff_contrib_fen": 253,
+            "r_per_world_fen": 342.317,
+            "m_per_world_fen": 344.425,
+            "diff_per_world_fen": 2.108
+          }
+        },
+        "SLOW_DELIVERY": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 116,
+          "m_breakeven_bps": 151,
+          "first_m_gt_r_bps": 427,
+          "sustained_m_gt_r_start_bps": 441,
+          "sustained_m_gt_r_range_bps": [
+            441,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 27601,
+            "m_contrib_fen": 25050,
+            "diff_contrib_fen": -2551,
+            "r_per_world_fen": 230.008,
+            "m_per_world_fen": 208.75,
+            "diff_per_world_fen": -21.258
+          }
+        }
+      },
+      "zero": {
+        "FIVE_SHOCK_EQ": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 0,
+          "m_breakeven_bps": 0,
+          "first_m_gt_r_bps": 10,
+          "sustained_m_gt_r_start_bps": 14,
+          "sustained_m_gt_r_range_bps": [
+            14,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 247372,
+            "m_contrib_fen": 273383,
+            "diff_contrib_fen": 26011,
+            "r_per_world_fen": 412.287,
+            "m_per_world_fen": 455.638,
+            "diff_per_world_fen": 43.352
+          }
+        },
+        "BASE": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 0,
+          "m_breakeven_bps": 0,
+          "first_m_gt_r_bps": 10,
+          "sustained_m_gt_r_start_bps": 14,
+          "sustained_m_gt_r_range_bps": [
+            14,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 50786,
+            "m_contrib_fen": 56013,
+            "diff_contrib_fen": 5227,
+            "r_per_world_fen": 423.217,
+            "m_per_world_fen": 466.775,
+            "diff_per_world_fen": 43.558
+          }
+        },
+        "DEADLINE_RUSH": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 0,
+          "m_breakeven_bps": 0,
+          "first_m_gt_r_bps": 9,
+          "sustained_m_gt_r_start_bps": 14,
+          "sustained_m_gt_r_range_bps": [
+            14,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 50786,
+            "m_contrib_fen": 56294,
+            "diff_contrib_fen": 5508,
+            "r_per_world_fen": 423.217,
+            "m_per_world_fen": 469.117,
+            "diff_per_world_fen": 45.9
+          }
+        },
+        "SELLER_RETURN": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 0,
+          "m_breakeven_bps": 0,
+          "first_m_gt_r_bps": 10,
+          "sustained_m_gt_r_start_bps": 14,
+          "sustained_m_gt_r_range_bps": [
+            14,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 50786,
+            "m_contrib_fen": 56010,
+            "diff_contrib_fen": 5224,
+            "r_per_world_fen": 423.217,
+            "m_per_world_fen": 466.75,
+            "diff_per_world_fen": 43.533
+          }
+        },
+        "HEAVY_USE": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 0,
+          "m_breakeven_bps": 0,
+          "first_m_gt_r_bps": 10,
+          "sustained_m_gt_r_start_bps": 20,
+          "sustained_m_gt_r_range_bps": [
+            20,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 50863,
+            "m_contrib_fen": 55576,
+            "diff_contrib_fen": 4713,
+            "r_per_world_fen": 423.858,
+            "m_per_world_fen": 463.133,
+            "diff_per_world_fen": 39.275
+          }
+        },
+        "SLOW_DELIVERY": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 0,
+          "m_breakeven_bps": 0,
+          "first_m_gt_r_bps": 9,
+          "sustained_m_gt_r_start_bps": 14,
+          "sustained_m_gt_r_range_bps": [
+            14,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 44151,
+            "m_contrib_fen": 49490,
+            "diff_contrib_fen": 5339,
+            "r_per_world_fen": 367.925,
+            "m_per_world_fen": 412.417,
+            "diff_per_world_fen": 44.492
+          }
+        }
+      },
+      "low": {
+        "FIVE_SHOCK_EQ": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 37,
+          "m_breakeven_bps": 49,
+          "first_m_gt_r_bps": 144,
+          "sustained_m_gt_r_start_bps": 160,
+          "sustained_m_gt_r_range_bps": [
+            160,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 219154,
+            "m_contrib_fen": 232199,
+            "diff_contrib_fen": 13045,
+            "r_per_world_fen": 365.257,
+            "m_per_world_fen": 386.998,
+            "diff_per_world_fen": 21.742
+          }
+        },
+        "BASE": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 33,
+          "m_breakeven_bps": 42,
+          "first_m_gt_r_bps": 129,
+          "sustained_m_gt_r_start_bps": 142,
+          "sustained_m_gt_r_range_bps": [
+            142,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 45872,
+            "m_contrib_fen": 48884,
+            "diff_contrib_fen": 3012,
+            "r_per_world_fen": 382.267,
+            "m_per_world_fen": 407.367,
+            "diff_per_world_fen": 25.1
+          }
+        },
+        "DEADLINE_RUSH": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 33,
+          "m_breakeven_bps": 42,
+          "first_m_gt_r_bps": 122,
+          "sustained_m_gt_r_start_bps": 138,
+          "sustained_m_gt_r_range_bps": [
+            138,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 45872,
+            "m_contrib_fen": 49155,
+            "diff_contrib_fen": 3283,
+            "r_per_world_fen": 382.267,
+            "m_per_world_fen": 409.625,
+            "diff_per_world_fen": 27.358
+          }
+        },
+        "SELLER_RETURN": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 33,
+          "m_breakeven_bps": 42,
+          "first_m_gt_r_bps": 129,
+          "sustained_m_gt_r_start_bps": 142,
+          "sustained_m_gt_r_range_bps": [
+            142,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 45872,
+            "m_contrib_fen": 48886,
+            "diff_contrib_fen": 3014,
+            "r_per_world_fen": 382.267,
+            "m_per_world_fen": 407.383,
+            "diff_per_world_fen": 25.117
+          }
+        },
+        "HEAVY_USE": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 33,
+          "m_breakeven_bps": 42,
+          "first_m_gt_r_bps": 135,
+          "sustained_m_gt_r_start_bps": 160,
+          "sustained_m_gt_r_range_bps": [
+            160,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 45949,
+            "m_contrib_fen": 48427,
+            "diff_contrib_fen": 2478,
+            "r_per_world_fen": 382.908,
+            "m_per_world_fen": 403.558,
+            "diff_per_world_fen": 20.65
+          }
+        },
+        "SLOW_DELIVERY": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 62,
+          "m_breakeven_bps": 80,
+          "first_m_gt_r_bps": 223,
+          "sustained_m_gt_r_start_bps": 239,
+          "sustained_m_gt_r_range_bps": [
+            239,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 35589,
+            "m_contrib_fen": 36847,
+            "diff_contrib_fen": 1258,
+            "r_per_world_fen": 296.575,
+            "m_per_world_fen": 307.058,
+            "diff_per_world_fen": 10.483
+          }
+        }
+      },
+      "high": {
+        "FIVE_SHOCK_EQ": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 137,
+          "m_breakeven_bps": 181,
+          "first_m_gt_r_bps": null,
+          "sustained_m_gt_r_start_bps": null,
+          "sustained_m_gt_r_range_bps": null,
+          "at_301": {
+            "r_contrib_fen": 135992,
+            "m_contrib_fen": 110763,
+            "diff_contrib_fen": -25229,
+            "r_per_world_fen": 226.653,
+            "m_per_world_fen": 184.605,
+            "diff_per_world_fen": -42.048
+          }
+        },
+        "BASE": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 119,
+          "m_breakeven_bps": 155,
+          "first_m_gt_r_bps": 488,
+          "sustained_m_gt_r_start_bps": 497,
+          "sustained_m_gt_r_range_bps": [
+            497,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 31216,
+            "m_contrib_fen": 27603,
+            "diff_contrib_fen": -3613,
+            "r_per_world_fen": 260.133,
+            "m_per_world_fen": 230.025,
+            "diff_per_world_fen": -30.108
+          }
+        },
+        "DEADLINE_RUSH": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 119,
+          "m_breakeven_bps": 155,
+          "first_m_gt_r_bps": 470,
+          "sustained_m_gt_r_start_bps": 475,
+          "sustained_m_gt_r_range_bps": [
+            475,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 31216,
+            "m_contrib_fen": 27844,
+            "diff_contrib_fen": -3372,
+            "r_per_world_fen": 260.133,
+            "m_per_world_fen": 232.033,
+            "diff_per_world_fen": -28.1
+          }
+        },
+        "SELLER_RETURN": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 119,
+          "m_breakeven_bps": 155,
+          "first_m_gt_r_bps": 488,
+          "sustained_m_gt_r_start_bps": 497,
+          "sustained_m_gt_r_range_bps": [
+            497,
+            500
+          ],
+          "at_301": {
+            "r_contrib_fen": 31216,
+            "m_contrib_fen": 27620,
+            "diff_contrib_fen": -3596,
+            "r_per_world_fen": 260.133,
+            "m_per_world_fen": 230.167,
+            "diff_per_world_fen": -29.967
+          }
+        },
+        "HEAVY_USE": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 119,
+          "m_breakeven_bps": 157,
+          "first_m_gt_r_bps": null,
+          "sustained_m_gt_r_start_bps": null,
+          "sustained_m_gt_r_range_bps": null,
+          "at_301": {
+            "r_contrib_fen": 31293,
+            "m_contrib_fen": 27086,
+            "diff_contrib_fen": -4207,
+            "r_per_world_fen": 260.775,
+            "m_per_world_fen": 225.717,
+            "diff_per_world_fen": -35.058
+          }
+        },
+        "SLOW_DELIVERY": {
+          "scan_range_bps": [
+            0,
+            500
+          ],
+          "r_breakeven_bps": 228,
+          "m_breakeven_bps": 298,
+          "first_m_gt_r_bps": null,
+          "sustained_m_gt_r_start_bps": null,
+          "sustained_m_gt_r_range_bps": null,
+          "at_301": {
+            "r_contrib_fen": 11051,
+            "m_contrib_fen": 610,
+            "diff_contrib_fen": -10441,
+            "r_per_world_fen": 92.092,
+            "m_per_world_fen": 5.083,
+            "diff_per_world_fen": -87.008
+          }
+        }
+      }
     },
     "min_breakeven_bps": {
       "base": {
@@ -1128,13 +1783,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 6782,
-                  "settled_trades_needed": 50302,
+                  "settled_trades_needed": 50294,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
-                  "worlds_needed": 67811,
-                  "settled_trades_needed": 503019,
+                  "worlds_needed": 67812,
+                  "settled_trades_needed": 502939,
                   "feasible": true
                 }
               }
@@ -1170,13 +1825,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 2391,
-                  "settled_trades_needed": 17728,
+                  "settled_trades_needed": 17727,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 23901,
-                  "settled_trades_needed": 177274,
+                  "settled_trades_needed": 177263,
                   "feasible": true
                 }
               }
@@ -1218,7 +1873,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 9087,
-                  "settled_trades_needed": 67395,
+                  "settled_trades_needed": 67393,
                   "feasible": true
                 }
               }
@@ -1514,13 +2169,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 7909,
-                  "settled_trades_needed": 86282,
+                  "settled_trades_needed": 86253,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 79083,
-                  "settled_trades_needed": 862813,
+                  "settled_trades_needed": 862529,
                   "feasible": true
                 }
               }
@@ -1562,7 +2217,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 11045,
-                  "settled_trades_needed": 120453,
+                  "settled_trades_needed": 120456,
                   "feasible": true
                 }
               }
@@ -1604,7 +2259,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 6028,
-                  "settled_trades_needed": 65738,
+                  "settled_trades_needed": 65737,
                   "feasible": true
                 }
               }
@@ -1816,13 +2471,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 3466,
-                  "settled_trades_needed": 26393,
+                  "settled_trades_needed": 26394,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 34653,
-                  "settled_trades_needed": 263922,
+                  "settled_trades_needed": 263934,
                   "feasible": true
                 }
               }
@@ -1864,7 +2519,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 17635,
-                  "settled_trades_needed": 134319,
+                  "settled_trades_needed": 134314,
                   "feasible": true
                 }
               }
@@ -2157,14 +2812,14 @@
               "fixed_cost_coverage": {
                 "monthly_lean": {
                   "fixed_fen": 100000,
-                  "worlds_needed": 61237,
-                  "settled_trades_needed": 684932,
+                  "worlds_needed": 61225,
+                  "settled_trades_needed": 684184,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
-                  "worlds_needed": 612370,
-                  "settled_trades_needed": 6849316,
+                  "worlds_needed": 612245,
+                  "settled_trades_needed": 6841837,
                   "feasible": true
                 }
               }
@@ -2206,7 +2861,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 29918,
-                  "settled_trades_needed": 334337,
+                  "settled_trades_needed": 334331,
                   "feasible": true
                 }
               }
@@ -2242,13 +2897,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 884,
-                  "settled_trades_needed": 9869,
+                  "settled_trades_needed": 9870,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 8832,
-                  "settled_trades_needed": 98688,
+                  "settled_trades_needed": 98691,
                   "feasible": true
                 }
               }
@@ -2290,7 +2945,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 5250,
-                  "settled_trades_needed": 58669,
+                  "settled_trades_needed": 58667,
                   "feasible": true
                 }
               }
@@ -2502,13 +3157,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 3466,
-                  "settled_trades_needed": 26393,
+                  "settled_trades_needed": 26394,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 34653,
-                  "settled_trades_needed": 263922,
+                  "settled_trades_needed": 263934,
                   "feasible": true
                 }
               }
@@ -2550,7 +3205,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 17635,
-                  "settled_trades_needed": 134319,
+                  "settled_trades_needed": 134314,
                   "feasible": true
                 }
               }
@@ -2844,13 +3499,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 48193,
-                  "settled_trades_needed": 540541,
+                  "settled_trades_needed": 539358,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 481928,
-                  "settled_trades_needed": 5405406,
+                  "settled_trades_needed": 5393575,
                   "feasible": true
                 }
               }
@@ -2886,13 +3541,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 2940,
-                  "settled_trades_needed": 32895,
+                  "settled_trades_needed": 32893,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 29391,
-                  "settled_trades_needed": 328948,
+                  "settled_trades_needed": 328925,
                   "feasible": true
                 }
               }
@@ -2934,7 +3589,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 8753,
-                  "settled_trades_needed": 97953,
+                  "settled_trades_needed": 97951,
                   "feasible": true
                 }
               }
@@ -2976,7 +3631,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 5214,
-                  "settled_trades_needed": 58347,
+                  "settled_trades_needed": 58346,
                   "feasible": true
                 }
               }
@@ -3188,13 +3843,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 3466,
-                  "settled_trades_needed": 26393,
+                  "settled_trades_needed": 26394,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 34653,
-                  "settled_trades_needed": 263922,
+                  "settled_trades_needed": 263934,
                   "feasible": true
                 }
               }
@@ -3236,7 +3891,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 17635,
-                  "settled_trades_needed": 134319,
+                  "settled_trades_needed": 134314,
                   "feasible": true
                 }
               }
@@ -3529,14 +4184,14 @@
               "fixed_cost_coverage": {
                 "monthly_lean": {
                   "fixed_fen": 100000,
-                  "worlds_needed": 58549,
-                  "settled_trades_needed": 653595,
+                  "worlds_needed": 58537,
+                  "settled_trades_needed": 653659,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
-                  "worlds_needed": 585481,
-                  "settled_trades_needed": 6535948,
+                  "worlds_needed": 585366,
+                  "settled_trades_needed": 6536586,
                   "feasible": true
                 }
               }
@@ -3879,8 +4534,8 @@
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
-                  "worlds_needed": 34433,
-                  "settled_trades_needed": 262261,
+                  "worlds_needed": 34434,
+                  "settled_trades_needed": 262267,
                   "feasible": true
                 }
               }
@@ -3922,7 +4577,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 17575,
-                  "settled_trades_needed": 133869,
+                  "settled_trades_needed": 133861,
                   "feasible": true
                 }
               }
@@ -3964,7 +4619,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 7873,
-                  "settled_trades_needed": 59967,
+                  "settled_trades_needed": 59966,
                   "feasible": true
                 }
               }
@@ -4216,13 +4871,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 333334,
-                  "settled_trades_needed": 3703704,
+                  "settled_trades_needed": 3736112,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3333334,
-                  "settled_trades_needed": 37037038,
+                  "settled_trades_needed": 37361112,
                   "feasible": true
                 }
               }
@@ -4258,13 +4913,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 3138,
-                  "settled_trades_needed": 35162,
+                  "settled_trades_needed": 35164,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 31373,
-                  "settled_trades_needed": 351618,
+                  "settled_trades_needed": 351634,
                   "feasible": true
                 }
               }
@@ -4300,13 +4955,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 901,
-                  "settled_trades_needed": 10093,
+                  "settled_trades_needed": 10094,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 9005,
-                  "settled_trades_needed": 100929,
+                  "settled_trades_needed": 100931,
                   "feasible": true
                 }
               }
@@ -4348,7 +5003,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 5328,
-                  "settled_trades_needed": 59713,
+                  "settled_trades_needed": 59712,
                   "feasible": true
                 }
               }
@@ -4654,7 +5309,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 23220,
-                  "settled_trades_needed": 153634,
+                  "settled_trades_needed": 153638,
                   "feasible": true
                 }
               }
@@ -4696,7 +5351,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 9410,
-                  "settled_trades_needed": 62259,
+                  "settled_trades_needed": 62260,
                   "feasible": true
                 }
               }
@@ -4994,13 +5649,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 114286,
-                  "settled_trades_needed": 1123596,
+                  "settled_trades_needed": 1119048,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 1142858,
-                  "settled_trades_needed": 11235956,
+                  "settled_trades_needed": 11190477,
                   "feasible": true
                 }
               }
@@ -5036,13 +5691,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1449,
-                  "settled_trades_needed": 14187,
+                  "settled_trades_needed": 14188,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 14490,
-                  "settled_trades_needed": 141865,
+                  "settled_trades_needed": 141874,
                   "feasible": true
                 }
               }
@@ -5218,7 +5873,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 15612,
-                  "settled_trades_needed": 115781,
+                  "settled_trades_needed": 115786,
                   "feasible": true
                 }
               }
@@ -5558,7 +6213,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 13989,
-                  "settled_trades_needed": 152579,
+                  "settled_trades_needed": 152573,
                   "feasible": true
                 }
               }
@@ -5600,7 +6255,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 8539,
-                  "settled_trades_needed": 93128,
+                  "settled_trades_needed": 93130,
                   "feasible": true
                 }
               }
@@ -5642,7 +6297,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 6750,
-                  "settled_trades_needed": 73611,
+                  "settled_trades_needed": 73614,
                   "feasible": true
                 }
               }
@@ -5726,7 +6381,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3318,
-                  "settled_trades_needed": 36184,
+                  "settled_trades_needed": 36183,
                   "feasible": true
                 }
               }
@@ -5768,7 +6423,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 2202,
-                  "settled_trades_needed": 24016,
+                  "settled_trades_needed": 24017,
                   "feasible": true
                 }
               }
@@ -5900,7 +6555,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 15204,
-                  "settled_trades_needed": 115795,
+                  "settled_trades_needed": 115799,
                   "feasible": true
                 }
               }
@@ -5936,13 +6591,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 906,
-                  "settled_trades_needed": 6899,
+                  "settled_trades_needed": 6900,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 9058,
-                  "settled_trades_needed": 68990,
+                  "settled_trades_needed": 68992,
                   "feasible": true
                 }
               }
@@ -6068,7 +6723,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3559,
-                  "settled_trades_needed": 27107,
+                  "settled_trades_needed": 27108,
                   "feasible": true
                 }
               }
@@ -6110,7 +6765,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 2363,
-                  "settled_trades_needed": 17997,
+                  "settled_trades_needed": 17998,
                   "feasible": true
                 }
               }
@@ -6240,7 +6895,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 13654,
-                  "settled_trades_needed": 152579,
+                  "settled_trades_needed": 152578,
                   "feasible": true
                 }
               }
@@ -6366,7 +7021,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 4318,
-                  "settled_trades_needed": 48249,
+                  "settled_trades_needed": 48250,
                   "feasible": true
                 }
               }
@@ -6408,7 +7063,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3238,
-                  "settled_trades_needed": 36183,
+                  "settled_trades_needed": 36182,
                   "feasible": true
                 }
               }
@@ -6582,7 +7237,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 15204,
-                  "settled_trades_needed": 115795,
+                  "settled_trades_needed": 115799,
                   "feasible": true
                 }
               }
@@ -6618,13 +7273,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 906,
-                  "settled_trades_needed": 6899,
+                  "settled_trades_needed": 6900,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 9058,
-                  "settled_trades_needed": 68990,
+                  "settled_trades_needed": 68992,
                   "feasible": true
                 }
               }
@@ -6750,7 +7405,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3559,
-                  "settled_trades_needed": 27107,
+                  "settled_trades_needed": 27108,
                   "feasible": true
                 }
               }
@@ -6792,7 +7447,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 2363,
-                  "settled_trades_needed": 17997,
+                  "settled_trades_needed": 17998,
                   "feasible": true
                 }
               }
@@ -6922,7 +7577,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 13587,
-                  "settled_trades_needed": 152069,
+                  "settled_trades_needed": 152061,
                   "feasible": true
                 }
               }
@@ -6958,13 +7613,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 830,
-                  "settled_trades_needed": 9280,
+                  "settled_trades_needed": 9279,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 8291,
-                  "settled_trades_needed": 92791,
+                  "settled_trades_needed": 92788,
                   "feasible": true
                 }
               }
@@ -7006,7 +7661,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 6555,
-                  "settled_trades_needed": 73357,
+                  "settled_trades_needed": 73356,
                   "feasible": true
                 }
               }
@@ -7264,7 +7919,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 15204,
-                  "settled_trades_needed": 115795,
+                  "settled_trades_needed": 115799,
                   "feasible": true
                 }
               }
@@ -7300,13 +7955,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 906,
-                  "settled_trades_needed": 6899,
+                  "settled_trades_needed": 6900,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 9058,
-                  "settled_trades_needed": 68990,
+                  "settled_trades_needed": 68992,
                   "feasible": true
                 }
               }
@@ -7432,7 +8087,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3559,
-                  "settled_trades_needed": 27107,
+                  "settled_trades_needed": 27108,
                   "feasible": true
                 }
               }
@@ -7474,7 +8129,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 2363,
-                  "settled_trades_needed": 17997,
+                  "settled_trades_needed": 17998,
                   "feasible": true
                 }
               }
@@ -7604,7 +8259,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 13654,
-                  "settled_trades_needed": 152463,
+                  "settled_trades_needed": 152464,
                   "feasible": true
                 }
               }
@@ -7646,7 +8301,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 8334,
-                  "settled_trades_needed": 93058,
+                  "settled_trades_needed": 93056,
                   "feasible": true
                 }
               }
@@ -7688,7 +8343,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 6588,
-                  "settled_trades_needed": 73568,
+                  "settled_trades_needed": 73566,
                   "feasible": true
                 }
               }
@@ -7730,7 +8385,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 4318,
-                  "settled_trades_needed": 48217,
+                  "settled_trades_needed": 48216,
                   "feasible": true
                 }
               }
@@ -7772,7 +8427,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3238,
-                  "settled_trades_needed": 36158,
+                  "settled_trades_needed": 36157,
                   "feasible": true
                 }
               }
@@ -7856,7 +8511,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 1283,
-                  "settled_trades_needed": 14326,
+                  "settled_trades_needed": 14325,
                   "feasible": true
                 }
               }
@@ -7940,13 +8595,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1519,
-                  "settled_trades_needed": 11565,
+                  "settled_trades_needed": 11566,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 15185,
-                  "settled_trades_needed": 115648,
+                  "settled_trades_needed": 115653,
                   "feasible": true
                 }
               }
@@ -7988,7 +8643,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 9043,
-                  "settled_trades_needed": 68876,
+                  "settled_trades_needed": 68878,
                   "feasible": true
                 }
               }
@@ -8286,7 +8941,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 13756,
-                  "settled_trades_needed": 154179,
+                  "settled_trades_needed": 154173,
                   "feasible": true
                 }
               }
@@ -8322,13 +8977,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 841,
-                  "settled_trades_needed": 9418,
+                  "settled_trades_needed": 9419,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 8403,
-                  "settled_trades_needed": 94180,
+                  "settled_trades_needed": 94182,
                   "feasible": true
                 }
               }
@@ -8412,7 +9067,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 4353,
-                  "settled_trades_needed": 48783,
+                  "settled_trades_needed": 48784,
                   "feasible": true
                 }
               }
@@ -8454,7 +9109,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3264,
-                  "settled_trades_needed": 36580,
+                  "settled_trades_needed": 36579,
                   "feasible": true
                 }
               }
@@ -8622,13 +9277,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1752,
-                  "settled_trades_needed": 11591,
+                  "settled_trades_needed": 11590,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 17516,
-                  "settled_trades_needed": 115902,
+                  "settled_trades_needed": 115896,
                   "feasible": true
                 }
               }
@@ -8670,7 +9325,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 10414,
-                  "settled_trades_needed": 68899,
+                  "settled_trades_needed": 68900,
                   "feasible": true
                 }
               }
@@ -8796,7 +9451,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 4096,
-                  "settled_trades_needed": 27096,
+                  "settled_trades_needed": 27097,
                   "feasible": true
                 }
               }
@@ -8962,13 +9617,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1547,
-                  "settled_trades_needed": 15147,
+                  "settled_trades_needed": 15148,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 15470,
-                  "settled_trades_needed": 151470,
+                  "settled_trades_needed": 151477,
                   "feasible": true
                 }
               }
@@ -9004,13 +9659,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 944,
-                  "settled_trades_needed": 9243,
+                  "settled_trades_needed": 9244,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 9440,
-                  "settled_trades_needed": 92430,
+                  "settled_trades_needed": 92433,
                   "feasible": true
                 }
               }
@@ -9094,7 +9749,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 4889,
-                  "settled_trades_needed": 47873,
+                  "settled_trades_needed": 47872,
                   "feasible": true
                 }
               }
@@ -9136,7 +9791,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3668,
-                  "settled_trades_needed": 35908,
+                  "settled_trades_needed": 35909,
                   "feasible": true
                 }
               }
@@ -9306,13 +9961,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 5874,
-                  "settled_trades_needed": 43555,
+                  "settled_trades_needed": 43564,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 58738,
-                  "settled_trades_needed": 435541,
+                  "settled_trades_needed": 435634,
                   "feasible": true
                 }
               }
@@ -9348,13 +10003,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1652,
-                  "settled_trades_needed": 12252,
+                  "settled_trades_needed": 12253,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 16520,
-                  "settled_trades_needed": 122519,
+                  "settled_trades_needed": 122523,
                   "feasible": true
                 }
               }
@@ -9396,7 +10051,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 11413,
-                  "settled_trades_needed": 84639,
+                  "settled_trades_needed": 84640,
                   "feasible": true
                 }
               }
@@ -9438,7 +10093,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 6417,
-                  "settled_trades_needed": 47592,
+                  "settled_trades_needed": 47593,
                   "feasible": true
                 }
               }
@@ -9646,13 +10301,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 35150,
-                  "settled_trades_needed": 383142,
+                  "settled_trades_needed": 383363,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 351494,
-                  "settled_trades_needed": 3831418,
+                  "settled_trades_needed": 3833627,
                   "feasible": true
                 }
               }
@@ -9687,14 +10342,14 @@
               "fixed_cost_coverage": {
                 "monthly_lean": {
                   "fixed_fen": 100000,
-                  "worlds_needed": 2064,
-                  "settled_trades_needed": 22503,
+                  "worlds_needed": 2063,
+                  "settled_trades_needed": 22501,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
-                  "worlds_needed": 20631,
-                  "settled_trades_needed": 225023,
+                  "worlds_needed": 20630,
+                  "settled_trades_needed": 225004,
                   "feasible": true
                 }
               }
@@ -9736,7 +10391,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 12576,
-                  "settled_trades_needed": 137156,
+                  "settled_trades_needed": 137154,
                   "feasible": true
                 }
               }
@@ -9778,7 +10433,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 6353,
-                  "settled_trades_needed": 69281,
+                  "settled_trades_needed": 69284,
                   "feasible": true
                 }
               }
@@ -9862,7 +10517,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 2595,
-                  "settled_trades_needed": 28292,
+                  "settled_trades_needed": 28293,
                   "feasible": true
                 }
               }
@@ -9988,13 +10643,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 4029,
-                  "settled_trades_needed": 30685,
+                  "settled_trades_needed": 30682,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 40282,
-                  "settled_trades_needed": 306843,
+                  "settled_trades_needed": 306815,
                   "feasible": true
                 }
               }
@@ -10036,7 +10691,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 14399,
-                  "settled_trades_needed": 109674,
+                  "settled_trades_needed": 109672,
                   "feasible": true
                 }
               }
@@ -10072,13 +10727,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1028,
-                  "settled_trades_needed": 7828,
+                  "settled_trades_needed": 7829,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 10278,
-                  "settled_trades_needed": 78278,
+                  "settled_trades_needed": 78281,
                   "feasible": true
                 }
               }
@@ -10327,14 +10982,14 @@
               "fixed_cost_coverage": {
                 "monthly_lean": {
                   "fixed_fen": 100000,
-                  "worlds_needed": 7230,
-                  "settled_trades_needed": 80776,
+                  "worlds_needed": 7229,
+                  "settled_trades_needed": 80784,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
-                  "worlds_needed": 72291,
-                  "settled_trades_needed": 807755,
+                  "worlds_needed": 72290,
+                  "settled_trades_needed": 807832,
                   "feasible": true
                 }
               }
@@ -10370,13 +11025,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1651,
-                  "settled_trades_needed": 18440,
+                  "settled_trades_needed": 18441,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 16502,
-                  "settled_trades_needed": 184400,
+                  "settled_trades_needed": 184406,
                   "feasible": true
                 }
               }
@@ -10412,13 +11067,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1083,
-                  "settled_trades_needed": 12095,
+                  "settled_trades_needed": 12096,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 10824,
-                  "settled_trades_needed": 120949,
+                  "settled_trades_needed": 120953,
                   "feasible": true
                 }
               }
@@ -10460,7 +11115,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 5808,
-                  "settled_trades_needed": 64898,
+                  "settled_trades_needed": 64896,
                   "feasible": true
                 }
               }
@@ -10670,13 +11325,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 4029,
-                  "settled_trades_needed": 30685,
+                  "settled_trades_needed": 30682,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 40282,
-                  "settled_trades_needed": 306843,
+                  "settled_trades_needed": 306815,
                   "feasible": true
                 }
               }
@@ -10718,7 +11373,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 14399,
-                  "settled_trades_needed": 109674,
+                  "settled_trades_needed": 109672,
                   "feasible": true
                 }
               }
@@ -10754,13 +11409,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1028,
-                  "settled_trades_needed": 7828,
+                  "settled_trades_needed": 7829,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 10278,
-                  "settled_trades_needed": 78278,
+                  "settled_trades_needed": 78281,
                   "feasible": true
                 }
               }
@@ -11010,13 +11665,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 7089,
-                  "settled_trades_needed": 79303,
+                  "settled_trades_needed": 79327,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
-                  "worlds_needed": 70882,
-                  "settled_trades_needed": 793022,
+                  "worlds_needed": 70881,
+                  "settled_trades_needed": 793267,
                   "feasible": true
                 }
               }
@@ -11052,13 +11707,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1636,
-                  "settled_trades_needed": 18309,
+                  "settled_trades_needed": 18310,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 16360,
-                  "settled_trades_needed": 183084,
+                  "settled_trades_needed": 183095,
                   "feasible": true
                 }
               }
@@ -11094,13 +11749,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1075,
-                  "settled_trades_needed": 12026,
+                  "settled_trades_needed": 12025,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 10745,
-                  "settled_trades_needed": 120251,
+                  "settled_trades_needed": 120244,
                   "feasible": true
                 }
               }
@@ -11142,7 +11797,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 5771,
-                  "settled_trades_needed": 64579,
+                  "settled_trades_needed": 64577,
                   "feasible": true
                 }
               }
@@ -11352,13 +12007,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 4029,
-                  "settled_trades_needed": 30685,
+                  "settled_trades_needed": 30682,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 40282,
-                  "settled_trades_needed": 306843,
+                  "settled_trades_needed": 306815,
                   "feasible": true
                 }
               }
@@ -11400,7 +12055,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 14399,
-                  "settled_trades_needed": 109674,
+                  "settled_trades_needed": 109672,
                   "feasible": true
                 }
               }
@@ -11436,13 +12091,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1028,
-                  "settled_trades_needed": 7828,
+                  "settled_trades_needed": 7829,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 10278,
-                  "settled_trades_needed": 78278,
+                  "settled_trades_needed": 78281,
                   "feasible": true
                 }
               }
@@ -11692,13 +12347,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 7208,
-                  "settled_trades_needed": 80451,
+                  "settled_trades_needed": 80481,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 72073,
-                  "settled_trades_needed": 804506,
+                  "settled_trades_needed": 804805,
                   "feasible": true
                 }
               }
@@ -11740,7 +12395,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 16493,
-                  "settled_trades_needed": 184163,
+                  "settled_trades_needed": 184168,
                   "feasible": true
                 }
               }
@@ -11782,7 +12437,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 10820,
-                  "settled_trades_needed": 120817,
+                  "settled_trades_needed": 120819,
                   "feasible": true
                 }
               }
@@ -12034,13 +12689,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 4015,
-                  "settled_trades_needed": 30582,
+                  "settled_trades_needed": 30579,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 40148,
-                  "settled_trades_needed": 305811,
+                  "settled_trades_needed": 305788,
                   "feasible": true
                 }
               }
@@ -12081,8 +12736,8 @@
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
-                  "worlds_needed": 14362,
-                  "settled_trades_needed": 109386,
+                  "worlds_needed": 14361,
+                  "settled_trades_needed": 109383,
                   "feasible": true
                 }
               }
@@ -12124,7 +12779,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 10258,
-                  "settled_trades_needed": 78125,
+                  "settled_trades_needed": 78127,
                   "feasible": true
                 }
               }
@@ -12166,7 +12821,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 5967,
-                  "settled_trades_needed": 45445,
+                  "settled_trades_needed": 45444,
                   "feasible": true
                 }
               }
@@ -12374,13 +13029,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 7620,
-                  "settled_trades_needed": 85398,
+                  "settled_trades_needed": 85397,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 76191,
-                  "settled_trades_needed": 853971,
+                  "settled_trades_needed": 853969,
                   "feasible": true
                 }
               }
@@ -12416,13 +13071,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1683,
-                  "settled_trades_needed": 18858,
+                  "settled_trades_needed": 18859,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 16826,
-                  "settled_trades_needed": 188573,
+                  "settled_trades_needed": 188587,
                   "feasible": true
                 }
               }
@@ -12464,7 +13119,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 10989,
-                  "settled_trades_needed": 123153,
+                  "settled_trades_needed": 123158,
                   "feasible": true
                 }
               }
@@ -12500,13 +13155,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 588,
-                  "settled_trades_needed": 6586,
+                  "settled_trades_needed": 6587,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 5877,
-                  "settled_trades_needed": 65859,
+                  "settled_trades_needed": 65861,
                   "feasible": true
                 }
               }
@@ -12548,7 +13203,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 4052,
-                  "settled_trades_needed": 45408,
+                  "settled_trades_needed": 45407,
                   "feasible": true
                 }
               }
@@ -12760,13 +13415,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 4052,
-                  "settled_trades_needed": 26810,
+                  "settled_trades_needed": 26807,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 40514,
-                  "settled_trades_needed": 268097,
+                  "settled_trades_needed": 268063,
                   "feasible": true
                 }
               }
@@ -12802,13 +13457,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 2052,
-                  "settled_trades_needed": 13576,
+                  "settled_trades_needed": 13575,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 20517,
-                  "settled_trades_needed": 135759,
+                  "settled_trades_needed": 135750,
                   "feasible": true
                 }
               }
@@ -12850,7 +13505,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 9122,
-                  "settled_trades_needed": 60354,
+                  "settled_trades_needed": 60353,
                   "feasible": true
                 }
               }
@@ -13102,13 +13757,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 173914,
-                  "settled_trades_needed": 1694916,
+                  "settled_trades_needed": 1702899,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 1739131,
-                  "settled_trades_needed": 16949153,
+                  "settled_trades_needed": 17028986,
                   "feasible": true
                 }
               }
@@ -13144,13 +13799,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 3484,
-                  "settled_trades_needed": 34107,
+                  "settled_trades_needed": 34108,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 34834,
-                  "settled_trades_needed": 341065,
+                  "settled_trades_needed": 341075,
                   "feasible": true
                 }
               }
@@ -13192,7 +13847,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 10083,
-                  "settled_trades_needed": 98727,
+                  "settled_trades_needed": 98723,
                   "feasible": true
                 }
               }
@@ -13234,7 +13889,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 5977,
-                  "settled_trades_needed": 58518,
+                  "settled_trades_needed": 58519,
                   "feasible": true
                 }
               }
@@ -13275,7 +13930,7 @@
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
-                  "worlds_needed": 3271,
+                  "worlds_needed": 3272,
                   "settled_trades_needed": 32029,
                   "feasible": true
                 }
@@ -13536,13 +14191,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 5803,
-                  "settled_trades_needed": 43030,
+                  "settled_trades_needed": 43033,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 58022,
-                  "settled_trades_needed": 430293,
+                  "settled_trades_needed": 430326,
                   "feasible": true
                 }
               }
@@ -13926,13 +14581,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 3290,
-                  "settled_trades_needed": 35881,
+                  "settled_trades_needed": 35880,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 32897,
-                  "settled_trades_needed": 358809,
+                  "settled_trades_needed": 358792,
                   "feasible": true
                 }
               }
@@ -13974,7 +14629,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 5462,
-                  "settled_trades_needed": 59563,
+                  "settled_trades_needed": 59565,
                   "feasible": true
                 }
               }
@@ -14238,7 +14893,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 22133,
-                  "settled_trades_needed": 168578,
+                  "settled_trades_needed": 168573,
                   "feasible": true
                 }
               }
@@ -14280,7 +14935,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 8482,
-                  "settled_trades_needed": 64604,
+                  "settled_trades_needed": 64603,
                   "feasible": true
                 }
               }
@@ -14316,13 +14971,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 385,
-                  "settled_trades_needed": 2929,
+                  "settled_trades_needed": 2928,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3845,
-                  "settled_trades_needed": 29281,
+                  "settled_trades_needed": 29280,
                   "feasible": true
                 }
               }
@@ -14622,13 +15277,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1387,
-                  "settled_trades_needed": 15497,
+                  "settled_trades_needed": 15498,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 13869,
-                  "settled_trades_needed": 154967,
+                  "settled_trades_needed": 154976,
                   "feasible": true
                 }
               }
@@ -14670,7 +15325,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 4377,
-                  "settled_trades_needed": 48907,
+                  "settled_trades_needed": 48906,
                   "feasible": true
                 }
               }
@@ -14934,7 +15589,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 22133,
-                  "settled_trades_needed": 168578,
+                  "settled_trades_needed": 168573,
                   "feasible": true
                 }
               }
@@ -14976,7 +15631,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 8482,
-                  "settled_trades_needed": 64604,
+                  "settled_trades_needed": 64603,
                   "feasible": true
                 }
               }
@@ -15012,13 +15667,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 385,
-                  "settled_trades_needed": 2929,
+                  "settled_trades_needed": 2928,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3845,
-                  "settled_trades_needed": 29281,
+                  "settled_trades_needed": 29280,
                   "feasible": true
                 }
               }
@@ -15318,13 +15973,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1365,
-                  "settled_trades_needed": 15275,
+                  "settled_trades_needed": 15274,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 13648,
-                  "settled_trades_needed": 152742,
+                  "settled_trades_needed": 152736,
                   "feasible": true
                 }
               }
@@ -15630,7 +16285,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 22133,
-                  "settled_trades_needed": 168578,
+                  "settled_trades_needed": 168573,
                   "feasible": true
                 }
               }
@@ -15672,7 +16327,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 8482,
-                  "settled_trades_needed": 64604,
+                  "settled_trades_needed": 64603,
                   "feasible": true
                 }
               }
@@ -15708,13 +16363,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 385,
-                  "settled_trades_needed": 2929,
+                  "settled_trades_needed": 2928,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3845,
-                  "settled_trades_needed": 29281,
+                  "settled_trades_needed": 29280,
                   "feasible": true
                 }
               }
@@ -16020,7 +16675,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 13840,
-                  "settled_trades_needed": 154536,
+                  "settled_trades_needed": 154539,
                   "feasible": true
                 }
               }
@@ -16056,13 +16711,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 438,
-                  "settled_trades_needed": 4885,
+                  "settled_trades_needed": 4884,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 4374,
-                  "settled_trades_needed": 48841,
+                  "settled_trades_needed": 48840,
                   "feasible": true
                 }
               }
@@ -16320,13 +16975,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 2200,
-                  "settled_trades_needed": 16751,
+                  "settled_trades_needed": 16750,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 21991,
-                  "settled_trades_needed": 167505,
+                  "settled_trades_needed": 167492,
                   "feasible": true
                 }
               }
@@ -16410,7 +17065,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 3835,
-                  "settled_trades_needed": 29209,
+                  "settled_trades_needed": 29208,
                   "feasible": true
                 }
               }
@@ -16710,13 +17365,13 @@
                 "monthly_lean": {
                   "fixed_fen": 100000,
                   "worlds_needed": 1450,
-                  "settled_trades_needed": 16245,
+                  "settled_trades_needed": 16244,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 14493,
-                  "settled_trades_needed": 162444,
+                  "settled_trades_needed": 162440,
                   "feasible": true
                 }
               }
@@ -17110,7 +17765,7 @@
                 "monthly_ops": {
                   "fixed_fen": 1000000,
                   "worlds_needed": 10859,
-                  "settled_trades_needed": 71850,
+                  "settled_trades_needed": 71849,
                   "feasible": true
                 }
               }
@@ -17453,14 +18108,14 @@
               "fixed_cost_coverage": {
                 "monthly_lean": {
                   "fixed_fen": 100000,
-                  "worlds_needed": 26724,
-                  "settled_trades_needed": 261781,
+                  "worlds_needed": 26727,
+                  "settled_trades_needed": 261693,
                   "feasible": true
                 },
                 "monthly_ops": {
                   "fixed_fen": 1000000,
-                  "worlds_needed": 267237,
-                  "settled_trades_needed": 2617802,
+                  "worlds_needed": 267261,
+                  "settled_trades_needed": 2616927,
                   "feasible": true
                 }
               }

@@ -1,4 +1,4 @@
-name: Build, Test, and Deploy TokenX v0.5 Static Site to GitHub Pages
+name: Build, Test, and Deploy TokenX v0.5.1 Static Site to GitHub Pages
 
 on:
   workflow_dispatch:
@@ -23,32 +23,37 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify lightweight public evidence integrity
+      - name: Verify lightweight public evidence integrity (zero repo imports)
         run: PYTHONPATH="" python3 evidence_v05/public/recompute_v05_public.py
 
-      - name: Build static site from tracked public evidence
-        run: python3 scripts/build_v05_site.py --public-dir evidence_v05/public --site-dir site --offline-dir offline
-
-      - name: Verify whitelisted site directory has no private or raw files
+      - name: Build static site from tracked public evidence (clean stage)
         run: |
-          test -f site/index.html
-          test -f site/survey.html
-          test -f site/assets/app.js
-          test -f site/assets/survey.js
-          test -f site/assets/styles.css
-          test -f site/data/bundle.json
-          test -f site/.nojekyll
-          ! find site -name '*.db' -o -name '*.sqlite*' -o -name '*survey_responses*' | grep -q .
+          rm -rf site_stage offline_stage
+          python3 scripts/build_v05_site.py --public-dir evidence_v05/public --site-dir site_stage --offline-dir offline_stage
 
-      - name: Upload built site for test job
+      - name: Verify whitelisted site artifact contents and hidden files
+        run: |
+          test -f site_stage/index.html
+          test -f site_stage/survey.html
+          test -f site_stage/.nojekyll
+          test -f site_stage/assets/calculator.js
+          test -f site_stage/assets/app.js
+          test -f site_stage/assets/survey.js
+          test -f site_stage/assets/styles.css
+          test -f site_stage/data/bundle.json
+          grep -q 'name="tokenx-build"' site_stage/index.html
+          ! find site_stage -name '*.db' -o -name '*.sqlite*' -o -name '*survey_responses*' -o -name '*synthetic_fixture*' -o -name '*.log' | grep -q .
+
+      - name: Upload built site artifact (including .nojekyll)
         uses: actions/upload-artifact@v4
         with:
           name: tokenx-v05-site-stage
-          path: site/
+          path: site_stage/
+          include-hidden-files: true
           retention-days: 1
 
   test:
-    name: Smoke-Test Built Site under /TokenX/ Subpath
+    name: Unit & Real Chromium E2E Test Built Site under /TokenX/
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -59,28 +64,40 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
 
-      - name: Download built site
+      - name: Remove checked-in site/ before downloading fresh build artifact
+        run: rm -rf site
+
+      - name: Download built site artifact into site/
         uses: actions/download-artifact@v4
         with:
           name: tokenx-v05-site-stage
           path: site/
 
-      - name: Check JS syntax and relative-path hygiene
+      - name: Verify downloaded artifact includes .nojekyll and zero leaked paths
         run: |
+          test -f site/.nojekyll
+          test -f site/assets/calculator.js
+          node --check site/assets/calculator.js
           node --check site/assets/app.js
           node --check site/assets/survey.js
-          ! grep -rnE 'https?://(cdn|unpkg|jsdelivr|fonts\.googleapis)|127\.0\.0\.1|/home/' site/index.html site/survey.html site/assets/
+          ! grep -rnE 'https?://(cdn|unpkg|jsdelivr|fonts\.googleapis)|127\.0\.0\.1|/home/|file:///' site/index.html site/survey.html site/assets/
 
-      - name: Run standalone headless Chromium E2E test (Playwright)
-        run: |
-          npm --prefix /tmp/pw-runner init -y >/dev/null 2>&1
-          npm --prefix /tmp/pw-runner install playwright >/dev/null 2>&1
-          npx --prefix /tmp/pw-runner playwright install chromium
-          NODE_PATH=/tmp/pw-runner/node_modules node tests/browser/playwright.spec.mjs
+      - name: Install pinned Playwright devDependency via npm ci
+        run: npm ci
+
+      - name: Install Chromium browser for Playwright
+        run: npx playwright install --with-deps chromium
+
+      - name: Run pure calculator unit tests
+        run: npm run test:calc
+
+      - name: Run real Chromium E2E suite (/TokenX/, Desktop+Mobile, 6,012 points, offline file://)
+        run: npm run test:browser
 
   deploy:
-    name: Deploy Whitelisted Site to GitHub Pages
+    name: Deploy Verified Whitelisted Site to GitHub Pages
     needs: test
     runs-on: ubuntu-latest
     environment:
@@ -94,15 +111,21 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: tokenx-v05-site-stage
-          path: site/
+          path: deploy_site/
+
+      - name: Confirm .nojekyll and index.html in deploy payload
+        run: |
+          test -f deploy_site/index.html
+          test -f deploy_site/.nojekyll
+          test -f deploy_site/assets/calculator.js
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
-      - name: Upload Pages artifact (whitelisted site/ only)
+      - name: Upload Pages artifact (whitelisted deploy_site/ only)
         uses: actions/upload-pages-artifact@v3
         with:
-          path: site/
+          path: deploy_site/
 
       - name: Deploy to GitHub Pages
         id: deployment

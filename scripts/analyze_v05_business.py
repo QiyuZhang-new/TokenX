@@ -95,6 +95,73 @@ def _boot10k(vals: list[int | float], *, divisor: float = 1.0) -> dict[str, Any]
     }
 
 
+def _boot10k_3dp(vals: list[int | float], *, divisor: float = 1.0) -> dict[str, Any]:
+    """Exact 10k bootstrap with 3-decimal output and fresh random.Random(20261231)."""
+    n = len(vals)
+    if n == 0:
+        raise ValueError("Empty sample for bootstrap")
+    rng = random.Random(20261231)
+    denom = float(n) * float(divisor)
+    means = sorted(sum(vals[rng.randrange(n)] for _ in range(n)) / denom for _ in range(10000))
+    return {
+        "n": n,
+        "mean": round(sum(vals) / denom, 3),
+        "ci95": [round(means[249], 3), round(means[9749], 3)],
+        "ci99": [round(means[49], 3), round(means[9949], 3)],
+        "ci95_crosses_zero": means[249] <= 0.0 <= means[9749],
+        "wtl": [sum(1 for v in vals if v > 0), sum(1 for v in vals if v == 0), sum(1 for v in vals if v < 0)],
+    }
+
+
+def _scan_lead_0_500(
+    *,
+    r_prices: list[int],
+    m_prices: list[int],
+    r_var_cost: int,
+    m_var_cost: int,
+    n_worlds: int,
+) -> dict[str, Any]:
+    """Scan every integer bps in [0, 500] using exact integer total contributions."""
+    r_be: int | None = None
+    m_be: int | None = None
+    first_m_gt_r: int | None = None
+    last_m_le_r: int = -1
+    at_301: dict[str, Any] = {}
+
+    for bps in range(0, 501):
+        rc = sum((p * bps) // 10000 for p in r_prices) - r_var_cost
+        mc = sum((p * bps) // 10000 for p in m_prices) - m_var_cost
+        if r_be is None and rc >= 0:
+            r_be = bps
+        if m_be is None and mc >= 0:
+            m_be = bps
+        if mc > rc:
+            if first_m_gt_r is None:
+                first_m_gt_r = bps
+        else:
+            last_m_le_r = bps
+        if bps == 301:
+            at_301 = {
+                "r_contrib_fen": rc,
+                "m_contrib_fen": mc,
+                "diff_contrib_fen": mc - rc,
+                "r_per_world_fen": round(rc / float(n_worlds), 3),
+                "m_per_world_fen": round(mc / float(n_worlds), 3),
+                "diff_per_world_fen": round((mc - rc) / float(n_worlds), 3),
+            }
+
+    sustained_start = (last_m_le_r + 1) if last_m_le_r < 500 else None
+    return {
+        "scan_range_bps": [0, 500],
+        "r_breakeven_bps": r_be,
+        "m_breakeven_bps": m_be,
+        "first_m_gt_r_bps": first_m_gt_r,
+        "sustained_m_gt_r_start_bps": sustained_start,
+        "sustained_m_gt_r_range_bps": [sustained_start, 500] if sustained_start is not None else None,
+        "at_301": at_301,
+    }
+
+
 def _git_head_info() -> dict[str, Any]:
     try:
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), text=True).strip()
@@ -337,18 +404,21 @@ def _replay_d3_seed_5018(d_runs: dict[str, dict[str, str]], e_runs: dict[str, di
 
 
 STANDALONE_PUBLIC_RECOMPUTE_PY = '''#!/usr/bin/env python3
-"""Pure Python stdlib independent recomputation & tamper-detection verifier for TokenX v0.5 public evidence.
+"""Pure Python stdlib independent recomputation & tamper-detection verifier for TokenX v0.5.1 public evidence.
 
 Run with `PYTHONPATH="" python3 evidence_v05/public/recompute_v05_public.py` (zero repo imports, zero network).
-Independently recomputes from raw row-level public CSVs:
+Independently recomputes and cross-joins from raw row-level public CSVs:
   1. Exact file set, byte sizes, and SHA-256 against SHA256SUMS.json.
-  2. Primary keys (zero duplicates, zero missing shocks/seeds/arms) & non-settled zero-paid guard.
-  3. Group C personal SB_B4 - REF_B2_S2 5-shock equal-weight (120 seeds, 10k bootstrap), abs-loss & bought-expiry rates.
-  4. Group C N/R/M comparison & post-hoc fee stress test (exact integer per-trade fee_i = paid * bps // 10000 from price_freq),
-     including 100 bps (c_ok=10, c_fail=15) exact totals, per-world contribution, BASE/SLOW_DELIVERY min breakeven bps,
-     W - C identity, and seller-vs-N worse-off rates.
-  5. Group D3/E G2->G1->M 1.5h settled counts (0->65->52), G1->M delta W (-137.44), and G1 1h zero-window timeout count (64).
-  6. Cross-checks recomputed metrics against business_v05_summary.json AND (if present) README.md!
+  2. group_c_seed_metrics.csv PKs, 5 shocks x 120 seeds x 4 arms = 2400 rows & non-settled zero-paid guard.
+  3. Cross-joins group_c_seller_vs_n.csv, group_c_seed_metrics.csv, group_c_price_freq.csv & group_c_lot_pairs.csv:
+     - Per-world seller revenue, seller net utility conservation, and seller-worse-vs-N counts;
+     - Per-world lot-pair totals (settled, failed, paid, welfare) and strict pair_group classification;
+     - 4-group lot attribution (both_settled, m_only_settled, r_only_settled, neither_settled) totals & shares.
+  4. Group C personal SB_B4 - REF_B2_S2 5-shock equal-weight (120 seeds, 10k bootstrap), abs-loss & bought-expiry rates.
+  5. ALL 384 fee grid cells (4 cost scenarios x 6 scopes x 2 arms x 8 bps): exact integer fees, costs, contributions,
+     seller worse-off before/after fee, ALL exact integer fixed-cost coverage thresholds, and ALL 48 breakeven bps.
+  6. Seed-level 10k bootstrap CIs for M-R contribution at 100, 300, 301 bps & 0..500 bps lead scans.
+  7. Group D3/E G2->G1->M 1.5h settled counts (0->65->52), M-G1 delta W (-137.44), and G1 1h zero-window timeouts (64).
 """
 
 from __future__ import annotations
@@ -356,13 +426,23 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-import math
 import random
 import sys
 from collections import defaultdict
 from pathlib import Path
 
 ALL_SHOCKS = ("BASE", "DEADLINE_RUSH", "SELLER_RETURN", "HEAVY_USE", "SLOW_DELIVERY")
+SCOPES = (
+    ("FIVE_SHOCK_EQ", ALL_SHOCKS),
+    ("BASE", ("BASE",)),
+    ("DEADLINE_RUSH", ("DEADLINE_RUSH",)),
+    ("SELLER_RETURN", ("SELLER_RETURN",)),
+    ("HEAVY_USE", ("HEAVY_USE",)),
+    ("SLOW_DELIVERY", ("SLOW_DELIVERY",)),
+)
+COST_SCENARIOS = (("base", 10, 15), ("zero", 0, 0), ("low", 5, 8), ("high", 20, 30))
+FEE_RATES_BPS = (0, 50, 80, 100, 151, 200, 300, 500)
+FIXED_COSTS = (("monthly_lean", 100_000), ("monthly_ops", 1_000_000))
 
 
 def sha256_file(p: Path) -> str:
@@ -378,16 +458,16 @@ def read_csv(p: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(fh))
 
 
-def boot10k(vals: list[int | float], divisor: float = 1.0) -> dict:
+def boot10k(vals: list[int | float], divisor: float = 1.0, digits: int = 2) -> dict:
     n = len(vals)
     rng = random.Random(20261231)
     denom = float(n) * float(divisor)
     means = sorted(sum(vals[rng.randrange(n)] for _ in range(n)) / denom for _ in range(10000))
     return {
         "n": n,
-        "mean": round(sum(vals) / denom, 2),
-        "ci95": [round(means[249], 2), round(means[9749], 2)],
-        "ci99": [round(means[49], 2), round(means[9949], 2)],
+        "mean": round(sum(vals) / denom, digits),
+        "ci95": [round(means[249], digits), round(means[9749], digits)],
+        "ci99": [round(means[49], digits), round(means[9949], digits)],
         "wtl": [sum(1 for v in vals if v > 0), sum(1 for v in vals if v == 0), sum(1 for v in vals if v < 0)],
     }
 
@@ -414,7 +494,7 @@ def main() -> int:
         if fp.stat().st_size != meta["bytes"] or sha256_file(fp) != meta["sha256"]:
             errs.append(f"Integrity mismatch on {fn}")
 
-    # 2. Verify group_c_seed_metrics.csv PKs, 5 shocks x 120 seeds x 4 arms = 2400 rows, failed zero-paid guard!
+    # 2. Verify group_c_seed_metrics.csv PKs, 5 shocks x 120 seeds x 4 arms = 2400 rows, failed zero-paid guard
     seed_rows = read_csv(pub_dir / "group_c_seed_metrics.csv")
     seen_pk = set()
     by_pk = {}
@@ -433,7 +513,7 @@ def main() -> int:
     if seen_pk != exp_pks:
         errs.append(f"group_c_seed_metrics.csv PK coverage mismatch: missing={len(exp_pks - seen_pk)} extra={len(seen_pk - exp_pks)}")
 
-    # 3. Verify group_c_price_freq.csv PKs & cross-check sums against group_c_seed_metrics.csv!
+    # 3. Verify group_c_price_freq.csv PKs & cross-check sums against group_c_seed_metrics.csv
     freq_rows = read_csv(pub_dir / "group_c_price_freq.csv")
     seen_fpk = set()
     freq_by_arm_sh = defaultdict(list)
@@ -448,7 +528,6 @@ def main() -> int:
             errs.append(f"Non-positive price or count in group_c_price_freq.csv: {fpk} cnt={cnt}")
         freq_by_arm_sh[(r["arm_id"], r["shock_name"])].append((p_fen, cnt))
 
-    # Cross-check price_freq totals against seed_metrics settled_count and gross_paid_fen!
     for arm in ("REF_B2_S2", "MW_B4_S4"):
         for sh in ALL_SHOCKS:
             sm_set = sum(int(by_pk[(sh, sd, arm)]["settled_count"]) for sd in range(4001, 4121) if (sh, sd, arm) in by_pk)
@@ -458,16 +537,122 @@ def main() -> int:
             if sm_set != pf_set or sm_paid != pf_paid:
                 errs.append(f"Cross-table mismatch ({arm}/{sh}): seed_metrics=({sm_set},{sm_paid}) != price_freq=({pf_set},{pf_paid})")
 
+    # 4. Cross-join group_c_seller_vs_n.csv with group_c_seed_metrics.csv (per-world seller utility & revenue!)
+    seller_rows = read_csv(pub_dir / "group_c_seller_vs_n.csv")
+    seen_spk = set()
+    sellers_by_world = defaultdict(list)
+    sellers_by_arm_sh = defaultdict(list)
+    for sr in seller_rows:
+        spk = (sr["shock_name"], int(sr["master_seed"]), sr["arm_id"], sr["seller_id"])
+        if spk in seen_spk:
+            errs.append(f"Duplicate PK in group_c_seller_vs_n.csv: {spk}")
+            break
+        seen_spk.add(spk)
+        pays = [int(x) for x in sr["settled_paid_fen_list"].split(";") if x]
+        if len(pays) != int(sr["settled_sales"]):
+            errs.append(f"Seller settled_sales length mismatch on {spk}")
+        u_s, u_n = int(sr["net_utility_fen"]), int(sr["n_net_utility_fen"])
+        sellers_by_world[(sr["shock_name"], int(sr["master_seed"]), sr["arm_id"])].append((u_s, u_n, pays))
+        sellers_by_arm_sh[(sr["arm_id"], sr["shock_name"])].append((u_s, u_n, pays))
+
+    if len(seen_spk) != 14400:
+        errs.append(f"group_c_seller_vs_n.csv row count {len(seen_spk)} != 14400")
+    for sh in ALL_SHOCKS:
+        for sd in range(4001, 4121):
+            n_u_sum_ref = int(by_pk[(sh, sd, "MW_B0_S0")]["seller_utility_sum_fen"]) if (sh, sd, "MW_B0_S0") in by_pk else None
+            for arm in ("REF_B2_S2", "MW_B4_S4"):
+                if (sh, sd, arm) not in by_pk:
+                    continue
+                sm = by_pk[(sh, sd, arm)]
+                slist = sellers_by_world[(sh, sd, arm)]
+                if len(slist) != 12:
+                    errs.append(f"Expected 12 sellers on {(sh, sd, arm)}, got {len(slist)}")
+                    continue
+                sum_u = sum(x[0] for x in slist)
+                sum_un = sum(x[1] for x in slist)
+                sum_sales = sum(len(x[2]) for x in slist)
+                sum_paid = sum(sum(x[2]) for x in slist)
+                sum_worse = sum(1 for x in slist if x[0] < x[1])
+                if sum_u != int(sm["seller_utility_sum_fen"]):
+                    errs.append(f"Seller utility sum mismatch on {(sh, sd, arm)}: seller_csv={sum_u} != seed_metrics={sm['seller_utility_sum_fen']}")
+                if n_u_sum_ref is not None and sum_un != n_u_sum_ref:
+                    errs.append(f"Seller N-baseline utility sum mismatch on {(sh, sd, arm)}: {sum_un} != {n_u_sum_ref}")
+                if sum_sales != int(sm["settled_count"]) or sum_paid != int(sm["settled_paid_fen"]):
+                    errs.append(f"Seller sales/paid mismatch on {(sh, sd, arm)}: ({sum_sales},{sum_paid}) != ({sm['settled_count']},{sm['settled_paid_fen']})")
+                if sum_worse != int(sm["seller_worse_vs_n"]):
+                    errs.append(f"Seller worse_vs_n mismatch on {(sh, sd, arm)}: {sum_worse} != {sm['seller_worse_vs_n']}")
+
+    # 5. Cross-join group_c_lot_pairs.csv (7,200 paired lots) with group_c_seed_metrics.csv
+    lp_rows = read_csv(pub_dir / "group_c_lot_pairs.csv")
+    seen_lpk = set()
+    lp_by_world = defaultdict(list)
+    lp_groups = defaultdict(lambda: {"n": 0, "r_paid": 0, "m_paid": 0, "dw": 0, "dc": 0, "m_3h": 0})
+    lp_by_seed = defaultdict(list)
+    for lr in lp_rows:
+        sh, sd, slot = lr["shock_name"], int(lr["master_seed"]), lr["lot_slot"]
+        lpk = (sh, sd, slot)
+        if lpk in seen_lpk:
+            errs.append(f"Duplicate PK in group_c_lot_pairs.csv: {lpk}")
+            break
+        seen_lpk.add(lpk)
+        rs, rf, rp, rw = int(lr["r_settled"]), int(lr["r_failed"]), int(lr["r_paid_fen"]), int(lr["r_welfare_fen"])
+        ms, mf, mp, mw = int(lr["m_settled"]), int(lr["m_failed"]), int(lr["m_paid_fen"]), int(lr["m_welfare_fen"])
+        if rs not in (0, 1) or ms not in (0, 1):
+            errs.append(f"Invalid settled flag on {lpk}")
+        if (rs == 0 and rp != 0) or (rs == 1 and rp <= 0) or (ms == 0 and mp != 0) or (ms == 1 and mp <= 0):
+            errs.append(f"Settled/paid invariant violated on {lpk}")
+        exp_grp = "both_settled" if (rs and ms) else ("m_only_settled" if ms else ("r_only_settled" if rs else "neither_settled"))
+        if lr["pair_group"] != exp_grp:
+            errs.append(f"Misclassified pair_group on {lpk}: got {lr['pair_group']} expected {exp_grp}")
+        lp_by_world[(sh, sd)].append((rs, rf, rp, rw, ms, mf, mp, mw))
+        lp_by_seed[sd].append((rs, rf, rp, ms, mf, mp))
+        g = lp_groups[exp_grp]
+        g["n"] += 1
+        g["r_paid"] += rp
+        g["m_paid"] += mp
+        g["dw"] += mw - rw
+        rc100 = (rp * 100 // 10000) - (rs * 10 + rf * 15)
+        mc100 = (mp * 100 // 10000) - (ms * 10 + mf * 15)
+        g["dc"] += mc100 - rc100
+        if exp_grp == "m_only_settled" and int(lr["entry_term_s"]) == 10800:
+            g["m_3h"] += 1
+
+    if len(seen_lpk) != 7200:
+        errs.append(f"group_c_lot_pairs.csv row count {len(seen_lpk)} != 7200")
+    for sh in ALL_SHOCKS:
+        for sd in range(4001, 4121):
+            if (sh, sd, "REF_B2_S2") not in by_pk or (sh, sd, "MW_B4_S4") not in by_pk:
+                continue
+            wlist = lp_by_world[(sh, sd)]
+            if len(wlist) != 12:
+                errs.append(f"Expected 12 lot pairs on {(sh, sd)}, got {len(wlist)}")
+                continue
+            sm_r, sm_m = by_pk[(sh, sd, "REF_B2_S2")], by_pk[(sh, sd, "MW_B4_S4")]
+            if (
+                sum(x[0] for x in wlist) != int(sm_r["settled_count"])
+                or sum(x[1] for x in wlist) != int(sm_r["failed_count"])
+                or sum(x[2] for x in wlist) != int(sm_r["settled_paid_fen"])
+                or sum(x[3] for x in wlist) != int(sm_r["welfare_fen"])
+            ):
+                errs.append(f"Lot-pair R world conservation mismatch on {(sh, sd)}")
+            if (
+                sum(x[4] for x in wlist) != int(sm_m["settled_count"])
+                or sum(x[5] for x in wlist) != int(sm_m["failed_count"])
+                or sum(x[6] for x in wlist) != int(sm_m["settled_paid_fen"])
+                or sum(x[7] for x in wlist) != int(sm_m["welfare_fen"])
+            ):
+                errs.append(f"Lot-pair M world conservation mismatch on {(sh, sd)}")
+
     if errs:
-        print(json.dumps({"ok": False, "errors": errs}, ensure_ascii=False, indent=2), file=sys.stderr)
+        print(json.dumps({"ok": False, "errors": errs[:30]}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 1
 
-    # 4. Recompute Group C personal SB_B4 - REF_B2_S2, abs loss, bought expiry
+    # 6. Recompute Group C personal SB_B4 - REF_B2_S2, abs loss, bought expiry
     c_sums = [
         sum(int(by_pk[(sh, sd, "SB_B4")]["target_buyer_u_fen"]) - int(by_pk[(sh, sd, "REF_B2_S2")]["target_buyer_u_fen"]) for sh in ALL_SHOCKS)
         for sd in range(4001, 4121)
     ]
-    c_prim = boot10k(c_sums, divisor=5.0)
+    c_prim = boot10k(c_sums, divisor=5.0, digits=2)
     b4_abs = sum(int(by_pk[(sh, sd, "SB_B4")]["target_abs_loss"]) for sh in ALL_SHOCKS for sd in range(4001, 4121))
     r_abs = sum(int(by_pk[(sh, sd, "REF_B2_S2")]["target_abs_loss"]) for sh in ALL_SHOCKS for sd in range(4001, 4121))
     b4_exp = sum(int(by_pk[(sh, sd, "SB_B4")]["target_bought_expired_bp"]) for sh in ALL_SHOCKS for sd in range(4001, 4121))
@@ -475,28 +660,98 @@ def main() -> int:
     r_exp = sum(int(by_pk[(sh, sd, "REF_B2_S2")]["target_bought_expired_bp"]) for sh in ALL_SHOCKS for sd in range(4001, 4121))
     r_bgt = sum(int(by_pk[(sh, sd, "REF_B2_S2")]["target_bought_total_bp"]) for sh in ALL_SHOCKS for sd in range(4001, 4121))
 
-    # 5. Recompute post-hoc fee stress test at 100 bps, c_ok=10, c_fail=15 directly from price_freq + seed_metrics!
-    def calc_fee(arm: str, sh_list: tuple[str, ...], bps: int, c_ok: int, c_fail: int) -> dict:
-        nw = 120 * len(sh_list)
-        st = sum(int(by_pk[(sh, sd, arm)]["settled_count"]) for sh in sh_list for sd in range(4001, 4121))
-        fl = sum(int(by_pk[(sh, sd, arm)]["failed_count"]) for sh in sh_list for sd in range(4001, 4121))
-        w_tot = sum(int(by_pk[(sh, sd, arm)]["welfare_fen"]) for sh in sh_list for sd in range(4001, 4121))
-        paid = sum(p * cnt for sh in sh_list for p, cnt in freq_by_arm_sh[(arm, sh)])
-        fee = sum(((p * bps) // 10000) * cnt for sh in sh_list for p, cnt in freq_by_arm_sh[(arm, sh)])
-        cost = st * c_ok + fl * c_fail
-        contrib = fee - cost
-        min_bps = next(
-            b for b in range(0, 10001)
-            if sum(((p * b) // 10000) * cnt for sh in sh_list for p, cnt in freq_by_arm_sh[(arm, sh)]) >= cost
-        )
-        return {"locks": st + fl, "settled": st, "failed": fl, "paid": paid, "fee": fee, "cost": cost, "contrib": contrib, "per_world": round(contrib / nw, 3), "min_bps": min_bps, "w_tot": w_tot}
+    # 7. Exhaustively verify ALL 384 grid cells, 48 breakeven bps, seller-after-fee & exact integer fixed-cost coverages!
+    summ = json.loads((pub_dir / "business_v05_summary.json").read_text(encoding="utf-8"))
+    grid = summ["fee_stress_test"]["grid"]
+    be_tbl = summ["fee_stress_test"]["min_breakeven_bps"]
+    cells_checked = 0
+    be_checked = 0
+    for cid, c_ok, c_fail in COST_SCENARIOS:
+        for sc_id, sh_list in SCOPES:
+            nw = 120 * len(sh_list)
+            for arm in ("REF_B2_S2", "MW_B4_S4"):
+                st = sum(int(by_pk[(sh, sd, arm)]["settled_count"]) for sh in sh_list for sd in range(4001, 4121))
+                fl = sum(int(by_pk[(sh, sd, arm)]["failed_count"]) for sh in sh_list for sd in range(4001, 4121))
+                w_tot = sum(int(by_pk[(sh, sd, arm)]["welfare_fen"]) for sh in sh_list for sd in range(4001, 4121))
+                paid = sum(p * cnt for sh in sh_list for p, cnt in freq_by_arm_sh[(arm, sh)])
+                vc = st * c_ok + fl * c_fail
+                exp_be = 0 if vc <= 0 else next(
+                    b for b in range(0, 10001)
+                    if sum(((p * b) // 10000) * cnt for sh in sh_list for p, cnt in freq_by_arm_sh[(arm, sh)]) >= vc
+                )
+                if be_tbl[cid][sc_id][arm] != exp_be:
+                    errs.append(f"Breakeven bps mismatch ({cid}/{sc_id}/{arm}): stored={be_tbl[cid][sc_id][arm]} != {exp_be}")
+                be_checked += 1
 
-    r_all = calc_fee("REF_B2_S2", ALL_SHOCKS, 100, 10, 15)
-    m_all = calc_fee("MW_B4_S4", ALL_SHOCKS, 100, 10, 15)
-    m_base = calc_fee("MW_B4_S4", ("BASE",), 100, 10, 15)
-    m_slow = calc_fee("MW_B4_S4", ("SLOW_DELIVERY",), 100, 10, 15)
+                for bps in FEE_RATES_BPS:
+                    ev = grid[cid][sc_id][arm][str(bps)]
+                    fee = sum(((p * bps) // 10000) * cnt for sh in sh_list for p, cnt in freq_by_arm_sh[(arm, sh)])
+                    contrib = fee - vc
+                    if (
+                        ev["settled"] != st
+                        or ev["failed"] != fl
+                        or ev["gross_paid_fen"] != paid
+                        or ev["fee_revenue_fen"] != fee
+                        or ev["variable_cost_fen"] != vc
+                        or ev["contribution_fen"] != contrib
+                        or ev["contribution_per_world_fen"] != round(contrib / float(nw), 3)
+                        or ev["total_system_net_fen"] != w_tot - vc
+                    ):
+                        errs.append(f"Grid cell mismatch ({cid}/{sc_id}/{arm}/{bps})")
+                    # Seller worse-off before/after fee
+                    w_bef = w_aft = tot_s = 0
+                    for sh in sh_list:
+                        for u_s, u_n, pays in sellers_by_arm_sh[(arm, sh)]:
+                            tot_s += 1
+                            if u_s < u_n:
+                                w_bef += 1
+                            if (u_s - sum((p * bps) // 10000 for p in pays)) < u_n:
+                                w_aft += 1
+                    sw = ev["seller_worse_vs_n"]
+                    if sw["before_num"] != w_bef or sw["after_num"] != w_aft or sw["den"] != tot_s:
+                        errs.append(f"Seller worse_vs_n after-fee mismatch ({cid}/{sc_id}/{arm}/{bps})")
+                    # Exact integer ceiling fixed-cost coverage!
+                    for fc_id, fc_fen in FIXED_COSTS:
+                        cov = ev["fixed_cost_coverage"][fc_id]
+                        exp_w = ((fc_fen * nw + contrib - 1) // contrib) if contrib > 0 else None
+                        exp_s = ((fc_fen * st + contrib - 1) // contrib) if (contrib > 0 and st > 0) else None
+                        if cov["worlds_needed"] != exp_w or cov["settled_trades_needed"] != exp_s:
+                            errs.append(
+                                f"Fixed-cost coverage mismatch ({cid}/{sc_id}/{arm}/{bps}/{fc_id}): "
+                                f"stored=({cov['worlds_needed']},{cov['settled_trades_needed']}) != ({exp_w},{exp_s})"
+                            )
+                    cells_checked += 1
 
-    # 6. Recompute D3 G2->G1->M from group_d3_e_grid_summary.csv
+    # 8. Verify 4-group lot attribution & seed-level bootstrap CIs (100, 300, 301 bps)
+    attr = summ["fee_stress_test"]["lot_pair_attribution_100bps_10_15"]["groups"]
+    for grp in ("both_settled", "m_only_settled", "r_only_settled", "neither_settled"):
+        g = lp_groups[grp]
+        ag = attr[grp]
+        if (
+            ag["lot_count"] != g["n"]
+            or ag["r_paid_fen"] != g["r_paid"]
+            or ag["m_paid_fen"] != g["m_paid"]
+            or ag["delta_welfare_fen"] != g["dw"]
+            or ag["delta_contrib_fen"] != g["dc"]
+        ):
+            errs.append(f"Lot-pair attribution summary mismatch on {grp}")
+
+    bs_tbl = summ["fee_stress_test"]["m_minus_r_bootstrap_10k"]
+    for bps in (100, 300, 301):
+        seed_diffs = []
+        for sd in range(4001, 4121):
+            tot_d = 0
+            for rs, rf, rp, ms, mf, mp in lp_by_seed[sd]:
+                rc = (rp * bps // 10000) - (rs * 10 + rf * 15)
+                mc = (mp * bps // 10000) - (ms * 10 + mf * 15)
+                tot_d += mc - rc
+            seed_diffs.append(tot_d)
+        exp_bs = boot10k(seed_diffs, divisor=5.0, digits=3)
+        st_bs = bs_tbl[str(bps)]
+        if st_bs["mean"] != exp_bs["mean"] or st_bs["ci95"] != exp_bs["ci95"] or st_bs["wtl"] != exp_bs["wtl"]:
+            errs.append(f"Bootstrap M-R {bps} bps mismatch: stored={st_bs} != {exp_bs}")
+
+    # 9. Recompute D3 G2->G1->M from group_d3_e_grid_summary.csv
     d3_rows = read_csv(pub_dir / "group_d3_e_grid_summary.csv")
     d3_pk = set()
     d3_by = {}
@@ -507,33 +762,29 @@ def main() -> int:
             break
         d3_pk.add(k)
         d3_by[k] = r
-    d3_m_g1 = boot10k([int(d3_by[(sd, "M")]["welfare_fen"]) - int(d3_by[(sd, "G1")]["welfare_fen"]) for sd in range(5001, 5065)])
+    d3_m_g1 = boot10k([int(d3_by[(sd, "M")]["welfare_fen"]) - int(d3_by[(sd, "G1")]["welfare_fen"]) for sd in range(5001, 5065)], digits=2)
     g2_54 = sum(int(d3_by[(sd, "G2")]["settled_5400"]) for sd in range(5001, 5065))
     g1_54 = sum(int(d3_by[(sd, "G1")]["settled_5400"]) for sd in range(5001, 5065))
     m_54 = sum(int(d3_by[(sd, "M")]["settled_5400"]) for sd in range(5001, 5065))
     g1_36_to = sum(int(d3_by[(sd, "G1")]["timeout_3600"]) for sd in range(5001, 5065))
-
-    # 7. Cross-check against business_v05_summary.json!
-    summ = json.loads((pub_dir / "business_v05_summary.json").read_text(encoding="utf-8"))
     if summ["group_c_personal"]["five_shock_equal_weight"]["mean"] != c_prim["mean"]:
         errs.append("business_v05_summary group_c_personal mean mismatch")
-    ex_r = summ["fee_stress_test"]["example_100bps_10_15"]["FIVE_SHOCK_EQ"]["REF_B2_S2"]
-    ex_m = summ["fee_stress_test"]["example_100bps_10_15"]["FIVE_SHOCK_EQ"]["MW_B4_S4"]
-    if ex_r["fee_revenue_fen"] != r_all["fee"] or ex_r["variable_cost_fen"] != r_all["cost"] or ex_r["contribution_per_world_fen"] != r_all["per_world"]:
-        errs.append("business_v05_summary R 100bps mismatch vs raw CSVs")
-    if ex_m["fee_revenue_fen"] != m_all["fee"] or ex_m["variable_cost_fen"] != m_all["cost"] or ex_m["contribution_per_world_fen"] != m_all["per_world"]:
-        errs.append("business_v05_summary M 100bps mismatch vs raw CSVs")
     if summ["d3_grid_mechanism"]["M_minus_G1"]["mean"] != d3_m_g1["mean"]:
         errs.append("business_v05_summary D3 M-G1 mean mismatch")
 
     if errs:
-        print(json.dumps({"ok": False, "errors": errs}, ensure_ascii=False, indent=2), file=sys.stderr)
+        print(json.dumps({"ok": False, "errors": errs[:30]}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 1
 
+    ex_r = grid["base"]["FIVE_SHOCK_EQ"]["REF_B2_S2"]["100"]
+    ex_m = grid["base"]["FIVE_SHOCK_EQ"]["MW_B4_S4"]["100"]
+    ex_m_base = grid["base"]["BASE"]["MW_B4_S4"]["100"]
+    ex_m_slow = grid["base"]["SLOW_DELIVERY"]["MW_B4_S4"]["100"]
     print(f"[OK] 1. SHA256SUMS verified ({len(declared)} files)")
     print(f"[OK] 2. Group C personal: mean={c_prim['mean']:+.2f} CI95={c_prim['ci95']} | abs_loss R={r_abs}/600 -> B4={b4_abs}/600 | expiry R={r_exp}/{r_bgt} ({r_exp/r_bgt*100:.2f}%) -> B4={b4_exp}/{b4_bgt} ({b4_exp/b4_bgt*100:.2f}%)")
-    print(f"[OK] 3. Fee 100bps (10/15): R={r_all['per_world']:+.3f}/world (fee={r_all['fee']}, cost={r_all['cost']}) | M={m_all['per_world']:+.3f}/world (fee={m_all['fee']}, cost={m_all['cost']}) | M BASE={m_base['per_world']:+.3f} (min={m_base['min_bps']}bps) | M SLOW={m_slow['per_world']:+.3f} (min={m_slow['min_bps']}bps)")
-    print(f"[OK] 4. D3 2h->1h->0.5h: 1.5h settled {g2_54}->{g1_54}->{m_54} | M-G1={d3_m_g1['mean']:+.2f} {d3_m_g1['ci95']} | G1 1h zero-window timeouts={g1_36_to}")
+    print(f"[OK] 3. Fee 100bps (10/15): R={ex_r['contribution_per_world_fen']:+.3f}/world (fee={ex_r['fee_revenue_fen']}, cost={ex_r['variable_cost_fen']}) | M={ex_m['contribution_per_world_fen']:+.3f}/world (fee={ex_m['fee_revenue_fen']}, cost={ex_m['variable_cost_fen']}) | M BASE={ex_m_base['contribution_per_world_fen']:+.3f} (min={be_tbl['base']['BASE']['MW_B4_S4']}bps) | M SLOW={ex_m_slow['contribution_per_world_fen']:+.3f} (min={be_tbl['base']['SLOW_DELIVERY']['MW_B4_S4']}bps)")
+    print(f"[OK] 4. Exhaustive check: {cells_checked}/384 grid cells, {be_checked}/48 breakevens, 14400 seller rows, 7200 lot pairs (both={lp_groups['both_settled']['dc']:+d}, m_only={lp_groups['m_only_settled']['dc']:+d}, r_only={lp_groups['r_only_settled']['dc']:+d}, neither={lp_groups['neither_settled']['dc']:+d}), 100/300/301 bootstrap CIs")
+    print(f"[OK] 5. D3 2h->1h->0.5h: 1.5h settled {g2_54}->{g1_54}->{m_54} | M-G1={d3_m_g1['mean']:+.2f} {d3_m_g1['ci95']} | G1 1h zero-window timeouts={g1_36_to}")
     return 0
 
 
@@ -859,14 +1110,15 @@ def analyze_v05_business(
                         c_fail_fen=c_fl,
                     )
                     ev["seller_worse_vs_n"] = seller_worse_after_fee(arm, sh_list, bps)
-                    # Fixed cost coverage (both per-world and per-settled-trade, null if contribution <= 0!)
+                    # Fixed cost coverage using EXACT integer ceiling arithmetic (zero rounding drift!)
                     cov = {}
                     for fc in FIXED_COST_SCENARIOS_FEN:
-                        if ev["contribution_per_world_fen"] > 0:
+                        cf = ev["contribution_fen"]
+                        if cf > 0:
                             cov[fc["id"]] = {
                                 "fixed_fen": fc["fixed_fen"],
-                                "worlds_needed": math.ceil(fc["fixed_fen"] / ev["contribution_per_world_fen"]),
-                                "settled_trades_needed": math.ceil(fc["fixed_fen"] / ev["contribution_per_settled_fen"]) if ev["contribution_per_settled_fen"] and ev["contribution_per_settled_fen"] > 0 else None,
+                                "worlds_needed": (fc["fixed_fen"] * nw + cf - 1) // cf,
+                                "settled_trades_needed": ((fc["fixed_fen"] * n_st + cf - 1) // cf) if n_st > 0 else None,
                                 "feasible": True,
                             }
                         else:
@@ -880,7 +1132,155 @@ def analyze_v05_business(
                     ev["fixed_cost_coverage"] = cov
                     grid_results[cid][sc_id][arm][str(bps)] = ev
 
-    # Extract explicit 100 bps (c_ok=10, c_fail=15) spotlight & M-R decomposition (and per-seed bootstrap on contribution diff!)
+    # Lot-level paired attribution on (shock_name, master_seed, lot_id) for R=REF_B2_S2 vs M=MW_B4_S4
+    lot_pair_rows: list[dict[str, Any]] = []
+    lp_groups: dict[str, dict[str, Any]] = {
+        k: {"lot_count": 0, "r_paid_fen": 0, "m_paid_fen": 0, "delta_welfare_fen": 0, "delta_contrib_fen": 0, "m_entry_3h_count": 0}
+        for k in ("both_settled", "m_only_settled", "r_only_settled", "neither_settled")
+    }
+    lp_by_seed: dict[int, list[tuple[int, int, int, int, int, int]]] = defaultdict(list)
+
+    for sh in ALL_SHOCKS:
+        for sd in range(4001, 4121):
+            rk_r = f"{sh}__s{sd}__REF_B2_S2"
+            rk_m = f"{sh}__s{sd}__MW_B4_S4"
+            lots_r = {l["lot_id"]: l for l in c_lots_by_rk[rk_r]}
+            lots_m = {l["lot_id"]: l for l in c_lots_by_rk[rk_m]}
+            if set(lots_r.keys()) != set(lots_m.keys()):
+                raise AssertionError(f"Lot key mismatch on {(sh, sd)}")
+
+            def _index_lot_trades(trs: list[dict[str, str]]) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+                sp: dict[str, int] = {}
+                sf: dict[str, int] = {}
+                fc: dict[str, int] = defaultdict(int)
+                for t in trs:
+                    lid = t["lot_id"]
+                    if t["status"] == "SETTLED":
+                        if lid in sp:
+                            raise AssertionError(f"Duplicate SETTLED trade for lot {lid}")
+                        sp[lid] = int(t["actual_paid_fen"])
+                        sf[lid] = int(t["buyer_friction_fen"])
+                    else:
+                        if int(t["actual_paid_fen"]) != 0:
+                            raise AssertionError(f"Non-zero actual_paid_fen on non-settled trade for {lid}")
+                        fc[lid] += 1
+                return sp, sf, fc
+
+            r_sp, r_sf, r_fc = _index_lot_trades(c_trades_by_rk[rk_r])
+            m_sp, m_sf, m_fc = _index_lot_trades(c_trades_by_rk[rk_m])
+            sum_rw = sum_mw = 0
+            for idx_slot, lid in enumerate(sorted(lots_r.keys()), start=1):
+                lr, lm = lots_r[lid], lots_m[lid]
+                for fld in ("seller_user_id", "contract_type", "initial_units", "available_at_s", "quota_expires_at_s", "entry_term_s"):
+                    if lr[fld] != lm[fld]:
+                        raise AssertionError(f"Paired lot metadata mismatch on {(sh, sd, lid, fld)}")
+                rs = 1 if lid in r_sp else 0
+                ms = 1 if lid in m_sp else 0
+                rp = r_sp.get(lid, 0)
+                mp = m_sp.get(lid, 0)
+                rf = int(r_fc.get(lid, 0))
+                mf = int(m_fc.get(lid, 0))
+                rw = int(lr["seller_self_task_value_fen"]) + int(lr["buyer_task_value_fen"]) - r_sf.get(lid, 0)
+                mw = int(lm["seller_self_task_value_fen"]) + int(lm["buyer_task_value_fen"]) - m_sf.get(lid, 0)
+                sum_rw += rw
+                sum_mw += mw
+                grp = "both_settled" if (rs and ms) else ("m_only_settled" if ms else ("r_only_settled" if rs else "neither_settled"))
+                rc100 = (rp * 100 // 10000) - (rs * 10 + rf * 15)
+                mc100 = (mp * 100 // 10000) - (ms * 10 + mf * 15)
+                g = lp_groups[grp]
+                g["lot_count"] += 1
+                g["r_paid_fen"] += rp
+                g["m_paid_fen"] += mp
+                g["delta_welfare_fen"] += mw - rw
+                g["delta_contrib_fen"] += mc100 - rc100
+                if grp == "m_only_settled" and int(lr["entry_term_s"]) == 10800:
+                    g["m_entry_3h_count"] += 1
+                lp_by_seed[sd].append((rs, rf, rp, ms, mf, mp))
+                lot_pair_rows.append(
+                    {
+                        "shock_name": sh,
+                        "master_seed": sd,
+                        "lot_slot": f"L{idx_slot:02d}",
+                        "contract_type": lr["contract_type"],
+                        "entry_term_s": int(lr["entry_term_s"]),
+                        "pair_group": grp,
+                        "r_settled": rs,
+                        "r_failed": rf,
+                        "r_paid_fen": rp,
+                        "r_welfare_fen": rw,
+                        "m_settled": ms,
+                        "m_failed": mf,
+                        "m_paid_fen": mp,
+                        "m_welfare_fen": mw,
+                    }
+                )
+            if sum_rw != int(c_runs[rk_r]["welfare_fen"]) or sum_mw != int(c_runs[rk_m]["welfare_fen"]):
+                raise AssertionError(f"Per-world lot welfare sum mismatch on {(sh, sd)}")
+
+    _write_csv(out_dir / "group_c_lot_pairs.csv", list(lot_pair_rows[0].keys()), lot_pair_rows)
+
+    tot_dw = sum(g["delta_welfare_fen"] for g in lp_groups.values())
+    tot_dc = sum(g["delta_contrib_fen"] for g in lp_groups.values())
+    both_g = lp_groups["both_settled"]
+    monly_g = lp_groups["m_only_settled"]
+    lot_pair_attribution = {
+        "nature": "基于 (shock_name, master_seed, lot_id) 逐包配对的事后会计分解（100 bps, c_ok=10, c_fail=15，600 世界合计），各组贡献差已含该组失败成本；不宣称各分组为独立因果效应。",
+        "groups": {
+            k: {
+                **v,
+                "r_avg_paid_fen": round(v["r_paid_fen"] / v["lot_count"], 2) if (k in ("both_settled", "r_only_settled") and v["lot_count"] > 0) else 0.0,
+                "m_avg_paid_fen": round(v["m_paid_fen"] / v["lot_count"], 2) if (k in ("both_settled", "m_only_settled") and v["lot_count"] > 0) else 0.0,
+                "share_of_total_delta_welfare_pct": round(v["delta_welfare_fen"] / tot_dw * 100.0, 2) if tot_dw else 0.0,
+                "share_of_total_delta_contrib_pct": round(v["delta_contrib_fen"] / tot_dc * 100.0, 2) if tot_dc else 0.0,
+            }
+            for k, v in lp_groups.items()
+        },
+        "total": {
+            "lot_count": sum(g["lot_count"] for g in lp_groups.values()),
+            "delta_welfare_fen": tot_dw,
+            "delta_contrib_fen": tot_dc,
+        },
+        "key_facts": {
+            "m_only_settled_avg_price_fen": round(monly_g["m_paid_fen"] / monly_g["lot_count"], 2),
+            "m_only_settled_3h_count": monly_g["m_entry_3h_count"],
+            "m_only_welfare_share_pct": round(monly_g["delta_welfare_fen"] / tot_dw * 100.0, 2),
+            "both_settled_r_avg_price_fen": round(both_g["r_paid_fen"] / both_g["lot_count"], 2),
+            "both_settled_m_avg_price_fen": round(both_g["m_paid_fen"] / both_g["lot_count"], 2),
+            "both_settled_contrib_drop_share_pct": round(both_g["delta_contrib_fen"] / tot_dc * 100.0, 2),
+        },
+    }
+
+    # Exact 10k seed-level bootstrap CIs for M - R contribution at 100, 300, 301 bps (seeds 4001..4120 ascending)
+    m_minus_r_bootstrap_10k: dict[str, Any] = {}
+    for bps in (100, 300, 301):
+        seed_diffs = []
+        for sd in range(4001, 4121):
+            tot_d = 0
+            for rs, rf, rp, ms, mf, mp in lp_by_seed[sd]:
+                rc = (rp * bps // 10000) - (rs * 10 + rf * 15)
+                mc = (mp * bps // 10000) - (ms * 10 + mf * 15)
+                tot_d += mc - rc
+            seed_diffs.append(tot_d)
+        m_minus_r_bootstrap_10k[str(bps)] = _boot10k_3dp(seed_diffs, divisor=5.0)
+
+    # Full 0..500 bps integer lead scan across all 4 cost scenarios x 6 scopes
+    lead_scan_0_500: dict[str, Any] = {}
+    for c_sc in COST_SCENARIOS:
+        cid = c_sc["id"]
+        c_ok, c_fl = int(c_sc["c_ok_fen"]), int(c_sc["c_fail_fen"])
+        lead_scan_0_500[cid] = {}
+        for sc_id, _ in scopes:
+            r_st, r_fl, nw, _ = counts_by_arm_scope[("REF_B2_S2", sc_id)]
+            m_st, m_fl, _, _ = counts_by_arm_scope[("MW_B4_S4", sc_id)]
+            lead_scan_0_500[cid][sc_id] = _scan_lead_0_500(
+                r_prices=prices_by_arm_scope[("REF_B2_S2", sc_id)],
+                m_prices=prices_by_arm_scope[("MW_B4_S4", sc_id)],
+                r_var_cost=r_st * c_ok + r_fl * c_fl,
+                m_var_cost=m_st * c_ok + m_fl * c_fl,
+                n_worlds=nw,
+            )
+
+    # Extract explicit 100 bps (c_ok=10, c_fail=15) spotlight & M-R decomposition
     ex_100 = {
         sc_id: {
             "REF_B2_S2": grid_results["base"][sc_id]["REF_B2_S2"]["100"],
@@ -890,18 +1290,7 @@ def analyze_v05_business(
     }
     r100 = ex_100["FIVE_SHOCK_EQ"]["REF_B2_S2"]
     m100 = ex_100["FIVE_SHOCK_EQ"]["MW_B4_S4"]
-    # Exact rate threshold where M contribution >= R contribution at c_ok=10, c_fail=15
-    m_beats_r_bps = next(
-        (
-            bps
-            for bps in range(0, 10001)
-            if (
-                sum(((p * bps) // 10000) for p in prices_by_arm_scope[("MW_B4_S4", "FIVE_SHOCK_EQ")]) - m100["variable_cost_fen"]
-                >= sum(((p * bps) // 10000) for p in prices_by_arm_scope[("REF_B2_S2", "FIVE_SHOCK_EQ")]) - r100["variable_cost_fen"]
-            )
-        ),
-        None,
-    )
+    base_eq_scan = lead_scan_0_500["base"]["FIVE_SHOCK_EQ"]
     m_minus_r_100_decomp = {
         "delta_fee_fen": m100["fee_revenue_fen"] - r100["fee_revenue_fen"],
         "delta_cost_ok_fen": m100["cost_ok_fen"] - r100["cost_ok_fen"],
@@ -910,12 +1299,18 @@ def analyze_v05_business(
         "delta_contrib_per_world_fen": round((m100["contribution_fen"] - r100["contribution_fen"]) / 600.0, 3),
         "r_avg_settled_price_fen": round(r100["gross_paid_fen"] / r100["settled"], 2),
         "m_avg_settled_price_fen": round(m100["gross_paid_fen"] / m100["settled"], 2),
-        "incremental_settled_trades": m100["settled"] - r100["settled"],
-        "incremental_avg_price_fen": round((m100["gross_paid_fen"] - r100["gross_paid_fen"]) / (m100["settled"] - r100["settled"]), 2),
-        "min_bps_where_M_ge_R_at_base_cost": m_beats_r_bps,
+        "net_settled_trades_delta": m100["settled"] - r100["settled"],
+        "net_gmv_delta_per_net_trade_delta_fen": round((m100["gross_paid_fen"] - r100["gross_paid_fen"]) / (m100["settled"] - r100["settled"]), 2),
+        "m_only_settled_avg_price_fen": lot_pair_attribution["key_facts"]["m_only_settled_avg_price_fen"],
+        "both_settled_r_avg_price_fen": lot_pair_attribution["key_facts"]["both_settled_r_avg_price_fen"],
+        "both_settled_m_avg_price_fen": lot_pair_attribution["key_facts"]["both_settled_m_avg_price_fen"],
+        "first_m_gt_r_bps_base_eq": base_eq_scan["first_m_gt_r_bps"],
+        "sustained_m_gt_r_start_bps_base_eq": base_eq_scan["sustained_m_gt_r_start_bps"],
         "reversal_threshold_note": (
-            f"固定 c_ok=10, c_fail=15 时，需将费率提高至至少 {m_beats_r_bps} bps 以上或大幅压低单笔处理成本，"
-            "M 相对 R 的五情景均摊贡献才由负转正；具体见成本敏感性表。"
+            f"在基准教学成本（c_ok=10, c_fail=15）与五情景等权下，M 于 {base_eq_scan['first_m_gt_r_bps']} bps 首次严格高于 R，"
+            f"300 bps 微回落，自 {base_eq_scan['sustained_m_gt_r_start_bps']}–500 bps 连续领先（但 301 bps 种子级 95% 区间跨零）；"
+            "慢交割（SLOW_DELIVERY）下 301 bps 时 M 仍落后 R 21.258 分/世界，需至 427 bps 首次领先、441–500 bps 连续领先。"
+            "以上均为冻结成交路径下的事后会计分解，不含真实价格弹性，不能视作统计显著或最优费率。"
         ),
     }
 
@@ -1049,6 +1444,9 @@ def analyze_v05_business(
             "fixed_cost_scenarios": FIXED_COST_SCENARIOS_FEN,
             "example_100bps_10_15": ex_100,
             "m_minus_r_100bps_decomp": m_minus_r_100_decomp,
+            "lot_pair_attribution_100bps_10_15": lot_pair_attribution,
+            "m_minus_r_bootstrap_10k": m_minus_r_bootstrap_10k,
+            "lead_scan_0_500": lead_scan_0_500,
             "min_breakeven_bps": breakeven_table,
             "grid": grid_results,
         },
@@ -1115,7 +1513,8 @@ def main() -> int:
     print(
         f"[analyze_v05_business] OK | elapsed={summ['runtime_measurement']['local_analysis_elapsed_s']}s | "
         f"R_100={r100['contribution_per_world_fen']:+.3f}/w | M_100={m100['contribution_per_world_fen']:+.3f}/w | "
-        f"M_beats_R_bps={summ['fee_stress_test']['m_minus_r_100bps_decomp']['min_bps_where_M_ge_R_at_base_cost']} | "
+        f"first_lead={summ['fee_stress_test']['m_minus_r_100bps_decomp']['first_m_gt_r_bps_base_eq']}bps | "
+        f"sustained={summ['fee_stress_test']['m_minus_r_100bps_decomp']['sustained_m_gt_r_start_bps_base_eq']}bps | "
         f"out={args.out_dir}"
     )
     return 0

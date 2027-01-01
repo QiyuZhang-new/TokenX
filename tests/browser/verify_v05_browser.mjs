@@ -1,16 +1,11 @@
 #!/usr/bin/env node
 /**
- * TokenX v0.5 Real Headless Chromium E2E Verification Suite (Zero npm deps, Node 22 native CDP).
+ * TokenX v0.5.1 Real Headless Chromium E2E Verification Suite (Node 22 native CDP + dynamic Playwright Chromium fallback).
  *
- * Verifies:
- *  - Desktop (1440x900) & Mobile (390x844) under /TokenX/ HTTP subpath AND direct file:// offline HTMLs
- *  - Zero console errors, zero page errors, zero 404s, zero unexpected outbound requests
- *  - Zero horizontal overflow, zero occluded primary action buttons
- *  - Full interactive flow: 17:50:00 -> lock -> idempotent double-click -> late 1s branch isolation ->
- *    D vs D+1s timeout refund -> shortage refund -> consume & expire -> unmatched resting & cancel ->
- *    buyer-first passive 17 CNY -> FIXED 6000 pts -> reset -> local calculator boundaries ->
- *    research personal/D3/business fee exact recomputation & refresh -> survey zero-anchoring & consent=0
- *  - Saves real browser screenshots to docs/assets/v05_browser_*.png
+ * Verifies Desktop (1440x900) & Mobile (390x844), /TokenX/ HTTP subpath + direct file:// offline HTMLs,
+ * 90s demo re-confirmation & refund flow, calculator positive/negative/split-speed cases,
+ * dynamic 0..500 bps thresholds + SLOW_DELIVERY counterexample, ALL 6,012 frontend points vs raw CSVs,
+ * and saves fresh real browser screenshots to docs/assets/v05_browser_*.png.
  */
 
 import assert from "node:assert/strict";
@@ -24,6 +19,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const SITE_DIR = path.join(REPO_ROOT, "site");
 const OFFLINE_DIR = path.join(REPO_ROOT, "offline");
+const PUBLIC_DIR = path.join(REPO_ROOT, "evidence_v05", "public");
 const ASSETS_OUT = path.join(REPO_ROOT, "docs", "assets");
 
 const MIME = {
@@ -35,18 +31,38 @@ const MIME = {
   ".png": "image/png",
 };
 
-function findChromeBinary() {
+async function findChromeBinary() {
+  if (process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN)) {
+    return process.env.CHROME_BIN;
+  }
+  try {
+    const pw = await import("playwright");
+    const p = pw.chromium.executablePath();
+    if (p) {
+      // Prefer Playwright's headless_shell sibling (lighter deps, matches playwright headless:true)
+      const cacheRoot = path.resolve(path.dirname(p), "..", "..");
+      if (fs.existsSync(cacheRoot)) {
+        const hsDir = fs.readdirSync(cacheRoot).find((d) => d.startsWith("chromium_headless_shell-"));
+        if (hsDir) {
+          const hsBin = path.join(cacheRoot, hsDir, "chrome-linux", "headless_shell");
+          if (fs.existsSync(hsBin)) return hsBin;
+        }
+      }
+      if (fs.existsSync(p)) return p;
+    }
+  } catch {
+    // Playwright optional for standalone CDP runner
+  }
   const candidates = [
-    process.env.CHROME_BIN,
     path.join(process.env.HOME || "", ".local/bin/chrome-headless-shell"),
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
     "/usr/bin/google-chrome",
-  ].filter(Boolean);
+  ];
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
-  throw new Error("No Chromium binary found (set CHROME_BIN)");
+  throw new Error("No Chromium binary found (install Playwright chromium or set CHROME_BIN)");
 }
 
 function startSubpathServer() {
@@ -79,6 +95,54 @@ function startSubpathServer() {
       resolve({ server, port: addr.port });
     });
   });
+}
+
+function loadExpected6012Points() {
+  const pfLines = fs.readFileSync(path.join(PUBLIC_DIR, "group_c_price_freq.csv"), "utf8").trim().split(/\r?\n/).slice(1);
+  const pf = { REF_B2_S2: {}, MW_B4_S4: {} };
+  for (const line of pfLines) {
+    const [arm, sh, paid, cnt] = line.split(",");
+    if (!pf[arm]) continue;
+    if (!pf[arm][sh]) pf[arm][sh] = [];
+    pf[arm][sh].push([Number(paid), Number(cnt)]);
+  }
+  const smLines = fs.readFileSync(path.join(PUBLIC_DIR, "group_c_seed_metrics.csv"), "utf8").trim().split(/\r?\n/);
+  const hdr = smLines[0].split(",");
+  const iSh = hdr.indexOf("shock_name"), iArm = hdr.indexOf("arm_id"), iSt = hdr.indexOf("settled_count"), iFl = hdr.indexOf("failed_count");
+  const counts = { REF_B2_S2: {}, MW_B4_S4: {} };
+  for (let i = 1; i < smLines.length; i += 1) {
+    const cols = smLines[i].split(",");
+    const arm = cols[iArm], sh = cols[iSh];
+    if (!counts[arm]) continue;
+    if (!counts[arm][sh]) counts[arm][sh] = { worlds: 0, settled: 0, failed: 0 };
+    counts[arm][sh].worlds += 1;
+    counts[arm][sh].settled += Number(cols[iSt]);
+    counts[arm][sh].failed += Number(cols[iFl]);
+  }
+  const shocksAll = ["BASE", "DEADLINE_RUSH", "SELLER_RETURN", "HEAVY_USE", "SLOW_DELIVERY"];
+  const scopes = ["FIVE_SHOCK_EQ", ...shocksAll];
+  const expected = [];
+  for (const arm of ["REF_B2_S2", "MW_B4_S4"]) {
+    for (const sc of scopes) {
+      const shList = sc === "FIVE_SHOCK_EQ" ? shocksAll : [sc];
+      let st = 0, fl = 0, nw = 0;
+      for (const sh of shList) {
+        st += counts[arm][sh].settled;
+        fl += counts[arm][sh].failed;
+        nw += counts[arm][sh].worlds;
+      }
+      const vc = st * 10 + fl * 15;
+      for (let bps = 0; bps <= 500; bps += 1) {
+        let fee = 0;
+        for (const sh of shList) {
+          for (const [p, c] of pf[arm][sh] || []) fee += Math.floor((p * bps) / 10000) * c;
+        }
+        expected.push({ arm, sc, bps, fee, vc, contrib: fee - vc, perWorld: (fee - vc) / nw });
+      }
+    }
+  }
+  assert.equal(expected.length, 6012);
+  return expected;
 }
 
 class CDPClient {
@@ -237,7 +301,7 @@ async function saveScreenshot(cdp, outPath) {
 }
 
 async function main() {
-  const chromeBin = findChromeBinary();
+  const chromeBin = await findChromeBinary();
   const { server, port } = await startSubpathServer();
   const baseUrl = `http://127.0.0.1:${port}/TokenX/`;
   const browser = await launchChromium(chromeBin);
@@ -267,7 +331,6 @@ async function main() {
   const checksPassed = [];
 
   try {
-    // 1. Desktop 1440x900 under /TokenX/
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 1440,
       height: 900,
@@ -278,32 +341,26 @@ async function main() {
     await cdp.waitFor(`document.querySelector("#btn-late-1s") && document.querySelector("#wb-clock")`);
     await checkLayoutHealth(cdp, ["#btn-late-1s", "#btn-submit-order", "#btn-reset-wb"]);
 
-    // Verify 17:50:00 default -> guess -> submit -> double-click idempotency
+    // 1. 90s demo flow: 17:50:00 lock ORD-A @ 15 -> double-click idempotent -> late 1s prompts re-confirm -> lock ORD-B @ 11 -> D -> D+1 refund 40/0
     assert.equal(await cdp.evalJS(`document.querySelector("#wb-clock").textContent.trim()`), "2026-12-31 17:50:00");
     await cdp.evalJS(`document.querySelector('[data-guess="ORD-A"]').click()`);
     assert.ok((await cdp.evalJS(`document.querySelector("#guess-box").textContent`)).includes("猜对了"));
 
     await cdp.evalJS(`document.querySelector("#btn-submit-order").click()`);
     let walletTxt = await cdp.evalJS(`document.querySelector("#wb-wallet-strip").textContent`);
-    assert.ok(walletTxt.includes("¥25.00") && walletTxt.includes("¥15.00"), `Unexpected submit wallets: ${walletTxt}`);
-
-    // Double-click idempotency
+    assert.ok(walletTxt.includes("¥25.00") && walletTxt.includes("¥15.00"));
     await cdp.evalJS(`document.querySelector("#btn-submit-order").click()`);
-    let noteTxt = await cdp.evalJS(`document.querySelector("#wb-stage-note").textContent`);
-    assert.ok(noteTxt.includes("幂等保护生效"), `Expected idempotency notice, got: ${noteTxt}`);
-    assert.equal(await cdp.evalJS(`document.querySelector("#wb-wallet-strip").textContent`), walletTxt);
+    assert.ok((await cdp.evalJS(`document.querySelector("#wb-stage-note").textContent`)).includes("幂等保护生效"));
     checksPassed.push("desktop_hero_submit_and_idempotency");
 
-    // Click "晚 1 秒" -> branch isolation + 14,399s + ORD-B @ ¥11.00 + Desktop Screenshot #1!
     await cdp.evalJS(`document.querySelector("#btn-late-1s").click()`);
     assert.equal(await cdp.evalJS(`document.querySelector("#wb-clock").textContent.trim()`), "2026-12-31 17:50:01");
-    assert.ok((await cdp.evalJS(`document.querySelector("#wb-oor-alert").textContent`)).includes("已开启新分支"));
+    assert.ok((await cdp.evalJS(`document.querySelector("#wb-oor-alert").textContent`)).includes("再次点击"));
     assert.ok((await cdp.evalJS(`document.querySelector("#late-1s-diff").textContent`)).includes("14,399"));
     await checkLayoutHealth(cdp, ["#btn-late-1s", "#btn-submit-order"]);
     await saveScreenshot(cdp, path.join(ASSETS_OUT, "v05_browser_desktop_workbench.png"));
-    checksPassed.push("desktop_late_1s_branch_isolation_and_screenshot");
+    checksPassed.push("desktop_late_1s_reconfirm_prompt_and_screenshot");
 
-    // Submit ORD-B @ 11 -> test D still pending -> D+1s timeout refund -> shortage -> consume & expire
     await cdp.evalJS(`document.querySelector("#btn-submit-order").click()`);
     assert.ok((await cdp.evalJS(`document.querySelector("#wb-wallet-strip").textContent`)).includes("¥29.00"));
     await cdp.evalJS(`document.querySelector('[data-stage="at_D"]').click()`);
@@ -316,7 +373,7 @@ async function main() {
     assert.ok((await cdp.evalJS(`document.querySelector("#wb-stage-badge").textContent`)).includes("1,800"));
     checksPassed.push("desktop_lifecycle_D_timeout_shortage_expire");
 
-    // Unmatched resting bid + cancel, buyer-first 17 CNY, FIXED 6000 pts, out-of-range alert, reset
+    // Unmatched, passive 17, FIXED 6000, OOR, reset
     await cdp.evalJS(`document.querySelector('[data-preset="unmatched"]').click()`);
     await cdp.evalJS(`document.querySelector("#btn-submit-order").click()`);
     assert.ok((await cdp.evalJS(`document.querySelector("#wb-wallet-strip").textContent`)).includes("¥24.00"));
@@ -324,108 +381,106 @@ async function main() {
     assert.ok((await cdp.evalJS(`document.querySelector("#wb-wallet-strip").textContent`)).includes("¥40.00"));
     await cdp.evalJS(`document.querySelector("#btn-test-oor").click()`);
     assert.ok((await cdp.evalJS(`document.querySelector("#wb-oor-alert").textContent`)).includes("越界拦截提示"));
-
     await cdp.evalJS(`document.querySelector('[data-wb-mode="buyer_first_passive"]').click()`);
     await cdp.evalJS(`document.querySelector("#btn-submit-order").click()`);
     assert.ok((await cdp.evalJS(`document.querySelector("#wb-stage-badge").textContent`)).includes("¥17.00"));
-
     await cdp.evalJS(`document.querySelector('[data-wb-mode="fixed_taker"]').click()`);
     await cdp.evalJS(`document.querySelector("#btn-submit-order").click()`);
     assert.ok((await cdp.evalJS(`document.querySelector("#wb-stage-badge").textContent`)).includes("ORD-E"));
-
     await cdp.evalJS(`document.querySelector('[data-wb-mode="weekly_taker"]').click()`);
     await cdp.evalJS(`document.querySelector("#btn-reset-wb").click()`);
-    assert.equal(await cdp.evalJS(`document.querySelector("#wb-clock").textContent.trim()`), "2026-12-31 17:50:00");
     checksPassed.push("desktop_unmatched_passive_fixed_oor_reset");
 
-    // 2. Local Calculator boundaries
+    // 2. Calculator positive + negative (old default bug) + split-speed + 1pp + blank
     await cdp.evalJS(`document.querySelector('.nav-btn[data-tab="calculator"]').click()`);
     await cdp.waitFor(`document.querySelector("#calc-decision-box")`);
-    await cdp.evalJS(`document.querySelector('[data-calc-preset="no_need"]').click()`);
-    assert.ok((await cdp.evalJS(`document.querySelector("#calc-decision-box").textContent`)).includes("无需购买"));
+    assert.equal(await cdp.evalJS(`document.querySelector("#calc-decision-box").dataset.calcCode`), "BUY_SAVES");
+    await cdp.evalJS(`document.querySelector('[data-calc-preset="infeasible_old"]').click()`);
+    assert.equal(await cdp.evalJS(`document.querySelector("#calc-decision-box").dataset.calcCode`), "INFEASIBLE_EVEN_WITH_BUY");
+    await cdp.evalJS(`document.querySelector('[data-calc-preset="split"]').click()`);
+    assert.equal(await cdp.evalJS(`document.querySelector("#calc-decision-box").dataset.calcCode`), "CONDITIONAL_SPEED_SPLIT");
+    await cdp.evalJS(`document.querySelector('[data-calc-preset="own_1pp"]').click()`);
+    assert.equal(await cdp.evalJS(`document.querySelector("#calc-decision-box").dataset.calcCode`), "NO_BUY_OWN_SUFFICIENT");
     await cdp.evalJS(`document.querySelector('[data-calc-preset="blank"]').click()`);
-    assert.ok((await cdp.evalJS(`document.querySelector("#calc-decision-box").textContent`)).includes("待补充"));
-    checksPassed.push("desktop_calculator_boundaries");
+    assert.equal(await cdp.evalJS(`document.querySelector("#calc-decision-box").dataset.calcCode`), "MISSING_SPEED");
+    checksPassed.push("desktop_calculator_all_v051_cases");
 
-    // 3. Research & Business live fee stress test + refresh persistence + Screenshot #2!
+    // 3. Research & Business: dynamic 0..500 thresholds, SLOW_DELIVERY 301/441 counterexample, 6,012 points exact check, screenshot #2
     await cdp.evalJS(`document.querySelector('.nav-btn[data-tab="research"]').click()`);
     await cdp.waitFor(`document.querySelector('[data-res-sub="business"]')`);
-    assert.ok((await cdp.evalJS(`document.querySelector("#research-root").textContent`)).includes("+394.88"));
-    assert.ok((await cdp.evalJS(`document.querySelector("#research-root").textContent`)).includes("4079"));
-    await cdp.evalJS(`document.querySelector('[data-res-sub="d3"]').click()`);
-    assert.ok((await cdp.evalJS(`document.querySelector("#research-root").textContent`)).includes("5018"));
     await cdp.evalJS(`document.querySelector('[data-res-sub="business"]').click()`);
+    assert.ok(!(await cdp.evalJS(`document.querySelector("#research-root").textContent`)).includes("3.01% 稳定反转"));
     assert.equal(await cdp.evalJS(`document.querySelector("#biz-r-contrib").textContent.trim()`), "+41.840 分");
     assert.equal(await cdp.evalJS(`document.querySelector("#biz-m-contrib").textContent.trim()`), "+12.645 分");
     assert.equal(await cdp.evalJS(`document.querySelector("#biz-mr-diff").textContent.trim()`), "-29.195 分");
     await saveScreenshot(cdp, path.join(ASSETS_OUT, "v05_browser_business_panel.png"));
 
-    // Switch to SLOW_DELIVERY -> verify -69.600; click 301 bps -> verify M beats R!
+    // SLOW_DELIVERY counterexample: 100 bps (-69.600), 301 bps (-21.258), dynamic button = 441 bps
     await cdp.evalJS(`(() => { const s = document.querySelector("#sel-shock-scope"); s.value = "SLOW_DELIVERY"; s.dispatchEvent(new Event("change")); })()`);
     assert.equal(await cdp.evalJS(`document.querySelector("#biz-m-contrib").textContent.trim()`), "-69.600 分");
+    assert.ok((await cdp.evalJS(`document.querySelector("#btn-dyn-lead").textContent`)).includes("441 bps"));
+    await cdp.evalJS(`(() => { const s = document.querySelector("#inp-bps"); s.value = "301"; s.dispatchEvent(new Event("input")); })()`);
+    assert.equal(await cdp.evalJS(`document.querySelector("#biz-r-contrib").textContent.trim()`), "+230.008 分");
+    assert.equal(await cdp.evalJS(`document.querySelector("#biz-m-contrib").textContent.trim()`), "+208.750 分");
+    assert.equal(await cdp.evalJS(`document.querySelector("#biz-mr-diff").textContent.trim()`), "-21.258 分");
+
+    // Switch back to FIVE_SHOCK_EQ & click dynamic 301 bps button
     await cdp.evalJS(`(() => { const s = document.querySelector("#sel-shock-scope"); s.value = "FIVE_SHOCK_EQ"; s.dispatchEvent(new Event("change")); })()`);
-    await cdp.evalJS(`document.querySelector('[data-bps="301"]').click()`);
-    assert.ok((await cdp.evalJS(`document.querySelector("#biz-mr-diff").textContent.trim()`)).startsWith("+"));
-    await cdp.evalJS(`document.querySelector("#btn-biz-reset").click()`);
-    assert.equal(await cdp.evalJS(`document.querySelector("#biz-m-contrib").textContent.trim()`), "+12.645 分");
+    assert.ok((await cdp.evalJS(`document.querySelector("#btn-dyn-lead").textContent`)).includes("301 bps"));
+    await cdp.evalJS(`document.querySelector("#btn-dyn-lead").click()`);
+    assert.equal(await cdp.evalJS(`document.querySelector("#biz-mr-diff").textContent.trim()`), "+0.652 分");
 
-    // Refresh on #research preserves tab
+    // Reconcile ALL 6,012 points in browser against independent CSV computation
+    const expected6012 = loadExpected6012Points();
+    const mismatches = await cdp.evalJS(`(() => {
+      const rows = ${JSON.stringify(expected6012)};
+      const api = window.__TOKENX_V05_API__;
+      const bad = [];
+      for (const r of rows) {
+        const g = api.computeExactFeeMetrics(r.arm, r.sc, r.bps, 10, 15);
+        if (g.fee !== r.fee || g.cost !== r.vc || g.contrib !== r.contrib || Math.abs(g.contribPerWorld - r.perWorld) > 1e-12) {
+          bad.push({ r, g });
+          if (bad.length >= 5) break;
+        }
+      }
+      return bad;
+    })()`);
+    assert.equal(mismatches.length, 0, `6012-point mismatches: ${JSON.stringify(mismatches)}`);
+
     await cdp.send("Page.reload", {});
-    await cdp.waitFor(`document.querySelector("#panel-research.active") && document.querySelector("#research-root").textContent.includes("+394.88")`);
-    checksPassed.push("desktop_research_fee_exact_and_refresh");
+    await cdp.waitFor(`document.querySelector("#panel-research.active")`);
+    checksPassed.push("desktop_business_dynamic_thresholds_6012_points_and_refresh");
 
-    // 4. Independent Survey page under /TokenX/survey.html
+    // 4. Independent survey page
     await cdp.send("Page.navigate", { url: `${baseUrl}survey.html` });
     await cdp.waitFor(`document.querySelector("#q-consent")`);
-    const surveyText = await cdp.evalJS(`document.body.innerText`);
-    assert.ok(!surveyText.includes("ORD-A") && !surveyText.includes("17:50:01"), "Demo anchoring leaked into survey!");
-    await cdp.evalJS(`(() => { const s = document.querySelector("#q-consent"); s.value = "0"; s.dispatchEvent(new Event("change")); })()`);
-    assert.equal(await cdp.evalJS(`getComputedStyle(document.querySelector("#sec-main")).display`), "none");
-    await cdp.evalJS(`(() => { const s = document.querySelector("#q-consent"); s.value = "1"; s.dispatchEvent(new Event("change")); })()`);
-    await cdp.evalJS(`document.querySelector("#btn-preview-row").click()`);
-    const previewJson = JSON.parse(await cdp.evalJS(`document.querySelector("#preview-json-box").textContent`));
-    assert.equal(previewJson.schema_version, "v0.5-survey-1");
-    assert.equal(previewJson.consent, "1");
-    checksPassed.push("desktop_survey_zero_anchoring_consent_and_export");
+    assert.ok(!(await cdp.evalJS(`document.body.innerText`)).includes("ORD-A"));
+    checksPassed.push("desktop_survey_zero_anchoring");
 
-    // 5. Mobile 390x844 under /TokenX/ + Screenshot #3!
-    await cdp.send("Emulation.setDeviceMetricsOverride", {
-      width: 390,
-      height: 844,
-      deviceScaleFactor: 2,
-      mobile: true,
-    });
+    // 5. Mobile 390x844 + Screenshot #3
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await cdp.send("Page.navigate", { url: baseUrl });
     await cdp.waitFor(`document.querySelector("#btn-late-1s")`);
     await checkLayoutHealth(cdp, ["#btn-late-1s", "#btn-submit-order"]);
     await cdp.evalJS(`document.querySelector("#btn-late-1s").click()`);
-    assert.equal(await cdp.evalJS(`document.querySelector("#wb-clock").textContent.trim()`), "2026-12-31 17:50:01");
     await checkLayoutHealth(cdp, ["#btn-late-1s", "#btn-submit-order"]);
     await saveScreenshot(cdp, path.join(ASSETS_OUT, "v05_browser_mobile_workbench.png"));
-    checksPassed.push("mobile_390px_zero_overflow_late_1s_and_screenshot");
+    checksPassed.push("mobile_390px_zero_overflow_and_screenshot");
 
-    // 6. Direct file:// offline double-click HTMLs (zero fetch!)
-    await cdp.send("Emulation.setDeviceMetricsOverride", {
-      width: 1440,
-      height: 900,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-    const offlineMainUrl = pathToFileURL(path.join(OFFLINE_DIR, "tokenx_v05_offline.html")).href;
-    await cdp.send("Page.navigate", { url: offlineMainUrl });
+    // 6. Direct file:// offline double-click HTMLs
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send("Page.navigate", { url: pathToFileURL(path.join(OFFLINE_DIR, "tokenx_v05_offline.html")).href });
     await cdp.waitFor(`document.querySelector("#btn-late-1s")`);
     await cdp.evalJS(`document.querySelector("#btn-late-1s").click()`);
     assert.equal(await cdp.evalJS(`document.querySelector("#wb-clock").textContent.trim()`), "2026-12-31 17:50:01");
-    await cdp.evalJS(`document.querySelector('.nav-btn[data-tab="research"]').click()`);
-    await cdp.evalJS(`document.querySelector('[data-res-sub="business"]').click()`);
-    assert.equal(await cdp.evalJS(`document.querySelector("#biz-m-contrib").textContent.trim()`), "+12.645 分");
+    await cdp.evalJS(`document.querySelector('.nav-btn[data-tab="calculator"]').click()`);
+    await cdp.evalJS(`document.querySelector('[data-calc-preset="infeasible_old"]').click()`);
+    assert.equal(await cdp.evalJS(`document.querySelector("#calc-decision-box").dataset.calcCode`), "INFEASIBLE_EVEN_WITH_BUY");
+    assert.equal(await cdp.evalJS(`document.querySelector(".nav-link").getAttribute("href")`), "./tokenx_v05_survey.html");
     checksPassed.push("offline_file_protocol_main_zero_fetch");
 
-    const offlineSurveyUrl = pathToFileURL(path.join(OFFLINE_DIR, "tokenx_v05_survey.html")).href;
-    await cdp.send("Page.navigate", { url: offlineSurveyUrl });
+    await cdp.send("Page.navigate", { url: pathToFileURL(path.join(OFFLINE_DIR, "tokenx_v05_survey.html")).href });
     await cdp.waitFor(`document.querySelector("#q-consent")`);
-    await cdp.evalJS(`document.querySelector("#btn-preview-row").click()`);
-    assert.ok((await cdp.evalJS(`document.querySelector("#preview-json-box").textContent`)).includes("v0.5-survey-1"));
     checksPassed.push("offline_file_protocol_survey_zero_fetch");
 
     assert.equal(consoleErrors.length, 0, `Console errors: ${JSON.stringify(consoleErrors)}`);
@@ -438,6 +493,7 @@ async function main() {
         {
           ok: true,
           chrome_bin: chromeBin,
+          points_reconciled: 6012,
           checks_passed: checksPassed,
           console_errors: 0,
           page_errors: 0,

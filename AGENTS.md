@@ -1,13 +1,13 @@
-# TokenX v0.5 Workspace Guide
+# TokenX v0.5.1 Workspace Guide
 
 TokenX 是面向个人消费者的 AI 套餐剩余额度 C2C 模拟交易、到期决策与多主体量化回测系统（北京大学《当代量化交易系统的原理与实现》课程期末大作业）。
 
-- **已交引擎与实验基线（v0.4.2，`bfae2ef8b537a3dca5b2cc83c0d1839dc5d71ee1`）**：完整保留 v0.1 现货闭环、v0.2 跨期限双向阶梯撮合、v0.3–v0.3.2 `LEGACY`、v0.4.0 `DYNAMIC` + `B4/S4`、v0.4.1 `B4` 消融与 `D1–D4` 干预、v0.4.2 四类工程修复及 5 组 12 批次 **16,944 轮**回测。**v0.5 完全复用 `ENGINE_VERSION = "0.4.2"` 与冻结经济代码指纹（`195ab597021339a3887101c4104610534de84449db433a8e62e407f998d9172c`），未改动 `core/` 或历史实验参数。**
-- **v0.5 增量升级内容**：
-  - 浏览器端可交互工作台与自包含离线双击包（`site/` + `offline/tokenx_v05_offline.html` + `offline/tokenx_v05_survey.html`，基于 `scripts/build_v05_demo_data.py` 驱动真实 C++20 内核生成的 55 个权威案例，零 JS 近似撮合器，含「我能用完吗？」私密本地到期决策计算器与无损实时费率压力测试）；
-  - 轻量可复算公开证据包（`evidence_v05/public/`，内置零依赖标准库复算脚本 `recompute_v05_public.py` 与 `SHA256SUMS.json`）；
-  - 有证据的用户需求研究与独立无锚定小调查管线（`docs/DEMAND_ZH.md`、`docs/SURVEY_KIT_ZH.md`、`survey_v05/`、`scripts/analyze_v05_survey.py`；当前真实一手样本数为 `0`，严格拒绝 `SYNTHETIC_FIXTURE` 混入）；
-  - 商业价值与事后卖方费率压力测试报告（`docs/BUSINESS_V05_ZH.md`）、数据生成 SVG 图（`docs/assets/v05_*.svg`）、正式期末报告根 `README.md`、GitHub Pages 自定义工作流（`.github/workflows/pages.yml`）与真实无头 Chromium 端到端验收（`tests/browser/`）。
+- **已交引擎与实验基线（v0.4.2，`bfae2ef8b537a3dca5b2cc83c0d1839dc5d71ee1`；v0.5 审查基线 `a8ba0139fa6716fd502fb89d590a5af8e82cfbfa`）**：完整保留 v0.1–v0.4.2 全部代码、测试与 5 组 12 批次 **16,944 轮**回测。**v0.5 / v0.5.1 完全复用 `ENGINE_VERSION = "0.4.2"` 与冻结经济代码指纹（`195ab597021339a3887101c4104610534de84449db433a8e62e407f998d9172c`），未改动 `core/` 或历史实验参数。**
+- **v0.5 / v0.5.1 增量交付内容**：
+  - 浏览器端可交互工作台与自包含离线双击包（`site/` + `offline/tokenx_v05_offline.html` + `offline/tokenx_v05_survey.html`，基于 `scripts/build_v05_demo_data.py` 驱动真实 C++20 内核生成的 55 个权威案例，零 JS 近似撮合器，含纯函数可单测两阶段串行「我能用完吗？」到期决策计算器 `web/v05_src/calculator.js` 与动态 0–500 bps 扫描实时费率压力测试）；
+  - 轻量可复算公开证据包（`evidence_v05/public/`，含逐包配对表 `group_c_lot_pairs.csv`、精确整数固定成本覆盖、100/300/301 bps 种子级 Bootstrap、零依赖标准库联表复算脚本 `recompute_v05_public.py` 与 `SHA256SUMS.json`）；
+  - 有证据的用户需求研究与独立无锚定小调查草案管线（`docs/DEMAND_ZH.md`、`docs/SURVEY_KIT_ZH.md`、`survey_v05/`、`scripts/analyze_v05_survey.py`；当前真实一手样本数为 `0`，严格拒绝 `SYNTHETIC_FIXTURE` 混入）；
+  - 商业价值与逐包归因分析（`docs/BUSINESS_V05_ZH.md`）、数据生成 SVG 图（`docs/assets/v05_*.svg`）、正式期末报告根 `README.md`、固定锁文件（`package.json` + `package-lock.json`）的 GitHub Pages 自定义工作流（`.github/workflows/pages.yml`）与真实无头 Chromium 端到端验收（`tests/browser/`，含 6,012 点逐点对账与显式线上验收 `make check-live-pages`）。
 
 ## 目录结构
 
@@ -22,7 +22,7 @@ TokenX 是面向个人消费者的 AI 套餐剩余额度 C2C 模拟交易、到�
 
 ## 常用命令
 
-- `make demo-build` / `make demo-serve` / `make demo-check`：构建 `site/` 与 `offline/`、在 `/TokenX/` 子路径启动本地预览、执行真实无头 Chromium 桌面+手机与 `file://` 双击验收。
+- `make demo-build` / `make demo-serve` / `make demo-check` / `make check-live-pages LIVE_URL=...`：构建 `site/` 与 `offline/`、在 `/TokenX/` 子路径启动本地预览、执行计算器单测与真实 Chromium 桌面+手机及 6,012 点对账验收、显式验收已部署 Pages 线上地址。
 - `make business-v05` / `make survey-v05` / `make evidence-v05` / `make verify-v05`：从已核验的 v0.4.2 套件重算商业证据、处理真实匿名问卷、运行标准库独立复算、执行 v0.5 全量抽样重跑与防篡改负测。
 - `make c2c-demo` / `make sim-demo`：启动本地完整交易与仿真终端（默认 `http://127.0.0.1:8765`）。
 - `make -B build-c2c-core && make test-c2c && make c2c-check && make sim-check`：重编 C++20 内核并运行全部自动化测试与真实 HTTP 端到端验收。
