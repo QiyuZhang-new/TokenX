@@ -12,8 +12,13 @@ from typing import Any
 
 from tokenx.c2c.sim.engine import SimulationEngine
 from tokenx.c2c.sim.experiment import ALL_SHOCKS, run_backtest_batch
-from tokenx.c2c.sim.rng import ENGINE_VERSION
-from tokenx.c2c.sim.scenario import load_experiment_protocol, load_scenarios_config, load_strategy_params
+from tokenx.c2c.sim.rng import ENGINE_VERSION, atomic_write_text, compute_analysis_script_checksums, compute_code_fingerprint
+from tokenx.c2c.sim.scenario import (
+    load_experiment_protocol,
+    load_experiment_protocol_v041,
+    load_scenarios_config,
+    load_strategy_params,
+)
 from tokenx.c2c.sim.strategies import build_strategy
 from tokenx.c2c.sim.workload import generate_world_blueprint
 
@@ -156,7 +161,7 @@ def _cmd_backtest_full(args: argparse.Namespace) -> int:
 
 
 def _cmd_backtest_stage(args: argparse.Namespace) -> int:
-    """Unified runner for v0.4 stage batches: legacy_b1_4h, legacy_base_2001_2120, dynamic_quick, dynamic_full, dynamic_val."""
+    """Unified runner for v0.4 / v0.4.1 stage batches."""
     stage = args.stage
     mode_map = {
         "legacy_b1_4h": ("legacy_b1_4h", "LEGACY", ["BASE"], list(range(1001, 1031)), ["b1_4h_only"], False),
@@ -164,6 +169,9 @@ def _cmd_backtest_stage(args: argparse.Namespace) -> int:
         "dynamic_quick": ("dynamic_quick", "DYNAMIC", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["dynamic_17"], True),
         "dynamic_full": ("dynamic_full", "DYNAMIC", list(ALL_SHOCKS), list(range(1001, 1031)), ["dynamic_17"], True),
         "dynamic_val": ("dynamic_val", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["dynamic_17"], True),
+        "group_b_ablation": ("group_b_ablation", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["group_b_5arm"], True),
+        "group_c_oos": ("group_c_oos", "DYNAMIC", list(ALL_SHOCKS), list(range(4001, 4121)), ["group_c_10arm"], True),
+        "group_d_shift": ("group_d_shift", "DYNAMIC", ["BASE", "SELLER_RETURN"], list(range(5001, 5065)), ["group_d_36job"], True),
     }
     mode, mmode, def_shocks, def_seeds, def_exps, def_abl = mode_map[stage]
     shocks = [s.strip() for s in args.shocks.split(",") if s.strip()] if args.shocks else def_shocks
@@ -261,6 +269,113 @@ def _cmd_backtest_v04_suite(args: argparse.Namespace) -> int:
     suite_index["total_completed_runs"] = total_done
     (out_root / "suite_manifest.json").write_text(json.dumps(suite_index, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[v04-suite] ALL DONE: total_runs={total_done} root={out_root}")
+    return 0
+
+
+def _cmd_backtest_v041_suite(args: argparse.Namespace) -> int:
+    """One-click runner executing all 4 v0.4.1 groups (11 batches, 16,368 formal runs total) with grouped progress."""
+    proto = load_experiment_protocol_v041()
+    out_root = Path(args.out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    batch_order = [
+        # Group A: v0.4.0 frozen baseline compatibility regression (7,464 runs)
+        ("A", "legacy_quick", "quick", "LEGACY", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["single_buyer", "single_seller", "market_wide"], False),
+        ("A", "legacy_primary", "primary", "LEGACY", ["BASE"], list(range(1001, 1031)), ["primary"], False),
+        ("A", "legacy_full", "full", "LEGACY", list(ALL_SHOCKS), list(range(1001, 1031)), ["single_buyer", "single_seller", "market_wide"], True),
+        ("A", "legacy_b1_4h", "legacy_b1_4h", "LEGACY", ["BASE"], list(range(1001, 1031)), ["b1_4h_only"], False),
+        ("A", "legacy_base_2001_2120", "legacy_base_2001_2120", "LEGACY", ["BASE"], list(range(2001, 2121)), ["legacy_4arm"], False),
+        ("A", "dynamic_quick", "dynamic_quick", "DYNAMIC", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["dynamic_17"], True),
+        ("A", "dynamic_full_1001_1030", "dynamic_full", "DYNAMIC", list(ALL_SHOCKS), list(range(1001, 1031)), ["dynamic_17"], True),
+        ("A", "dynamic_val_3001_3120", "dynamic_val", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["dynamic_17"], True),
+        # Group B: supplemental ablation reproduction (600 runs)
+        ("B", "group_b_ablation", "group_b_ablation", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["group_b_5arm"], True),
+        # Group C: brand-new 5-shock OOS validation (6,000 runs)
+        ("C", "group_c_oos", "group_c_oos", "DYNAMIC", list(ALL_SHOCKS), list(range(4001, 4121)), ["group_c_10arm"], True),
+        # Group D: independent distribution-shift stress suite (2,304 runs)
+        ("D", "group_d_shift", "group_d_shift", "DYNAMIC", ["BASE", "SELLER_RETURN"], list(range(5001, 5065)), ["group_d_36job"], True),
+    ]
+    selected = {x.strip() for x in args.only.split(",") if x.strip()} if args.only else None
+
+    manifest_path = out_root / "suite_manifest.json"
+    if args.resume and manifest_path.exists():
+        try:
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_manifest = {}
+    else:
+        existing_manifest = {}
+
+    suite_index: dict[str, Any] = {
+        "engine_version": ENGINE_VERSION,
+        "protocol_version": proto["protocol_version"],
+        "code_fingerprint": compute_code_fingerprint(),
+        "analysis_script_checksums": compute_analysis_script_checksums(),
+        "groups": existing_manifest.get("groups", {}),
+        "batches": existing_manifest.get("batches", {}),
+    }
+
+    for grp, bkey, mode, mmode, shocks, seeds, exps, abl in batch_order:
+        if selected is not None and (bkey not in selected and grp not in selected):
+            continue
+        bdir = out_root / bkey
+        do_resume = bool(args.resume and (bdir / "progress.json").exists())
+        print(
+            f"=== [v041-suite Group {grp}] Running {bkey} ({mmode}, mode={mode}, workers={args.workers}, resume={do_resume}) ===",
+            flush=True,
+        )
+        try:
+            summary = run_backtest_batch(
+                batch_id=f"{out_root.name}-{bkey}",
+                mode=mode,
+                market_mode=mmode,
+                out_dir=bdir,
+                preset=args.preset,
+                shocks=shocks,
+                seeds=seeds,
+                experiments=exps,
+                include_ablations=abl,
+                max_workers=args.workers,
+                resume=do_resume,
+            )
+        except Exception as exc:
+            print(f"[v041-suite] 批次 {bkey} 失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        rc = _check_batch_exit(bkey, summary, bdir)
+        if rc != 0:
+            return rc
+        suite_index["batches"][bkey] = {
+            "group": grp,
+            "dir": bkey,
+            "market_mode": mmode,
+            "mode": mode,
+            "completed_runs": int(summary["completed_runs"]),
+            "elapsed_total_s": summary["elapsed_total_s"],
+            "validation_ok": bool(summary["validation_ok"]),
+            "code_fingerprint": summary["code_fingerprint"],
+            "config_digest": summary["config_digest"],
+        }
+        # Recompute grouped totals cleanly from recorded batches
+        grp_totals: dict[str, dict[str, Any]] = {}
+        for bk_i, binfo in suite_index["batches"].items():
+            g_i = str(binfo.get("group", "A"))
+            g_ent = grp_totals.setdefault(g_i, {"batches": [], "completed_runs": 0, "elapsed_total_s": 0.0})
+            g_ent["batches"].append(bk_i)
+            g_ent["completed_runs"] += int(binfo["completed_runs"])
+            g_ent["elapsed_total_s"] = round(g_ent["elapsed_total_s"] + float(binfo["elapsed_total_s"]), 3)
+        suite_index["groups"] = grp_totals
+        suite_index["total_completed_runs"] = sum(int(b["completed_runs"]) for b in suite_index["batches"].values())
+        suite_index["total_elapsed_s"] = round(sum(float(b["elapsed_total_s"]) for b in suite_index["batches"].values()), 3)
+        atomic_write_text(manifest_path, json.dumps(suite_index, ensure_ascii=False, indent=2))
+        print(
+            f"  -> [Group {grp}] {bkey} DONE: runs={summary['completed_runs']} elapsed={summary['elapsed_total_s']}s "
+            f"(suite_total={suite_index['total_completed_runs']}/16368)",
+            flush=True,
+        )
+
+    print(
+        f"[v041-suite] DONE: total_runs={suite_index.get('total_completed_runs', 0)}/16368 "
+        f"elapsed={suite_index.get('total_elapsed_s', 0)}s root={out_root}"
+    )
     return 0
 
 
@@ -387,8 +502,21 @@ def main(argv: list[str] | None = None) -> int:
     p_f.add_argument("--resume", action="store_true")
     p_f.set_defaults(func=_cmd_backtest_full)
 
-    p_st = sub.add_parser("backtest-stage", help="运行 v0.4 分阶段批次 (legacy_b1_4h / legacy_base_2001_2120 / dynamic_quick / dynamic_full / dynamic_val)")
-    p_st.add_argument("--stage", required=True, choices=["legacy_b1_4h", "legacy_base_2001_2120", "dynamic_quick", "dynamic_full", "dynamic_val"])
+    p_st = sub.add_parser("backtest-stage", help="运行 v0.4 / v0.4.1 分阶段批次")
+    p_st.add_argument(
+        "--stage",
+        required=True,
+        choices=[
+            "legacy_b1_4h",
+            "legacy_base_2001_2120",
+            "dynamic_quick",
+            "dynamic_full",
+            "dynamic_val",
+            "group_b_ablation",
+            "group_c_oos",
+            "group_d_shift",
+        ],
+    )
     p_st.add_argument("--preset", default="standard")
     p_st.add_argument("--shocks", default="")
     p_st.add_argument("--seeds", default="")
@@ -405,6 +533,14 @@ def main(argv: list[str] | None = None) -> int:
     p_su.add_argument("--workers", type=int, default=default_workers)
     p_su.add_argument("--resume", action="store_true")
     p_su.set_defaults(func=_cmd_backtest_v04_suite)
+
+    p_su41 = sub.add_parser("backtest-v041-suite", help="一键执行 v0.4.1 A/B/C/D 四组 11 批次 16,368 轮正式回测（支持 --only / --workers / --resume）")
+    p_su41.add_argument("--preset", default="standard")
+    p_su41.add_argument("--out-dir", required=True)
+    p_su41.add_argument("--only", default="", help="可选逗号分隔组名(A,B,C,D)或批次名子集")
+    p_su41.add_argument("--workers", type=int, default=default_workers)
+    p_su41.add_argument("--resume", action="store_true")
+    p_su41.set_defaults(func=_cmd_backtest_v041_suite)
 
     p_r = sub.add_parser("replay", help="按市场模式、种子与策略精确重放单轮仿真")
     p_r.add_argument("--market-mode", default="LEGACY", choices=["LEGACY", "DYNAMIC"])

@@ -17,6 +17,15 @@ def _safe_ratio(num: int | float, den: int | float, zero_reason: str) -> dict[st
     return {"value": round(float(num) / float(den), 6), "numerator": num, "denominator": den, "null_reason": None}
 
 
+def format_term_label_s(term_s: int) -> str:
+    """Format exact duration in seconds without truncating fractional hours (e.g., 5400s -> '1.5h')."""
+    t = int(term_s)
+    if t % 3600 == 0:
+        return f"{t // 3600}h"
+    hrs = t / 3600.0
+    return f"{hrs:g}h"
+
+
 def _r_bucket(effective_remaining_s: int) -> str:
     if effective_remaining_s < 7200:
         return "<2h"
@@ -40,6 +49,8 @@ def reconcile_simulation_run(
     duration_s: int,
     expect_drained: bool = True,
     opportunity_records: list[dict[str, Any]] | None = None,
+    unlocked_decision_ticks: dict[str, int] | None = None,
+    delayed_decision_ticks: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Reconcile full unbounded SQLite audit tables with task/decision logs and assert exact integer identities."""
     audit = service.export_full_audit()
@@ -261,6 +272,8 @@ def reconcile_simulation_run(
         if sid in entry_by_id and cts < entry_by_id[sid]:
             agent_early_violations[sid] += 1
 
+    _interv_meta = blueprint.metadata.get("intervention") if isinstance(blueprint.metadata, dict) else None
+    buyer_order_delay_s = int(_interv_meta.get("buyer_order_delay_s", 0)) if isinstance(_interv_meta, dict) else 0
     for b in buy_orders:
         bid = b["buyer_user_id"]
         cts = int(b["created_at_s"])
@@ -268,6 +281,10 @@ def reconcile_simulation_run(
             agent_first_trade_action[bid] = cts
         if bid in entry_by_id and cts < entry_by_id[bid]:
             agent_early_violations[bid] += 1
+        if buyer_order_delay_s > 0 and bid in entry_by_id and cts < entry_by_id[bid] + buyer_order_delay_s:
+            raise AssertionError(
+                f"Buyer order delay violation: buyer={bid} created_at_s={cts} < unlock={entry_by_id[bid] + buyer_order_delay_s}"
+            )
 
     total_early_violations = int(sum(agent_early_violations.values()))
 
@@ -711,14 +728,15 @@ def reconcile_simulation_run(
         )
 
     # 4-way delivery success rates (attempt, unique locked lot, unique locked buyer; world-equal-weight aggregated across worlds)
-    # + retry lot outcome breakdown (Section 5.3)
+    # + strict temporal retry lot outcome breakdown (Section 3.5)
     unique_locked_lots = sorted({str(s["lot_id"]) for s in settlements})
     unique_settled_lots = sorted(settled_by_lot.keys())
     unique_locked_buyers = sorted({str(s["buyer_user_id"]) for s in settlements})
     unique_settled_buyers = sorted({str(s["buyer_user_id"]) for s in settled_settlements})
-    settled_lots_by_buyer: dict[str, set[str]] = defaultdict(set)
-    for lid, s_win in settled_by_lot.items():
-        settled_lots_by_buyer[str(s_win["buyer_user_id"])].add(lid)
+    settled_trades_by_buyer: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for tr_row in traceable_trades:
+        if tr_row["status"] == "SETTLED":
+            settled_trades_by_buyer[str(tr_row["buyer_user_id"])].append(tr_row)
 
     attempts_by_lot: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for tr_row in sorted(traceable_trades, key=lambda x: (int(x["locked_at_s"]), str(x["settlement_id"]))):
@@ -734,6 +752,23 @@ def reconcile_simulation_run(
     retried_but_never_delivered = 0
     never_retried_never_delivered = 0
     never_delivered_orig_buyer_got_other_lot = 0
+
+    # Strict temporal other-lot replacement counters (per-failed-lot AND unique buyer sets!)
+    replaced_other_before_or_at_lots = 0
+    replaced_other_strictly_after_lots = 0
+    replaced_other_newly_locked_after_lots = 0
+    never_delivered_other_before_or_at_lots = 0
+    never_delivered_other_strictly_after_lots = 0
+    never_delivered_other_newly_locked_after_lots = 0
+
+    replaced_any_buyers: set[str] = set()
+    replaced_before_or_at_buyers: set[str] = set()
+    replaced_strictly_after_buyers: set[str] = set()
+    replaced_newly_locked_after_buyers: set[str] = set()
+    never_delivered_any_buyers: set[str] = set()
+    never_delivered_before_or_at_buyers: set[str] = set()
+    never_delivered_strictly_after_buyers: set[str] = set()
+    never_delivered_newly_locked_after_buyers: set[str] = set()
     retry_details: list[dict[str, Any]] = []
 
     for lid, att_list in sorted(attempts_by_lot.items()):
@@ -741,11 +776,38 @@ def reconcile_simulation_run(
             continue
         lots_with_first_failure += 1
         orig_buyer = str(att_list[0]["buyer_user_id"])
+        fail_confirmed_s = (
+            int(att_list[0]["executed_at_s"])
+            if att_list[0]["executed_at_s"] is not None
+            else int(att_list[0]["delivery_deadline_at_s"])
+        )
         is_retried = len(att_list) >= 2
         if is_retried:
             lots_retried_count += 1
         win = settled_by_lot.get(lid)
-        other_lots_for_orig = sorted(settled_lots_by_buyer.get(orig_buyer, set()) - {lid})
+
+        other_settled = [
+            o for o in settled_trades_by_buyer.get(orig_buyer, []) if str(o["lot_id"]) != lid
+        ]
+        other_any_ids = sorted(str(o["lot_id"]) for o in other_settled)
+        other_before_ids = sorted(
+            str(o["lot_id"])
+            for o in other_settled
+            if o["executed_at_s"] is not None and int(o["executed_at_s"]) <= fail_confirmed_s
+        )
+        other_after_ids = sorted(
+            str(o["lot_id"])
+            for o in other_settled
+            if o["executed_at_s"] is not None and int(o["executed_at_s"]) > fail_confirmed_s
+        )
+        other_new_lock_after_ids = sorted(
+            str(o["lot_id"])
+            for o in other_settled
+            if o["executed_at_s"] is not None
+            and int(o["executed_at_s"]) > fail_confirmed_s
+            and int(o["locked_at_s"]) > fail_confirmed_s
+        )
+
         if win is not None:
             retried_succeeded_count += 1
             winner_buyer = str(win["buyer_user_id"])
@@ -754,8 +816,18 @@ def reconcile_simulation_run(
                 outcome_cat = "ORIGINAL_BUYER_SUCCEEDED"
             else:
                 retried_succeeded_replaced_buyer += 1
-                if other_lots_for_orig:
+                if other_any_ids:
                     replaced_orig_buyer_got_other_lot += 1
+                    replaced_any_buyers.add(orig_buyer)
+                if other_before_ids:
+                    replaced_other_before_or_at_lots += 1
+                    replaced_before_or_at_buyers.add(orig_buyer)
+                if other_after_ids:
+                    replaced_other_strictly_after_lots += 1
+                    replaced_strictly_after_buyers.add(orig_buyer)
+                if other_new_lock_after_ids:
+                    replaced_other_newly_locked_after_lots += 1
+                    replaced_newly_locked_after_buyers.add(orig_buyer)
                 outcome_cat = "REPLACED_BUYER_SUCCEEDED"
         else:
             failed_never_delivered += 1
@@ -763,8 +835,18 @@ def reconcile_simulation_run(
                 retried_but_never_delivered += 1
             else:
                 never_retried_never_delivered += 1
-            if other_lots_for_orig:
+            if other_any_ids:
                 never_delivered_orig_buyer_got_other_lot += 1
+                never_delivered_any_buyers.add(orig_buyer)
+            if other_before_ids:
+                never_delivered_other_before_or_at_lots += 1
+                never_delivered_before_or_at_buyers.add(orig_buyer)
+            if other_after_ids:
+                never_delivered_other_strictly_after_lots += 1
+                never_delivered_strictly_after_buyers.add(orig_buyer)
+            if other_new_lock_after_ids:
+                never_delivered_other_newly_locked_after_lots += 1
+                never_delivered_newly_locked_after_buyers.add(orig_buyer)
             winner_buyer = None
             outcome_cat = "NEVER_DELIVERED"
 
@@ -773,11 +855,15 @@ def reconcile_simulation_run(
                 "lot_id": lid,
                 "attempt_count": len(att_list),
                 "first_failure_code": str(att_list[0]["failure_code"]),
+                "first_failure_confirmed_at_s": fail_confirmed_s,
                 "original_buyer_id": orig_buyer,
                 "final_buyer_id": winner_buyer,
                 "outcome": outcome_cat,
-                "original_buyer_got_other_lot": bool(other_lots_for_orig),
-                "other_settled_lot_ids": other_lots_for_orig,
+                "original_buyer_got_other_lot": bool(other_any_ids),
+                "other_settled_lot_ids": other_any_ids,
+                "other_settled_before_or_at_failure_lot_ids": other_before_ids,
+                "other_settled_strictly_after_failure_lot_ids": other_after_ids,
+                "other_newly_locked_and_settled_after_failure_lot_ids": other_new_lock_after_ids,
             }
         )
 
@@ -790,6 +876,11 @@ def reconcile_simulation_run(
         "unique_locked_buyers_count": len(unique_locked_buyers),
         "unique_settled_buyers_count": len(unique_settled_buyers),
     }
+    merged_any_buyers = sorted(replaced_any_buyers | never_delivered_any_buyers)
+    merged_before_buyers = sorted(replaced_before_or_at_buyers | never_delivered_before_or_at_buyers)
+    merged_after_buyers = sorted(replaced_strictly_after_buyers | never_delivered_strictly_after_buyers)
+    merged_new_lock_buyers = sorted(replaced_newly_locked_after_buyers | never_delivered_newly_locked_after_buyers)
+
     retry_lot_outcomes = {
         "lots_with_first_failure": lots_with_first_failure,
         "lots_retried_count": lots_retried_count,
@@ -802,10 +893,39 @@ def reconcile_simulation_run(
         "never_retried_never_delivered": never_retried_never_delivered,
         "never_delivered_orig_buyer_got_other_lot": never_delivered_orig_buyer_got_other_lot,
         "all_unfulfilled_orig_buyer_got_other_lot": replaced_orig_buyer_got_other_lot + never_delivered_orig_buyer_got_other_lot,
+        # Strict temporal other-lot replacement (Section 3.5)
+        "temporal_other_lot_by_failed_lot": {
+            "replaced_any_time": replaced_orig_buyer_got_other_lot,
+            "replaced_before_or_at_failure": replaced_other_before_or_at_lots,
+            "replaced_strictly_after_failure": replaced_other_strictly_after_lots,
+            "replaced_newly_locked_and_settled_after_failure": replaced_other_newly_locked_after_lots,
+            "never_delivered_any_time": never_delivered_orig_buyer_got_other_lot,
+            "never_delivered_before_or_at_failure": never_delivered_other_before_or_at_lots,
+            "never_delivered_strictly_after_failure": never_delivered_other_strictly_after_lots,
+            "never_delivered_newly_locked_and_settled_after_failure": never_delivered_other_newly_locked_after_lots,
+            "merged_unfulfilled_any_time": replaced_orig_buyer_got_other_lot + never_delivered_orig_buyer_got_other_lot,
+            "merged_unfulfilled_before_or_at_failure": replaced_other_before_or_at_lots + never_delivered_other_before_or_at_lots,
+            "merged_unfulfilled_strictly_after_failure": replaced_other_strictly_after_lots + never_delivered_other_strictly_after_lots,
+            "merged_unfulfilled_newly_locked_and_settled_after_failure": replaced_other_newly_locked_after_lots + never_delivered_other_newly_locked_after_lots,
+        },
+        "temporal_other_lot_unique_buyers": {
+            "replaced_any_time": len(replaced_any_buyers),
+            "replaced_before_or_at_failure": len(replaced_before_or_at_buyers),
+            "replaced_strictly_after_failure": len(replaced_strictly_after_buyers),
+            "replaced_newly_locked_and_settled_after_failure": len(replaced_newly_locked_after_buyers),
+            "never_delivered_any_time": len(never_delivered_any_buyers),
+            "never_delivered_before_or_at_failure": len(never_delivered_before_or_at_buyers),
+            "never_delivered_strictly_after_failure": len(never_delivered_strictly_after_buyers),
+            "never_delivered_newly_locked_and_settled_after_failure": len(never_delivered_newly_locked_after_buyers),
+            "merged_unfulfilled_any_time": len(merged_any_buyers),
+            "merged_unfulfilled_before_or_at_failure": len(merged_before_buyers),
+            "merged_unfulfilled_strictly_after_failure": len(merged_after_buyers),
+            "merged_unfulfilled_newly_locked_and_settled_after_failure": len(merged_new_lock_buyers),
+        },
         "details": retry_details,
     }
 
-    # 15-minute intraday activity & real opportunity telemetry (Section 2.2)
+    # 15-minute intraday activity & real opportunity telemetry (Section 2.2 & Section 3.6)
     opps = list(opportunity_records or [])
     trading_dur_s = max(900, int(trade_end_s) - int(blueprint.start_time_s))
     num_bins = max(1, (trading_dur_s + 899) // 900)
@@ -819,20 +939,29 @@ def reconcile_simulation_run(
         b_i = max(0, min(num_bins - 1, (int(tr_row["locked_at_s"]) - int(blueprint.start_time_s)) // 900))
         trades_by_lock_bin[b_i].append(tr_row)
 
-    sell_intervals = [
+    sell_intervals_tagged = [
         (
+            str(o["seller_user_id"]),
             int(o["created_at_ms"]) // 1000,
             int(o["locked_at_s"] or o["closed_at_s"] or o["listing_expires_at_s"]),
         )
         for o in sell_orders
     ]
-    buy_intervals = [
+    buy_intervals_tagged = [
         (
+            str(b["buyer_user_id"]),
             int(b["created_at_s"]),
             int(b["locked_at_s"] or b["closed_at_s"] or b["expires_at_s"]),
         )
         for b in buy_orders
     ]
+    # Precompute buyer settled spend timestamps for exact eligible_buyers_in_bin recomputation
+    buyer_settled_spends: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for tr_row in traceable_trades:
+        if tr_row["status"] == "SETTLED" and tr_row["executed_at_s"] is not None:
+            buyer_settled_spends[str(tr_row["buyer_user_id"])].append(
+                (int(tr_row["executed_at_s"]), int(tr_row["actual_paid_fen"]))
+            )
 
     intraday_15m_bins: list[dict[str, Any]] = []
     for bi in range(num_bins):
@@ -840,9 +969,11 @@ def reconcile_simulation_run(
         b_end = min(int(trade_end_s), b_start + 900)
         new_b = sum(1 for a in blueprint.agents if a.side == "BUYER" and b_start <= a.entry_time_s < b_end)
         new_s = sum(1 for a in blueprint.agents if a.side == "SELLER" and b_start <= a.entry_time_s < b_end)
-        act_b = sum(1 for a in blueprint.agents if a.side == "BUYER" and a.entry_time_s < b_end)
-        act_s = sum(1 for a in blueprint.agents if a.side == "SELLER" and a.entry_time_s < b_end)
+        cum_b = sum(1 for a in blueprint.agents if a.side == "BUYER" and a.entry_time_s < b_end)
+        cum_s = sum(1 for a in blueprint.agents if a.side == "SELLER" and a.entry_time_s < b_end)
+
         sellable_cnt = 0
+        eligible_seller_ids: set[str] = set()
         for lot_r in traceable_lots:
             lid = lot_r["lot_id"]
             if lot_r["available_at_s"] >= b_end or lot_r["quota_expires_at_s"] <= b_start:
@@ -853,10 +984,26 @@ def reconcile_simulation_run(
             if first_c is not None and first_c < b_start:
                 continue
             sellable_cnt += 1
-        open_asks_bin = sum(1 for s0, s1 in sell_intervals if s0 < b_end and s1 >= b_start)
-        open_bids_bin = sum(1 for b0, b1 in buy_intervals if b0 < b_end and b1 >= b_start)
+            eligible_seller_ids.add(str(lot_r["seller_user_id"]))
+
+        eligible_buyer_ids: set[str] = set()
+        for a in blueprint.agents:
+            if a.side != "BUYER":
+                continue
+            if int(a.entry_time_s) + buyer_order_delay_s >= b_end:
+                continue
+            spent_before = sum(p for ts_e, p in buyer_settled_spends.get(a.agent_id, []) if ts_e < b_start)
+            if int(a.initial_cash_fen) - spent_before > 0:
+                eligible_buyer_ids.add(a.agent_id)
+
+        open_asks_bin = sum(1 for _, s0, s1 in sell_intervals_tagged if s0 < b_end and s1 >= b_start)
+        open_bids_bin = sum(1 for _, b0, b1 in buy_intervals_tagged if b0 < b_end and b1 >= b_start)
+        resting_sellers_bin = len({sid for sid, s0, s1 in sell_intervals_tagged if s0 < b_end and s1 >= b_start})
+        resting_buyers_bin = len({bid for bid, b0, b1 in buy_intervals_tagged if b0 < b_end and b1 >= b_start})
 
         bin_opps = opps_by_bin.get(bi, [])
+        acting_buyers_bin = len({str(op["agent_id"]) for op in bin_opps if op.get("side") == "BUYER"})
+        acting_sellers_bin = len({str(op["agent_id"]) for op in bin_opps if op.get("side") == "SELLER"})
         cat_counts = Counter(str(op["category"]) for op in bin_opps)
         comp_spreads = [int(op["best_spread_fen"]) for op in bin_opps if op.get("best_spread_fen") is not None]
         uncrossed_spreads = [
@@ -877,13 +1024,25 @@ def reconcile_simulation_run(
                 "new_entries": new_b + new_s,
                 "new_buyers": new_b,
                 "new_sellers": new_s,
-                "active_buyers": act_b,
-                "active_sellers": act_s,
+                # Legacy columns preserved verbatim (cumulative entered counts) + explicit Section 3.6 columns!
+                "active_buyers": cum_b,
+                "active_sellers": cum_s,
+                "cumulative_entered_buyers": cum_b,
+                "cumulative_entered_sellers": cum_s,
+                "acting_buyers_in_bin": acting_buyers_bin,
+                "acting_sellers_in_bin": acting_sellers_bin,
+                "eligible_buyers_in_bin": len(eligible_buyer_ids),
+                "eligible_sellers_in_bin": len(eligible_seller_ids),
+                "resting_order_buyers_in_bin": resting_buyers_bin,
+                "resting_order_sellers_in_bin": resting_sellers_bin,
                 "sellable_lots": sellable_cnt,
                 "open_bids": open_bids_bin,
                 "open_asks": open_asks_bin,
                 "best_compatible_spread_fen": min(comp_spreads) if comp_spreads else None,
                 "uncrossed_compatible_spread_min_fen": min(uncrossed_spreads) if uncrossed_spreads else None,
+                "spread_samples_count": len(comp_spreads),
+                "spread_zero_count": sum(1 for x in comp_spreads if x == 0),
+                "uncrossed_spread_samples_count": len(uncrossed_spreads),
                 "opportunities_by_category": {
                     "CROSSED_LOCKED": int(cat_counts.get("CROSSED_LOCKED", 0)),
                     "PRICE_NOT_CROSSING": int(cat_counts.get("PRICE_NOT_CROSSING", 0)),
@@ -900,7 +1059,7 @@ def reconcile_simulation_run(
             }
         )
 
-    # Shock-window activity (market-wide earliest shock & affected-agent personal shock windows)
+    # Shock-window activity (market-wide earliest shock & affected-agent personal shock windows + Section 3.6 exposure)
     def _build_phase_stats(
         phase_key_field: str,
         allowed_phases: tuple[str, ...],
@@ -917,7 +1076,6 @@ def reconcile_simulation_run(
             ]
             ph_actions = Counter(str(op["action"]) for op in ph_opps)
             ph_cats = Counter(str(op["category"]) for op in ph_opps)
-            # Match trades to phase using timestamps
             ph_trades: list[dict[str, Any]] = []
             for tr_r in traceable_trades:
                 if agent_filter is not None and (
@@ -932,7 +1090,6 @@ def reconcile_simulation_run(
                 elif ph == "NO_SHOCK":
                     ph_trades.append(tr_r)
                 elif agent_filter is not None:
-                    # Agent-level personal shock window
                     matched_agent_ph = False
                     for aid_chk in (tr_r["buyer_user_id"], tr_r["seller_user_id"]):
                         if aid_chk in agent_shock_windows:
@@ -976,6 +1133,186 @@ def reconcile_simulation_run(
             affected_agent_ids.add(aid)
             agent_shock_windows[aid] = (int(sh.trigger_at_s), int(sh.end_at_s))
 
+    # Build Section 3.6 per-affected-agent own-window exposure breakdown
+    lot_by_seller_id = {str(l["seller_user_id"]): l for l in traceable_lots}
+    sells_by_seller: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for o in sell_orders:
+        sells_by_seller[str(o["seller_user_id"])].append(o)
+    buys_by_buyer: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for b in buy_orders:
+        buys_by_buyer[str(b["buyer_user_id"])].append(b)
+    decisions_by_agent: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for d in decision_records:
+        decisions_by_agent[str(d["agent_id"])].append(d)
+    completed_tasks_by_agent: dict[str, list[int]] = defaultdict(list)
+    for tr in task_records:
+        if tr["completed"]:
+            completed_tasks_by_agent[str(tr["agent_id"])].append(int(tr["use_at"]))
+
+    affected_exposure_per_agent: list[dict[str, Any]] = []
+    affected_self_use_ids: list[str] = []
+    affected_repriced_ids: list[str] = []
+    if blueprint.shocks:
+        for aid in sorted(affected_agent_ids):
+            as_, ae = agent_shock_windows[aid]
+            side_a = agent_side_by_id.get(aid, "BUYER")
+            starts_after_close = as_ >= int(trade_end_s)
+            already_settled = False
+            already_self_consumed = False
+            already_expired = False
+            locked_pending_at_shock = False
+            open_listed_at_shock = False
+            unsold_full_unlisted = False
+
+            if side_a == "SELLER" and aid in lot_by_seller_id:
+                lr = lot_by_seller_id[aid]
+                lid = str(lr["lot_id"])
+                if lr["settled_at_s"] is not None and int(lr["settled_at_s"]) <= as_:
+                    already_settled = True
+                elif lr["quota_expires_at_s"] <= as_:
+                    already_expired = True
+                elif lot_seller_first_consume_s.get(lid) is not None and int(lot_seller_first_consume_s[lid]) <= as_:
+                    already_self_consumed = True
+                else:
+                    # Check if locked & pending delivery at t = as_
+                    for tr_r in attempts_by_lot.get(lid, []):
+                        lt_s = int(tr_r["locked_at_s"])
+                        ex_s = int(tr_r["executed_at_s"]) if tr_r["executed_at_s"] is not None else (int(tr_r["delivery_deadline_at_s"]) + 1)
+                        if lt_s <= as_ < ex_s:
+                            locked_pending_at_shock = True
+                            break
+                    if not locked_pending_at_shock:
+                        # Check if open-listed (order frozen) at t = as_
+                        for o in sells_by_seller.get(aid, []):
+                            o_start = int(o["created_at_ms"]) // 1000
+                            o_end = int(o["locked_at_s"] or o["closed_at_s"] or o["listing_expires_at_s"])
+                            if o_start <= as_ < o_end:
+                                open_listed_at_shock = True
+                                break
+                        if not open_listed_at_shock and int(lr["available_at_s"]) <= as_:
+                            unsold_full_unlisted = True
+
+            has_unsold_listable = (not starts_after_close) and (unsold_full_unlisted or open_listed_at_shock)
+
+            # Own-window [as_, ae) activity
+            win_end_trade = min(ae, int(trade_end_s))
+            if side_a == "SELLER":
+                had_open_order_win = (not starts_after_close) and any(
+                    (int(o["created_at_ms"]) // 1000) < win_end_trade
+                    and int(o["locked_at_s"] or o["closed_at_s"] or o["listing_expires_at_s"]) > as_
+                    for o in sells_by_seller.get(aid, [])
+                )
+            else:
+                had_open_order_win = (not starts_after_close) and any(
+                    int(b["created_at_s"]) < win_end_trade
+                    and int(b["locked_at_s"] or b["closed_at_s"] or b["expires_at_s"]) > as_
+                    for b in buys_by_buyer.get(aid, [])
+                )
+
+            own_win_opps = [
+                op for op in opps
+                if op.get("agent_id") == aid and as_ <= int(op["sim_time_s"]) < ae
+            ]
+            two_sided_compat = any(
+                op["category"] in ("CROSSED_LOCKED", "PRICE_NOT_CROSSING") for op in own_win_opps
+            )
+            cancelled_win = any(
+                op["action"] in ("CANCEL_BUY", "CANCEL_SELL") and bool(op.get("ok")) for op in own_win_opps
+            )
+            placed_win = any(
+                op["action"] in ("PLACE_BUY", "PLACE_SELL") and bool(op.get("ok")) for op in own_win_opps
+            )
+            relisted_win = cancelled_win and placed_win
+
+            # Distinguish true repricing (cancel + place at different quote, OR auto-markdown) from pure self-use cancel!
+            repriced_win = any(op["action"] == "AUTO_MARKDOWN" for op in own_win_opps)
+            if not repriced_win and relisted_win:
+                own_decs_win = [
+                    d for d in decisions_by_agent.get(aid, [])
+                    if as_ <= int(d["sim_time_s"]) < ae and bool(d.get("ok"))
+                ]
+                prev_decs_before = [
+                    d for d in decisions_by_agent.get(aid, [])
+                    if int(d["sim_time_s"]) < as_ and bool(d.get("ok")) and d["action"] in ("PLACE_BUY", "PLACE_SELL")
+                ]
+                prev_quote = prev_decs_before[-1].get("quote") if prev_decs_before else None
+                for d in own_decs_win:
+                    if d["action"] in ("PLACE_BUY", "PLACE_SELL"):
+                        q_now = d.get("quote")
+                        if prev_quote is None or q_now != prev_quote:
+                            repriced_win = True
+                            break
+            if repriced_win:
+                affected_repriced_ids.append(aid)
+
+            win_trades = [
+                tr_r for tr_r in traceable_trades
+                if (tr_r["buyer_user_id"] == aid or tr_r["seller_user_id"] == aid)
+                and as_ <= int(tr_r["locked_at_s"]) < ae
+            ]
+            locked_win = len(win_trades) > 0
+            settled_win = any(tr_r["status"] == "SETTLED" for tr_r in win_trades)
+            self_used_win = any(as_ <= ts_u < ae for ts_u in completed_tasks_by_agent.get(aid, []))
+            if self_used_win:
+                affected_self_use_ids.append(aid)
+
+            true_rep_testable_agent = (
+                (not starts_after_close)
+                and (has_unsold_listable or had_open_order_win or side_a == "BUYER")
+                and two_sided_compat
+            )
+            affected_exposure_per_agent.append(
+                {
+                    "agent_id": aid,
+                    "side": side_a,
+                    "window_start_s": as_,
+                    "window_end_s": ae,
+                    "shock_starts_at_or_after_close": starts_after_close,
+                    "already_settled_before_shock": already_settled,
+                    "already_self_consumed_before_shock": already_self_consumed,
+                    "already_expired_before_shock": already_expired,
+                    "locked_pending_delivery_at_shock": locked_pending_at_shock,
+                    "open_order_listed_at_shock": open_listed_at_shock,
+                    "unsold_full_unlisted_lot_at_shock": unsold_full_unlisted,
+                    "has_unsold_listable_lot_at_shock": has_unsold_listable,
+                    "had_open_order_in_window": had_open_order_win,
+                    "encountered_two_sided_compatible_quote": two_sided_compat,
+                    "cancelled_in_window": cancelled_win,
+                    "relisted_in_window": relisted_win,
+                    "repriced_in_window": repriced_win,
+                    "locked_in_window": locked_win,
+                    "settled_in_window": settled_win,
+                    "self_used_in_window": self_used_win,
+                    "true_repricing_testable": true_rep_testable_agent,
+                }
+            )
+
+    def _cnt_exp(flag: str) -> int:
+        return sum(1 for x in affected_exposure_per_agent if x.get(flag))
+
+    affected_agent_exposure = {
+        "affected_count": len(affected_exposure_per_agent),
+        "shock_starts_at_or_after_close_count": _cnt_exp("shock_starts_at_or_after_close"),
+        "already_settled_before_shock_count": _cnt_exp("already_settled_before_shock"),
+        "already_self_consumed_before_shock_count": _cnt_exp("already_self_consumed_before_shock"),
+        "already_expired_before_shock_count": _cnt_exp("already_expired_before_shock"),
+        "locked_pending_delivery_at_shock_count": _cnt_exp("locked_pending_delivery_at_shock"),
+        "open_order_listed_at_shock_count": _cnt_exp("open_order_listed_at_shock"),
+        "unsold_full_unlisted_lot_at_shock_count": _cnt_exp("unsold_full_unlisted_lot_at_shock"),
+        "has_unsold_listable_lot_at_shock_count": _cnt_exp("has_unsold_listable_lot_at_shock"),
+        "had_open_order_in_window_count": _cnt_exp("had_open_order_in_window"),
+        "encountered_two_sided_compatible_quote_count": _cnt_exp("encountered_two_sided_compatible_quote"),
+        "cancelled_in_window_count": _cnt_exp("cancelled_in_window"),
+        "relisted_in_window_count": _cnt_exp("relisted_in_window"),
+        "repriced_in_window_count": _cnt_exp("repriced_in_window"),
+        "locked_in_window_count": _cnt_exp("locked_in_window"),
+        "settled_in_window_count": _cnt_exp("settled_in_window"),
+        "self_used_in_window_count": _cnt_exp("self_used_in_window"),
+        "true_repricing_testable_agents_count": _cnt_exp("true_repricing_testable"),
+        "true_repricing_testable": _cnt_exp("true_repricing_testable") > 0,
+        "per_agent": affected_exposure_per_agent,
+    }
+
     if blueprint.shocks:
         m_start = min(int(s.trigger_at_s) for s in blueprint.shocks)
         m_end = max(int(s.end_at_s) for s in blueprint.shocks)
@@ -1008,7 +1345,70 @@ def reconcile_simulation_run(
         "affected_agents": affected_phases,
         "repricing_testable": repricing_testable,
         "repricing_note": repricing_note,
+        "true_repricing_testable": bool(affected_agent_exposure["true_repricing_testable"]),
+        "affected_agent_exposure": affected_agent_exposure,
     }
+
+    # Compact raw evidence for independent verification of intraday_15m_bins & shock_window_activity
+    compact_opportunity_events = [
+        [
+            int(op["sim_time_s"]),
+            int(op["bin_index"]),
+            str(op["agent_id"]),
+            str(op["side"]),
+            str(op["contract_type"]),
+            str(op["action"]),
+            1 if op.get("ok") else 0,
+            str(op["category"]),
+            int(op["best_spread_fen"]) if op.get("best_spread_fen") is not None else None,
+            1 if op.get("matched") else 0,
+            str(op["market_shock_phase"]),
+            str(op["agent_shock_phase"]),
+        ]
+        for op in opps
+    ]
+    compact_order_intervals = {
+        "sells": [[sid, int(s0), int(s1)] for sid, s0, s1 in sell_intervals_tagged],
+        "buys": [[bid, int(b0), int(b1)] for bid, b0, b1 in buy_intervals_tagged],
+        "lot_seller_first_consume_s": dict(sorted((str(k), int(v)) for k, v in lot_seller_first_consume_s.items())),
+        "affected_self_use_in_window_ids": sorted(affected_self_use_ids),
+        "affected_repriced_in_window_ids": sorted(affected_repriced_ids),
+    }
+
+    # Optional D4 buyer order delay audit (present whenever buyer_order_delay_s > 0 or intervention active)
+    intervention_audit: dict[str, Any] | None = None
+    if isinstance(_interv_meta, dict):
+        buyer_delay_info: dict[str, Any] = {}
+        zero_rem_win = 0
+        zero_unlocked_ticks = 0
+        for a in blueprint.agents:
+            if a.side != "BUYER":
+                continue
+            unlock_s = int(a.entry_time_s) + buyer_order_delay_s
+            rem_w = max(0, int(trade_end_s) - unlock_s)
+            u_ticks = int((unlocked_decision_ticks or {}).get(a.agent_id, 0))
+            d_ticks = int((delayed_decision_ticks or {}).get(a.agent_id, 0))
+            if rem_w <= 0:
+                zero_rem_win += 1
+            if u_ticks <= 0:
+                zero_unlocked_ticks += 1
+            buyer_delay_info[a.agent_id] = {
+                "entry_time_s": int(a.entry_time_s),
+                "order_unlock_time_s": unlock_s,
+                "remaining_order_window_s": rem_w,
+                "unlocked_decision_ticks": u_ticks,
+                "delayed_decision_ticks": d_ticks,
+            }
+        intervention_audit = {
+            "env_name": _interv_meta.get("env_name"),
+            "base_blueprint_digest": _interv_meta.get("base_blueprint_digest"),
+            "intervention_snapshot_digest": _interv_meta.get("intervention_snapshot_digest"),
+            "effective_input_digest": _interv_meta.get("effective_input_digest"),
+            "buyer_order_delay_s": buyer_order_delay_s,
+            "zero_remaining_window_buyers": zero_rem_win,
+            "zero_order_opportunity_buyers": zero_unlocked_ticks,
+            "buyer_order_windows": buyer_delay_info,
+        }
 
     total_tasks = len(task_records)
     completed_tasks = sum(1 for tr in task_records if tr["completed"])
@@ -1097,7 +1497,10 @@ def reconcile_simulation_run(
         "markdown_events": markdown_events_audit,
         "intraday_15m_bins": intraday_15m_bins,
         "shock_window_activity": shock_window_activity,
+        "opportunity_events": compact_opportunity_events,
+        "order_intervals": compact_order_intervals,
         "opportunity_records_count": len(opps),
+        "intervention_audit": intervention_audit,
         "result_digest": result_digest,
         "conservation": conservation,
         "timeline": timeline,

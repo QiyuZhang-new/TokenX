@@ -1,0 +1,233 @@
+{
+  "protocol_version": "v0.4.1-protocol-1",
+  "engine_version": "0.4.1",
+  "audit_schema_version": "v0.4.1-audit-1",
+  "progress_schema_version": "v0.4.1-prog-1",
+  "checkpoint_schema_version": "v0.4.1-ckpt-1",
+  "intervention_substream_version": "v041-intervention-v1",
+  "legacy_scenario_version": "sim-scenarios-v1.0",
+  "legacy_strategy_params_version": "strategy-params-v1.0-frozen",
+  "dynamic_scenario_version": "sim-scenarios-v2.0-dynamic",
+  "dynamic_strategy_params_version": "strategy-params-v2.0-frozen",
+  "total_planned_runs": 16368,
+  "extra_trajectory_replays_planned": 74,
+  "group_run_counts": {
+    "A": 7464,
+    "B": 600,
+    "C": 6000,
+    "D": 2304
+  },
+  "target_rotation_rule": "wb_{1 + seed % 8:02d} (WEEKLY buyer) / ws_{1 + seed % 8:02d} (WEEKLY seller)",
+  "bootstrap_rules": {
+    "legacy_v032_rule": {
+      "n_resamples": 2000,
+      "seed_scheme": "derive_seed(20261231, shock, comparison) -> substream(..., 'paired_bootstrap', 'diff_fen', n)",
+      "ci_indices": "floor(0.025*(n_resamples-1)) and floor(0.975*(n_resamples-1))"
+    },
+    "v04_unified_rule": {
+      "n_resamples": 10000,
+      "rng": "random.Random(20261231)",
+      "seed_order": "ascending master_seed",
+      "sampling": "with replacement via rng.randrange(n)",
+      "ci95_indices_0_based": [249, 9749],
+      "ci99_indices_0_based": [49, 9949],
+      "p10_index_0_based": "floor(0.1 * (n - 1))"
+    }
+  },
+  "primary_test_v041_confirmatory": {
+    "batch": "group_c_oos",
+    "market_mode": "DYNAMIC",
+    "preset": "standard",
+    "shocks": ["BASE", "DEADLINE_RUSH", "SELLER_RETURN", "HEAVY_USE", "SLOW_DELIVERY"],
+    "seeds": {"start": 4001, "end": 4120, "count": 120},
+    "comparison": "SB_B4_minus_B2_5shock_equal_weight",
+    "arm_a": "SB_B4",
+    "arm_b": "REF_B2_S2",
+    "statistic": "d_s = sum_h[U_target(SB_B4, s, h) - U_target(REF_B2_S2, s, h)] / 5, mean over n=120 independent seeds",
+    "resampling_unit": "seed_cluster_5shocks",
+    "per_shock_bonferroni_alpha": 0.01,
+    "per_shock_bonferroni_ci_indices_0_based": [49, 9949],
+    "bootstrap_rule": "v04_unified_rule"
+  },
+  "primary_test_v040_retained_in_group_a": {
+    "batch": "dynamic_val_3001_3120",
+    "market_mode": "DYNAMIC",
+    "preset": "standard",
+    "shock": "BASE",
+    "seeds": {"start": 3001, "end": 3120, "count": 120},
+    "comparison": "SB_B4_minus_B2",
+    "arm_a": "SB_B4",
+    "arm_b": "REF_B2_S2",
+    "bootstrap_rule": "v04_unified_rule"
+  },
+  "batches": {
+    "legacy_quick": {
+      "group": "A",
+      "market_mode": "LEGACY",
+      "mode": "quick",
+      "preset": "standard",
+      "shocks": ["BASE", "SELLER_RETURN"],
+      "seeds": [7, 11, 23],
+      "experiments": ["single_buyer", "single_seller", "market_wide"],
+      "include_ablations": false,
+      "expected_runs": 72,
+      "arms": [
+        "REF_B2_S2", "SB_B0", "SB_B1", "SB_B3",
+        "SS_S0", "SS_S1", "SS_S3",
+        "MW_B0_S0", "MW_B1_S1", "MW_B2_S1", "MW_B3_S2", "MW_B3_S3"
+      ]
+    },
+    "legacy_primary": {
+      "group": "A",
+      "market_mode": "LEGACY",
+      "mode": "primary",
+      "preset": "standard",
+      "shocks": ["BASE"],
+      "seeds": {"start": 1001, "end": 1030, "count": 30},
+      "experiments": ["primary"],
+      "include_ablations": false,
+      "expected_runs": 90,
+      "arms": ["REF_B2_S2", "SB_B0", "SB_B1"]
+    },
+    "legacy_full": {
+      "group": "A",
+      "market_mode": "LEGACY",
+      "mode": "full",
+      "preset": "standard",
+      "shocks": ["BASE", "DEADLINE_RUSH", "SELLER_RETURN", "HEAVY_USE", "SLOW_DELIVERY"],
+      "seeds": {"start": 1001, "end": 1030, "count": 30},
+      "experiments": ["single_buyer", "single_seller", "market_wide"],
+      "include_ablations": true,
+      "expected_runs": 2100,
+      "arms": [
+        "REF_B2_S2", "SB_B0", "SB_B1", "SB_B3", "SB_B3_L0",
+        "SS_S0", "SS_S1", "SS_S3", "SS_S2_D60",
+        "MW_B0_S0", "MW_B1_S1", "MW_B2_S1", "MW_B3_S2", "MW_B3_S3"
+      ]
+    },
+    "legacy_b1_4h": {
+      "group": "A",
+      "market_mode": "LEGACY",
+      "mode": "legacy_b1_4h",
+      "preset": "standard",
+      "shocks": ["BASE"],
+      "seeds": {"start": 1001, "end": 1030, "count": 30},
+      "experiments": ["b1_4h_only"],
+      "include_ablations": false,
+      "expected_runs": 30,
+      "arms": ["SB_B1_4H"]
+    },
+    "legacy_base_2001_2120": {
+      "group": "A",
+      "market_mode": "LEGACY",
+      "mode": "legacy_base_2001_2120",
+      "preset": "standard",
+      "shocks": ["BASE"],
+      "seeds": {"start": 2001, "end": 2120, "count": 120},
+      "experiments": ["legacy_4arm"],
+      "include_ablations": false,
+      "expected_runs": 480,
+      "arms": ["REF_B2_S2", "SB_B1", "SB_B1_4H", "SB_B3"]
+    },
+    "dynamic_quick": {
+      "group": "A",
+      "market_mode": "DYNAMIC",
+      "mode": "dynamic_quick",
+      "preset": "standard",
+      "shocks": ["BASE", "SELLER_RETURN"],
+      "seeds": [7, 11, 23],
+      "experiments": ["dynamic_17"],
+      "include_ablations": true,
+      "expected_runs": 102,
+      "arms": [
+        "MW_B0_S0", "MW_B1_S1", "REF_B2_S2", "MW_B3_S3", "MW_B4_S2", "MW_B2_S4", "MW_B4_S4",
+        "SB_B1_4H", "SB_B3", "SB_B3_SHORT", "SB_B4", "SB_B4_STATIC", "SB_B4_2H",
+        "SS_S2_D60", "SS_S3", "SS_S4", "SS_S4_NOBOOK"
+      ]
+    },
+    "dynamic_full_1001_1030": {
+      "group": "A",
+      "market_mode": "DYNAMIC",
+      "mode": "dynamic_full",
+      "preset": "standard",
+      "shocks": ["BASE", "DEADLINE_RUSH", "SELLER_RETURN", "HEAVY_USE", "SLOW_DELIVERY"],
+      "seeds": {"start": 1001, "end": 1030, "count": 30},
+      "experiments": ["dynamic_17"],
+      "include_ablations": true,
+      "expected_runs": 2550,
+      "arms": [
+        "MW_B0_S0", "MW_B1_S1", "REF_B2_S2", "MW_B3_S3", "MW_B4_S2", "MW_B2_S4", "MW_B4_S4",
+        "SB_B1_4H", "SB_B3", "SB_B3_SHORT", "SB_B4", "SB_B4_STATIC", "SB_B4_2H",
+        "SS_S2_D60", "SS_S3", "SS_S4", "SS_S4_NOBOOK"
+      ]
+    },
+    "dynamic_val_3001_3120": {
+      "group": "A",
+      "market_mode": "DYNAMIC",
+      "mode": "dynamic_val",
+      "preset": "standard",
+      "shocks": ["BASE"],
+      "seeds": {"start": 3001, "end": 3120, "count": 120},
+      "experiments": ["dynamic_17"],
+      "include_ablations": true,
+      "expected_runs": 2040,
+      "arms": [
+        "MW_B0_S0", "MW_B1_S1", "REF_B2_S2", "MW_B3_S3", "MW_B4_S2", "MW_B2_S4", "MW_B4_S4",
+        "SB_B1_4H", "SB_B3", "SB_B3_SHORT", "SB_B4", "SB_B4_STATIC", "SB_B4_2H",
+        "SS_S2_D60", "SS_S3", "SS_S4", "SS_S4_NOBOOK"
+      ]
+    },
+    "group_b_ablation": {
+      "group": "B",
+      "market_mode": "DYNAMIC",
+      "mode": "group_b_ablation",
+      "preset": "standard",
+      "shocks": ["BASE"],
+      "seeds": {"start": 3001, "end": 3120, "count": 120},
+      "experiments": ["group_b_5arm"],
+      "include_ablations": true,
+      "expected_runs": 600,
+      "cross_ref_batch": "dynamic_val_3001_3120",
+      "arms": [
+        "SB_B4_PRIOR_ONLY", "SB_B4_UNIFORM_START", "SB_B4_HOLD_RATE", "SB_B4_NO_WAIT", "MW_B4_2H_S4"
+      ]
+    },
+    "group_c_oos": {
+      "group": "C",
+      "market_mode": "DYNAMIC",
+      "mode": "group_c_oos",
+      "preset": "standard",
+      "shocks": ["BASE", "DEADLINE_RUSH", "SELLER_RETURN", "HEAVY_USE", "SLOW_DELIVERY"],
+      "seeds": {"start": 4001, "end": 4120, "count": 120},
+      "experiments": ["group_c_10arm"],
+      "include_ablations": true,
+      "expected_runs": 6000,
+      "arms": [
+        "MW_B0_S0", "REF_B2_S2", "SB_B4", "SB_B4_STATIC", "SB_B4_HOLD_RATE",
+        "SS_S3", "SS_S4", "MW_B4_S2", "MW_B2_S4", "MW_B4_S4"
+      ]
+    },
+    "group_d_shift": {
+      "group": "D",
+      "market_mode": "DYNAMIC",
+      "mode": "group_d_shift",
+      "preset": "standard",
+      "shocks": ["BASE", "SELLER_RETURN"],
+      "seeds": {"start": 5001, "end": 5064, "count": 64},
+      "experiments": ["group_d_36job"],
+      "include_ablations": true,
+      "expected_runs": 2304,
+      "jobs_per_seed": 36,
+      "environments": {
+        "D0_BASE": {"shock": "BASE", "arms": ["MW_B0_S0", "REF_B2_S2", "SB_B4", "SB_B4_STATIC", "SB_B4_PRIOR_ONLY", "SB_B4_UNIFORM_START", "SB_B4_HOLD_RATE", "SB_B4_2H", "MW_B4_S4", "MW_B4_2H_S4"]},
+        "D1_WRONG_PRIOR": {"shock": "BASE", "arms": ["SB_B4", "SB_B4_HOLD_RATE"]},
+        "D2_SUPPLY_HALF": {"shock": "BASE", "arms": ["MW_B0_S0", "REF_B2_S2", "MW_B4_S4"]},
+        "D2_DEMAND_HALF": {"shock": "BASE", "arms": ["MW_B0_S0", "REF_B2_S2", "MW_B4_S4"]},
+        "D3_ULTRASHORT": {"shock": "BASE", "arms": ["MW_B0_S0", "REF_B2_S2", "SB_B4", "SB_B4_2H", "MW_B4_S4", "MW_B4_2H_S4"]},
+        "D4_SELLER_RETURN": {"shock": "SELLER_RETURN", "arms": ["MW_B0_S0", "REF_B2_S2", "SS_S4", "MW_B4_S4"]},
+        "D4_DELAY_BASE": {"shock": "BASE", "arms": ["MW_B0_S0", "REF_B2_S2", "SS_S4", "MW_B4_S4"]},
+        "D4_DELAY_SELLER_RETURN": {"shock": "SELLER_RETURN", "arms": ["MW_B0_S0", "REF_B2_S2", "SS_S4", "MW_B4_S4"]}
+      }
+    }
+  }
+}

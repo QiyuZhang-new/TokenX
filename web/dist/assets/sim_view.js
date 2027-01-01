@@ -1,5 +1,5 @@
 /**
- * TokenX v0.4.0 — 「仿真与回测」交互式前端模块（零 CDN，纯读后端真实 API 结果，支持 LEGACY/DYNAMIC、B4/S4 与消融、四口径履约率、防连续创建乱序与旧版 N/A 标明）。
+ * TokenX v0.4.1 — 「仿真与回测」交互式前端模块（零 CDN，纯读后端真实 API 结果，支持 LEGACY/DYNAMIC、A/B/C/D 四组批次、B4 消融与 S4、四口径履约率、防连续创建乱序与旧版 N/A 标明）。
  */
 
 import { renderPairedDiffSvg, renderUtilityTimelineSvg } from "./chart.js";
@@ -42,16 +42,25 @@ function fmtRateOrReason(obj, legacyMissing = false) {
 }
 
 function classifyDatasetSplit(summ) {
-  if (!summ) return { label: "N/A", cls: "badge-muted" };
+  if (!summ) return { label: "N/A", cls: "badge-muted", stage: "未知", nature: "未知" };
   const seeds = summ.seeds || [];
   const mode = String(summ.mode || "");
   if (summ.is_quick_mode || mode.includes("quick") || (seeds.length > 0 && seeds.every((s) => [7, 11, 23].includes(Number(s))))) {
-    return { label: "开发集 (dev)", cls: "badge-warn" };
+    return { label: "开发集 (dev)", cls: "badge-warn", stage: "开发冒烟", nature: "探索/不作推断" };
+  }
+  if (mode === "group_c_oos" || (seeds.length > 0 && Math.min(...seeds) >= 4001 && Math.max(...seeds) <= 4120)) {
+    return { label: "C 组全新样本外 (4001–4120 · 五情景主检验)", cls: "badge-pos", stage: "C 组确认性主检验", nature: "全新样本外 (确认性)" };
+  }
+  if (mode === "group_d_shift" || (seeds.length > 0 && Math.min(...seeds) >= 5001)) {
+    return { label: "D 组分布变化压力集 (5001–5064)", cls: "badge-warn", stage: "D 组压力测试", nature: "探索性分布变化" };
+  }
+  if (mode === "group_b_ablation") {
+    return { label: "B 组补充消融 (3001–3120 · 已看过样本)", cls: "badge-weekly", stage: "B 组事后消融", nature: "事后机制诊断" };
   }
   if (mode === "dynamic_val" || (seeds.length > 0 && Math.min(...seeds) >= 3001)) {
-    return { label: "新验证集 (val 3001..3120)", cls: "badge-pos" };
+    return { label: "新验证集 (val 3001..3120)", cls: "badge-pos", stage: "A 组基线回归", nature: "v0.4.0 冻结验证集" };
   }
-  return { label: "旧评估/诊断集 (eval)", cls: "badge-weekly" };
+  return { label: "旧评估/诊断集 (eval)", cls: "badge-weekly", stage: "A 组基线回归", nature: "历史基线评估集" };
 }
 
 export function createSimController({ api, toast }) {
@@ -225,13 +234,22 @@ export function createSimController({ api, toast }) {
     const summ = expData && expData.summary;
     if (summ) {
       const shocks = summ.shocks || [];
-      if (shocks.length && !shocks.includes(state.pairedShock)) {
-        state.pairedShock = shocks[0];
-      }
-      const comps = Object.keys((summ.paired_comparisons_by_shock || {})[state.pairedShock] || {});
-      if (comps.length && !comps.includes(state.pairedComp)) {
-        const preferred = summ.market_mode === "DYNAMIC" ? "SB_B4_minus_B2" : "SB_B2_minus_B1";
-        state.pairedComp = comps.includes(preferred) ? preferred : comps[0];
+      const gd = summ.group_d_summary && summ.group_d_summary.comparisons;
+      if (gd && Object.keys(gd).length) {
+        state.pairedShock = "GROUP_D";
+        const gdKeys = Object.keys(gd);
+        if (!gdKeys.includes(state.pairedComp)) {
+          state.pairedComp = gdKeys[0];
+        }
+      } else {
+        if (shocks.length && !shocks.includes(state.pairedShock)) {
+          state.pairedShock = shocks[0];
+        }
+        const comps = Object.keys((summ.paired_comparisons_by_shock || {})[state.pairedShock] || {});
+        if (comps.length && !comps.includes(state.pairedComp)) {
+          const preferred = summ.market_mode === "DYNAMIC" ? "SB_B4_minus_B2" : "SB_B2_minus_B1";
+          state.pairedComp = comps.includes(preferred) ? preferred : comps[0];
+        }
       }
     }
   }
@@ -911,19 +929,28 @@ export function createSimController({ api, toast }) {
     const splitInfo = classifyDatasetSplit(summ);
     const batchMarketMode = summ.market_mode || (exp.manifest && exp.manifest.market_mode) || "LEGACY";
 
-    const shocks = summ.shocks || [];
-    const compMap = (summ.paired_comparisons_by_shock || {})[state.pairedShock] || {};
+    const hasGroupD = Boolean(summ.group_d_summary && summ.group_d_summary.comparisons && Object.keys(summ.group_d_summary.comparisons).length);
+    const shocks = hasGroupD ? ["GROUP_D"] : (summ.shocks || []);
+    const compMap = hasGroupD
+      ? summ.group_d_summary.comparisons
+      : ((summ.paired_comparisons_by_shock || {})[state.pairedShock] || {});
     const compKeys = Object.keys(compMap);
     const activeStats = compMap[state.pairedComp] || null;
+    const pt5 = summ.primary_test_v041_5shock_b4_vs_b2 && summ.primary_test_v041_5shock_b4_vs_b2.available
+      ? summ.primary_test_v041_5shock_b4_vs_b2
+      : null;
     const bootCount = (activeStats && activeStats.n_resamples) || summ.bootstrap_resamples || 2000;
     const activePairs = (summ.paired_rows || []).filter(
       (r) => r.shock_name === state.pairedShock && r.comparison === state.pairedComp
     );
-    const isMarketWideComp = state.pairedComp.startsWith("MW_");
-    const underperformLabel = isMarketWideComp ? "总福利低于对照比例" : "相对跑输率 (ΔU<0)";
+    const isMarketWideComp = state.pairedComp.startsWith("MW_") || state.pairedComp.includes("_M_minus_");
+    const underperformLabel = isMarketWideComp ? "总福利低于对照比例（分母=全部配对种子）" : "相对跑输率 ΔU<0（分母=全部配对种子）";
     const underperformVal = activeStats
       ? (activeStats.underperform_rate ?? activeStats.loss_prob)
       : null;
+    const pt5Banner = pt5
+      ? `<div class="alert alert-info" style="margin-bottom:10px"><strong>v0.4.1 确认性主检验（五情景等权平均 d_s，重抽单位=n=${pt5.n_seeds} 个独立种子）</strong>：均值 <strong>${fmtSignedFen(pt5.mean)}</strong>，95% CI <strong>[${pt5.ci95_low}, ${pt5.ci95_high}] 分</strong>，99% CI [${pt5.ci99_low}, ${pt5.ci99_high}] 分，胜/平/负 ${pt5.win_count}/${pt5.tie_count}/${pt5.loss_count}；五情景 Bonferroni 99% 全部严格&gt;0：<strong>${pt5.all_five_shocks_bonferroni_99_positive ? "是" : "否"}</strong>。</div>`
+      : "";
 
     const mwMap = (summ.market_wide_by_shock || {})[state.pairedShock] || {};
     const mwRows = Object.entries(mwMap)
@@ -1009,17 +1036,18 @@ export function createSimController({ api, toast }) {
       ${headerBar}
 
       ${isLegacy ? `<div class="alert alert-err">提示：当前选中批次为 <strong>${esc(versionLabel)}</strong> 历史产物，部分新版本指标（如买/卖人均分布、批次账本、合并履约率或绝对/成交条件负效用率）在旧版缺失时标注为「不可用」，不会按零填充。</div>` : ""}
+      ${pt5Banner}
 
       <div class="kpi-grid" style="margin-bottom:10px">
         <div class="kpi-box">
-          <div class="kpi-label">批次与数据集分区</div>
+          <div class="kpi-label">批次与数据集分区 / 样本性质</div>
           <div class="kpi-value mono">${esc(summ.batch_id)}</div>
-          <div class="kpi-sub"><span class="badge ${splitInfo.cls}">${esc(splitInfo.label)}</span> · ${esc(batchMarketMode)} · ${esc(versionLabel)} · preset=${esc(summ.preset)}</div>
+          <div class="kpi-sub"><span class="badge ${splitInfo.cls}">${esc(splitInfo.label)}</span> · ${esc(splitInfo.nature)} · ${esc(batchMarketMode)} · ${esc(versionLabel)}</div>
         </div>
         <div class="kpi-box">
-          <div class="kpi-label">样本规模与完成轮次</div>
+          <div class="kpi-label">样本规模与完成轮次（单位：模拟分 / bp / 点）</div>
           <div class="kpi-value mono">n = ${summ.n_seeds} 种子</div>
-          <div class="kpi-sub">总计 ${summ.completed_runs} 轮 · 失败 ${Object.keys(summ.failed_runs || {}).length} · 耗时 ${summ.elapsed_total_s}s</div>
+          <div class="kpi-sub">总计 ${summ.completed_runs} 轮 · 软件失败 ${Object.keys(summ.failed_runs || {}).length} · 耗时 ${summ.elapsed_total_s}s</div>
         </div>
         <div class="kpi-box">
           <div class="kpi-label">当前配对项均值差</div>

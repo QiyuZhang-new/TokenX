@@ -35,9 +35,21 @@ def render_backtest_markdown(summary: dict[str, Any]) -> str:
         f"快速验收模式（{mmode} 开发种子，不做显著性推断）"
         if summary.get("is_quick_mode")
         else (
-            f"正式主检验模式（{mmode} 冻结新验证集）"
-            if mode == "dynamic_val"
-            else (f"正式主检验模式（{mmode} 冻结评估种子）" if mode == "primary" else f"完整回测矩阵模式（{mmode}）")
+            f"v0.4.1 全新五情景样本外主检验模式（{mmode} 冻结样本外集）"
+            if mode == "group_c_oos"
+            else (
+                f"v0.4.1 事后消融复现模式（{mmode} 3001–3120 BASE）"
+                if mode == "group_b_ablation"
+                else (
+                    f"v0.4.1 分布变化压力测试模式（{mmode} 5001–5064 八环境）"
+                    if mode == "group_d_shift"
+                    else (
+                        f"正式主检验模式（{mmode} 冻结新验证集）"
+                        if mode == "dynamic_val"
+                        else (f"正式主检验模式（{mmode} 冻结评估种子）" if mode == "primary" else f"完整回测矩阵模式（{mmode}）")
+                    )
+                )
+            )
         )
     )
     lines.append(f"# TokenX v{ver} 配对回测报告（模拟数据） — `{summary['batch_id']}`")
@@ -68,10 +80,31 @@ def render_backtest_markdown(summary: dict[str, Any]) -> str:
     lines.append("")
 
     # Section 3: Primary prespecified test + decomposition + regular/rush subgroups
+    pt5 = summary.get("primary_test_v041_5shock_b4_vs_b2")
+    if isinstance(pt5, dict) and pt5.get("available"):
+        lines.append("## 3. v0.4.1 确认性主检验：五情景等权平均 `d_s = Σ_h [U_target(B4,s,h) − U_target(R,s,h)] / 5`")
+        lines.append("")
+        lines.append(f"- 独立重抽单位：`n = {pt5['n_seeds']}` 个种子（每种子整组保留 5 情景，绝不视作 600 独立样本；{pt5.get('equal_weight_disclaimer', '')}）")
+        lines.append(f"- 均值差：`{_fmt_fen(pt5['mean'])}`；中位数差：`{_fmt_fen(pt5['median'])}`；P10：`{_fmt_fen(pt5['p10'])}`")
+        lines.append(f"- 胜 / 平 / 负：`{pt5['win_count']} / {pt5['tie_count']} / {pt5['loss_count']}`（胜率 `{_fmt_pct(pt5['win_rate'])}`，相对跑输率 `{_fmt_pct(pt5['underperform_rate'])}`）")
+        lines.append(f"- {pt5.get('n_resamples', 10000):,} 次种子配对 Bootstrap 95% 区间：`[{pt5['ci95_low']}, {pt5['ci95_high']}] 分`（跨零：`{'是' if pt5['ci_crosses_zero'] else '否'}`）；99% 区间：`[{pt5['ci99_low']}, {pt5['ci99_high']}] 分`")
+        lines.append(f"- 五情景逐项 Bonferroni 99% 区间全部严格大于零：`{'是' if pt5.get('all_five_shocks_bonferroni_99_positive') else '否'}`")
+        lines.append("")
+        lines.append("| 情景 | 均值差 (分) | 95% CI (分) | Bonferroni 99% CI (分) | 99% 严格>0 | 胜/平/负 |")
+        lines.append("|---|---:|---|---|---|---:|")
+        for sh, info in (pt5.get("per_shock_bonferroni_99") or {}).items():
+            lines.append(
+                f"| {sh} | {_fmt_fen(info['mean'])} | [{info['ci95_low']}, {info['ci95_high']}] | "
+                f"[{info['ci99_low']}, {info['ci99_high']}] | {'是' if info['bonferroni_99_strictly_positive'] else '否'} | "
+                f"{info['win_count']}/{info['tie_count']}/{info['loss_count']} |"
+            )
+        lines.append("")
+
     pt = summary.get("primary_test_b4_vs_b2_base") if mmode == "DYNAMIC" else summary.get("primary_test_b2_vs_b1_base")
     pt_title = "BASE 单买方替换 `B4 (DYNAMIC) − B2 (TERM)`" if mmode == "DYNAMIC" else "BASE 单买方替换 `B2 (TERM) − B1 (FLAT)`"
     if pt:
-        lines.append(f"## 3. 预先指定的主检验：{pt_title}")
+        sec_no = "3.2" if (isinstance(pt5, dict) and pt5.get("available")) else "3."
+        lines.append(f"## {sec_no} {'BASE 分情景' if sec_no == '3.2' else '预先指定的主检验：'}{pt_title}")
         lines.append("")
         lines.append(f"- 独立配对样本数：`n = {pt['n_seeds']}` 个种子（每种子按 `select_target_agents` 轮换 1 名 WEEKLY 目标买方，背景固定 `B2/S2`）")
         lines.append(f"- 均值差：`{_fmt_fen(pt['mean'])}`；中位数差：`{_fmt_fen(pt['median'])}`；P10：`{_fmt_fen(pt['p10'])}`")
@@ -224,27 +257,44 @@ def render_backtest_markdown(summary: dict[str, Any]) -> str:
                 )
         lines.append("")
 
+    # Group D summary section (8 environments)
+    gd = summary.get("group_d_summary")
+    if isinstance(gd, dict) and gd.get("comparisons"):
+        lines.append("## 8.1 D 组分布变化压力测试配对结果（探索性，64 种子）")
+        lines.append("")
+        lines.append("| 对比项 | 样本数 | 均值差 (分) | 中位数 (分) | 95% CI (分) | 跨零 | 胜/平/负 |")
+        lines.append("|---|---:|---:|---:|---|---|---:|")
+        for cid, bs in gd["comparisons"].items():
+            lines.append(
+                f"| {cid} | {bs['n_seeds']} | {_fmt_fen(bs['mean'])} | {_fmt_fen(bs['median'])} | "
+                f"[{bs['ci95_low']}, {bs['ci95_high']}] | {'是' if bs['ci_crosses_zero'] else '否'} | "
+                f"{bs['win_count']}/{bs['tie_count']}/{bs['loss_count']} |"
+            )
+        lines.append("")
+
     # Section 9: Worst case & replay
     wc = summary.get("worst_case_detail")
     if wc:
+        a_lbl = wc.get("strategy_a") or ("B4" if mmode == "DYNAMIC" else "B2")
+        b_lbl = wc.get("strategy_b") or ("B2" if mmode == "DYNAMIC" else "B1")
         lines.append("## 9. 策略失利 / 最小差值具体样本与可复现重放命令")
         lines.append("")
-        kind_label = "负差值（B2 劣于 B1）" if wc["is_negative"] else "最小差值（未见严格负例）"
+        kind_label = f"负差值（{a_lbl} 劣于 {b_lbl}）" if wc["is_negative"] else "最小差值（未见严格负例）"
         lines.append(f"- 样本定位：{wc['scope']}，`seed={wc['master_seed']}`，目标主体 `{wc['agent_id']}`（{kind_label}）。")
         lines.append(
-            f"- 指标明细：`B2` 净效用 `{wc['a_utility_fen']} 分`（完成任务 `{wc.get('a_tasks')}`，现金变化 `{wc.get('a_cash_delta_fen')} 分`，过期 `{wc.get('a_expired_units')} bp`）；"
-            f"`B1` 净效用 `{wc['b_utility_fen']} 分`（完成任务 `{wc.get('b_tasks')}`，现金变化 `{wc.get('b_cash_delta_fen')} 分`，过期 `{wc.get('b_expired_units')} bp`）；差值 `{wc['diff_fen']:+d} 分`。"
+            f"- 指标明细：`{a_lbl}` 净效用 `{wc['a_utility_fen']} 分`（完成任务 `{wc.get('a_tasks')}`，现金变化 `{wc.get('a_cash_delta_fen')} 分`，过期 `{wc.get('a_expired_units')} bp`）；"
+            f"`{b_lbl}` 净效用 `{wc['b_utility_fen']} 分`（完成任务 `{wc.get('b_tasks')}`，现金变化 `{wc.get('b_cash_delta_fen')} 分`，过期 `{wc.get('b_expired_units')} bp`）；差值 `{wc['diff_fen']:+d} 分`。"
         )
         lines.append("```bash")
         lines.append(
-            f"PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --preset {summary['preset']} "
+            f"PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode {mmode} --preset {summary['preset']} "
             f"--shock {wc['shock_name']} --seed {wc['master_seed']} --bg-buyer B2 --bg-seller S2 "
-            f"--target-agent {wc['agent_id']} --target-strategy B2"
+            f"--target-agent {wc['agent_id']} --target-strategy {a_lbl}"
         )
         lines.append(
-            f"PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --preset {summary['preset']} "
+            f"PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode {mmode} --preset {summary['preset']} "
             f"--shock {wc['shock_name']} --seed {wc['master_seed']} --bg-buyer B2 --bg-seller S2 "
-            f"--target-agent {wc['agent_id']} --target-strategy B1"
+            f"--target-agent {wc['agent_id']} --target-strategy {b_lbl}"
         )
         lines.append("```")
         lines.append("")

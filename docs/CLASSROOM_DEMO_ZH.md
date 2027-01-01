@@ -1,6 +1,6 @@
-# TokenX 中文课堂演示手册（v0.1 / v0.2 / v0.3.2 / v0.4.0）
+# TokenX 中文课堂演示手册（v0.1 / v0.2 / v0.3.2 / v0.4.0 / v0.4.1）
 
-本手册面向北京大学《当代量化交易系统的原理与实现》课程现场演示，完整保留 **v0.1/v0.2 跨期限双向撮合两分钟剧本**与 **v0.3.2 LEGACY 仿真剧本**，并新增 **v0.4.0 `DYNAMIC` 持续交易市场与 `B4/S4` 策略 5–8 分钟完整课堂演示路径**（附真实可复现种子）。
+本手册面向北京大学《当代量化交易系统的原理与实现》课程现场演示，完整保留 **v0.1/v0.2 跨期限双向撮合两分钟剧本**、**v0.3.2 LEGACY 仿真剧本**与 **v0.4.0 `DYNAMIC` 5–8 分钟剧本**，并在文末新增 **v0.4.1 四组实验、机制反例与 74 次重放课堂演示导引**（附真实可复现种子）。
 
 ---
 
@@ -132,4 +132,27 @@ PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --pres
 PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --preset standard --shock BASE --seed 3029 --bg-buyer B2 --bg-seller S2 --target-agent wb_06 --target-strategy B4
 PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --preset standard --shock BASE --seed 3014 --bg-buyer B2 --bg-seller S2 --target-agent ws_07 --target-strategy S4
 PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --preset standard --shock SLOW_DELIVERY --seed 1001 --bg-buyer B2 --bg-seller S2
+```
+
+
+---
+
+## 七、v0.4.1 补充课堂演示亮点（四组实验、机制耦合与分布变化）
+
+在「仿真与回测 → 3. 配对比较与回测」批次选择器中，已支持一键切换读取 `v041-20270101T0820Z-suite` 下的全部 **A / B / C / D 四组 11 个批次**（同时只读保留历史 `v0.3 / v0.3.1 / v0.3.2 / v0.4.0` 批次）：
+
+1. **全新样本外确认性主检验（`group_c_oos`, `4001–4120`）**：
+   - 展示页签顶部的确认性主检验横幅：`B4 − B2` 五情景等权均值 **`+394.88` 分**，95% CI **`[+308.78, +483.41]`**（`78/29/13`），且 5 个情景的 Bonferroni 99% CI 全部严格大于零；同时展示最差负例 `seed=4079`（`-805.20`）与 `DEADLINE_RUSH` 样本外 DiD 跨零（`-1.27 [-69.62, +61.04]`）的诚实结果。
+2. **首档 `H` 与交割上限 `D` 的制度耦合（`seed = 3039`, `wb_08`）**：
+   - 终端或页面对比 `SB_B4`（`U = +208`）vs `SB_B4_2H`（`U = +920`）：在 `21:16:58` 面对剩余 `7,327s`、卖价 `1,155` 分的 `SIMLOT-WS_07`，两者 2h 档均报 `1,342` 分，但 `H=7200` 保证 `R=7200` 成交，而 `H=1800` 使 `D=t+600` 将 `R` 压低至 `6,727s` 跌入 1h 档 `628` 错失成交。
+3. **分布变化三项教学亮点（`group_d_shift`, `5001–5064`）**：
+   - **D1 错误先验**：展示正常先验下 `B4 − HOLD_RATE` 跨零甚至为负，但当 `4/h ↔ 6/h` 互换后，在线更新将损失减少 `319.86` 分（`D1: B4 − HOLD_RATE = +256.23 [+152.39, +364.23]`）；
+   - **D3 超短包供给**：展示 `3h → 1h/1.5h` 后全市场 `M − G2` 从 `-97.28` 反转为 `+644.25 [+420.69, +871.92]`（`M` 成交 `52` 笔 `1.5h` 包、`G2` 为 `0`）；
+   - **D4 延迟买盘**：展示延迟 `3600s` 将 `MW_B4_S4` 返工时未售可挂暴露从 `27` 抬升至 `72`（双边可测世界 `5 → 24`），而 `SS_S4 − SS_S2` 额外保护差仍跨零（`-19.92 [-96.09, +55.47]`）。
+
+```bash
+# v0.4.1 新增策略与案例重放命令
+PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --preset standard --shock BASE --seed 3039 --bg-buyer B2 --bg-seller S2 --target-agent wb_08 --target-strategy B4
+PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --preset standard --shock BASE --seed 3039 --bg-buyer B2 --bg-seller S2 --target-agent wb_08 --target-strategy B4_2H
+PYTHONPATH=src python3 -m tokenx.c2c.sim.cli replay --market-mode DYNAMIC --preset standard --shock BASE --seed 3001 --bg-buyer B2 --bg-seller S2 --target-agent wb_02 --target-strategy B4_HOLD_RATE
 ```

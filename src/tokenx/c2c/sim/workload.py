@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from tokenx.c2c.clock import parse_beijing_time
@@ -447,6 +447,251 @@ def generate_world_blueprint(
         },
         market_mode=eff_mode,
         trade_end_s=trade_end_s if is_dynamic else None,
+    )
+
+
+INTERVENTION_SUBSTREAM_VERSION = "v041-intervention-v1"
+
+
+def apply_world_intervention(
+    base_bp: WorldBlueprint,
+    *,
+    env_name: str,
+    target_buyer_id: str | None = None,
+) -> WorldBlueprint:
+    """Apply a frozen, exogenous Group D intervention on top of a common base WorldBlueprint.
+
+    Guarantees:
+      - Uses dedicated named PRNG substreams (INTERVENTION_SUBSTREAM_VERSION); NEVER redraws the base world.
+      - Preserves base_blueprint_digest, intervention_snapshot_digest, and effective_input_digest in metadata.
+      - Explicitly asserts field-by-field equality for ALL non-intervened fields against base_bp.
+      - For non-intervened environments (D0_BASE / D4_SELLER_RETURN / NONE), returns base_bp with untouched input_digest.
+    """
+    env = str(env_name or "").strip().upper()
+    if env in ("", "NONE", "D0_BASE", "D4_SELLER_RETURN"):
+        return base_bp
+
+    if base_bp.market_mode != "DYNAMIC":
+        raise ValueError(f"Group D intervention {env} requires DYNAMIC market_mode, got {base_bp.market_mode}")
+
+    new_agents: list[AgentProfile] = list(base_bp.agents)
+    intervention_snapshot: dict[str, Any] = {
+        "intervention_version": INTERVENTION_SUBSTREAM_VERSION,
+        "env_name": env,
+        "base_blueprint_digest": base_bp.input_digest,
+    }
+    extra_meta: dict[str, Any] = {}
+
+    if env == "D1_WRONG_PRIOR":
+        if not target_buyer_id:
+            raise ValueError("D1_WRONG_PRIOR requires explicit target_buyer_id")
+        found = False
+        updated_agents: list[AgentProfile] = []
+        old_prior = None
+        new_prior = None
+        for a in base_bp.agents:
+            if a.agent_id == target_buyer_id:
+                if a.side != "BUYER" or a.contract_type != "WEEKLY":
+                    raise ValueError(f"D1_WRONG_PRIOR target {target_buyer_id} must be WEEKLY BUYER")
+                old_prior = float(a.prior_rate_per_hour)
+                if abs(old_prior - 4.0) < 1e-9:
+                    new_prior = 6.0
+                elif abs(old_prior - 6.0) < 1e-9:
+                    new_prior = 4.0
+                else:
+                    raise ValueError(f"D1_WRONG_PRIOR expects prior 4.0 or 6.0, got {old_prior} for {target_buyer_id}")
+                updated_agents.append(replace(a, prior_rate_per_hour=new_prior))
+                found = True
+            else:
+                updated_agents.append(a)
+        if not found:
+            raise ValueError(f"D1_WRONG_PRIOR target {target_buyer_id} not found in blueprint")
+        new_agents = updated_agents
+        intervention_snapshot.update(
+            {
+                "target_buyer_id": target_buyer_id,
+                "old_prior_rate_per_hour": old_prior,
+                "new_prior_rate_per_hour": new_prior,
+            }
+        )
+        extra_meta = {
+            "target_buyer_id": target_buyer_id,
+            "old_prior_rate_per_hour": old_prior,
+            "new_prior_rate_per_hour": new_prior,
+            "forced_strategy_overrides": {},
+            "buyer_order_delay_s": 0,
+        }
+
+    elif env in ("D2_SUPPLY_HALF", "D2_DEMAND_HALF"):
+        target_side = "SELLER" if env == "D2_SUPPLY_HALF" else "BUYER"
+        forced_code = "S0" if target_side == "SELLER" else "B0"
+        by_stratum: dict[tuple[str, str], list[str]] = {}
+        for a in base_bp.agents:
+            if a.side == target_side:
+                by_stratum.setdefault((a.contract_type, a.role), []).append(a.agent_id)
+        forced_overrides: dict[str, str] = {}
+        for (ctype, role) in sorted(by_stratum.keys()):
+            aids = sorted(by_stratum[(ctype, role)])
+            k_inact = len(aids) // 2
+            rng_m = substream(
+                base_bp.master_seed,
+                INTERVENTION_SUBSTREAM_VERSION,
+                env,
+                "participant_mask",
+                ctype,
+                role,
+            )
+            chosen = sorted(rng_m.sample(aids, k_inact))
+            for aid in chosen:
+                forced_overrides[aid] = forced_code
+        forced_overrides = dict(sorted(forced_overrides.items()))
+        active_buyers = sorted(a.agent_id for a in base_bp.agents if a.side == "BUYER" and a.agent_id not in forced_overrides)
+        active_sellers = sorted(a.agent_id for a in base_bp.agents if a.side == "SELLER" and a.agent_id not in forced_overrides)
+        inactive_agents = sorted(forced_overrides.keys())
+        intervention_snapshot.update(
+            {
+                "target_side": target_side,
+                "forced_strategy_overrides": forced_overrides,
+                "potential_active_buyers": active_buyers,
+                "potential_active_sellers": active_sellers,
+                "inactive_agents": inactive_agents,
+            }
+        )
+        extra_meta = {
+            "forced_strategy_overrides": forced_overrides,
+            "potential_active_buyers": active_buyers,
+            "potential_active_sellers": active_sellers,
+            "inactive_agents": inactive_agents,
+            "buyer_order_delay_s": 0,
+        }
+
+    elif env == "D3_ULTRASHORT":
+        updated_agents = []
+        replaced_lots: dict[str, dict[str, int]] = {}
+        for a in base_bp.agents:
+            if not a.initial_lots:
+                updated_agents.append(a)
+                continue
+            new_lots: list[InitialLotSpec] = []
+            for lot in a.initial_lots:
+                avail_s = int(lot.available_at_s) if lot.available_at_s is not None else int(base_bp.start_time_s)
+                entry_term_s = int(lot.quota_expires_at_s) - avail_s
+                if entry_term_s == 10800:
+                    rng_u = substream(
+                        base_bp.master_seed,
+                        INTERVENTION_SUBSTREAM_VERSION,
+                        "D3_ULTRASHORT",
+                        "ultrashort_term",
+                        lot.lot_id,
+                    )
+                    new_term_s = int(rng_u.choice([3600, 5400]))
+                    new_exp_s = avail_s + new_term_s
+                    new_lots.append(replace(lot, quota_expires_at_s=new_exp_s))
+                    replaced_lots[lot.lot_id] = {
+                        "old_term_s": 10800,
+                        "new_term_s": new_term_s,
+                        "available_at_s": avail_s,
+                        "old_expires_at_s": int(lot.quota_expires_at_s),
+                        "new_expires_at_s": new_exp_s,
+                    }
+                else:
+                    new_lots.append(lot)
+            updated_agents.append(replace(a, initial_lots=tuple(new_lots)))
+        new_agents = updated_agents
+        replaced_lots = dict(sorted(replaced_lots.items()))
+        intervention_snapshot.update({"replaced_lots": replaced_lots})
+        extra_meta = {
+            "replaced_lots": replaced_lots,
+            "forced_strategy_overrides": {},
+            "buyer_order_delay_s": 0,
+        }
+
+    elif env in ("D4_DELAY_BASE", "D4_DELAY_SELLER_RETURN"):
+        delay_s = 3600
+        trade_end = base_bp.effective_trade_end_s
+        buyer_windows: dict[str, dict[str, int]] = {}
+        for a in base_bp.agents:
+            if a.side == "BUYER":
+                unlock_s = int(a.entry_time_s) + delay_s
+                rem_w = max(0, int(trade_end) - unlock_s)
+                buyer_windows[a.agent_id] = {
+                    "entry_time_s": int(a.entry_time_s),
+                    "order_unlock_time_s": unlock_s,
+                    "remaining_order_window_s": rem_w,
+                }
+        intervention_snapshot.update(
+            {
+                "buyer_order_delay_s": delay_s,
+                "buyer_order_windows": buyer_windows,
+            }
+        )
+        extra_meta = {
+            "buyer_order_delay_s": delay_s,
+            "buyer_order_windows": buyer_windows,
+            "forced_strategy_overrides": {},
+        }
+
+    else:
+        raise ValueError(f"Unknown Group D intervention env_name: {env_name!r}")
+
+    # Strict field-by-field non-intervened invariance assertion against base_bp!
+    assert len(new_agents) == len(base_bp.agents)
+    for old_a, new_a in zip(base_bp.agents, new_agents):
+        if env == "D1_WRONG_PRIOR" and old_a.agent_id == target_buyer_id:
+            assert replace(new_a, prior_rate_per_hour=old_a.prior_rate_per_hour) == old_a, (
+                f"D1 mutated non-prior field on {old_a.agent_id}"
+            )
+        elif env == "D3_ULTRASHORT":
+            assert replace(new_a, initial_lots=old_a.initial_lots) == old_a, (
+                f"D3 mutated non-lot agent field on {old_a.agent_id}"
+            )
+            assert len(new_a.initial_lots) == len(old_a.initial_lots)
+            for old_l, new_l in zip(old_a.initial_lots, new_a.initial_lots):
+                avail_s = int(old_l.available_at_s) if old_l.available_at_s is not None else int(base_bp.start_time_s)
+                if int(old_l.quota_expires_at_s) - avail_s == 10800:
+                    assert replace(new_l, quota_expires_at_s=old_l.quota_expires_at_s) == old_l
+                    assert (int(new_l.quota_expires_at_s) - avail_s) in (3600, 5400)
+                else:
+                    assert new_l == old_l, f"D3 mutated non-3h lot {old_l.lot_id}"
+        else:
+            assert new_a == old_a, f"{env} mutated agent {old_a.agent_id}"
+
+    intervention_snapshot_digest = canonical_sha256(intervention_snapshot)
+    effective_digest_payload = {
+        "market_mode": "DYNAMIC",
+        "scenario_version": base_bp.scenario_version,
+        "preset": base_bp.preset,
+        "shock_name": base_bp.shock_name,
+        "master_seed": base_bp.master_seed,
+        "start_time_s": base_bp.start_time_s,
+        "trade_end_s": base_bp.effective_trade_end_s,
+        "end_time_s": base_bp.end_time_s,
+        "buyer_friction_fen": base_bp.buyer_friction_fen,
+        "seller_friction_fen": base_bp.seller_friction_fen,
+        "agents": [asdict(a) for a in new_agents],
+        "tasks": [asdict(t) for t in base_bp.tasks],
+        "shocks": [asdict(s) for s in base_bp.shocks],
+        "delivery_config": base_bp.delivery_config,
+        "intervention_snapshot": intervention_snapshot,
+    }
+    effective_input_digest = canonical_sha256(effective_digest_payload)
+
+    new_meta = dict(base_bp.metadata)
+    new_meta["intervention"] = {
+        "env_name": env,
+        "intervention_version": INTERVENTION_SUBSTREAM_VERSION,
+        "base_blueprint_digest": base_bp.input_digest,
+        "intervention_snapshot": intervention_snapshot,
+        "intervention_snapshot_digest": intervention_snapshot_digest,
+        "effective_input_digest": effective_input_digest,
+        "non_intervened_fields_verified": True,
+        **extra_meta,
+    }
+    return replace(
+        base_bp,
+        agents=tuple(new_agents),
+        input_digest=effective_input_digest,
+        metadata=new_meta,
     )
 
 

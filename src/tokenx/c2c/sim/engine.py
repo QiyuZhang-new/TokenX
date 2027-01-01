@@ -84,6 +84,12 @@ class SimulationEngine:
         self._paused = False
         self._events_processed = 0
 
+        # Group D buyer order delay gate (0 in standard LEGACY/DYNAMIC; 3600s in D4_DELAY_*)
+        _interv = blueprint.metadata.get("intervention") if isinstance(blueprint.metadata, dict) else None
+        self._buyer_order_delay_s = int(_interv.get("buyer_order_delay_s", 0)) if isinstance(_interv, dict) else 0
+        self._unlocked_decision_ticks: dict[str, int] = {a.agent_id: 0 for a in blueprint.agents}
+        self._delayed_decision_ticks: dict[str, int] = {a.agent_id: 0 for a in blueprint.agents}
+
         # Map lot_id -> available_at_s for DYNAMIC entry gating (LEGACY defaults to start_time_s)
         self._lot_available_at_s: dict[str, int] = {
             lot.lot_id: (int(lot.available_at_s) if lot.available_at_s is not None else int(blueprint.start_time_s))
@@ -582,6 +588,10 @@ class SimulationEngine:
             raise AssertionError(
                 f"Entry-time violation: agent={agent_id} decision at {ts} < entry_time_s={agent.entry_time_s}"
             )
+        if agent.side == "BUYER" and self._buyer_order_delay_s > 0 and ts < agent.entry_time_s + self._buyer_order_delay_s:
+            self._delayed_decision_ticks[agent_id] = self._delayed_decision_ticks.get(agent_id, 0) + 1
+            return
+        self._unlocked_decision_ticks[agent_id] = self._unlocked_decision_ticks.get(agent_id, 0) + 1
         strat = self.strategies[agent_id]
 
         # Drop expired notices before building observation
@@ -1100,6 +1110,8 @@ class SimulationEngine:
             duration_s=duration_s,
             expect_drained=drained,
             opportunity_records=self.opportunity_records,
+            unlocked_decision_ticks=self._unlocked_decision_ticks,
+            delayed_decision_ticks=self._delayed_decision_ticks,
         )
 
     def export_jsonl_logs(self, out_dir: Path) -> dict[str, str]:

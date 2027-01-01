@@ -959,8 +959,12 @@ class BuyerAdaptiveShortGridStrategy(BuyerAdaptiveStrategy):
 class BuyerDynamicTaskStrategy(_BuyerStaticGridBase):
     """B4: Personalized task-deadline & shrinkage demand + single-lot incremental ΔV + non-negative wait option.
 
-    Ablations controlled via flags:
+    Ablations controlled via flags (keep decision clock, grid, risk, inventory, budget, and rest invariant):
       - static_demand=True  -> B4_STATIC (uniform contract prior, disables personal rate shifts & notified urgency)
+      - prior_only=True     -> B4_PRIOR_ONLY (starts from B4_STATIC, swaps ONLY the 5 rates to personal visible prior)
+      - uniform_start=True  -> B4_UNIFORM_START (full B4, sets ONLY initial prior_rate to uniform contract value 5/h or 2/h)
+      - hold_rate=True      -> B4_HOLD_RATE (full B4, freezes long/short/near/far rates at personal prior; keeps notices, value, cost probs)
+      - no_wait=True        -> B4_NO_WAIT (full B4, sets ONLY wait_option_max_ratio=0 so wait deduction=0)
       - short_grid=False    -> B4_2H (restores original [2h, 4h, 8h/6h] grid)
     """
 
@@ -971,13 +975,29 @@ class BuyerDynamicTaskStrategy(_BuyerStaticGridBase):
         *,
         static_demand: bool = False,
         short_grid: bool = True,
+        prior_only: bool = False,
+        uniform_start: bool = False,
+        hold_rate: bool = False,
+        no_wait: bool = False,
         overrides: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(overrides=overrides)
         self._static_demand = bool(static_demand)
         self._short_grid = bool(short_grid)
+        self._prior_only = bool(prior_only)
+        self._uniform_start = bool(uniform_start)
+        self._hold_rate = bool(hold_rate)
+        self._no_wait = bool(no_wait)
         if self._static_demand:
             self.name = "B4_STATIC"
+        elif self._prior_only:
+            self.name = "B4_PRIOR_ONLY"
+        elif self._uniform_start:
+            self.name = "B4_UNIFORM_START"
+        elif self._hold_rate:
+            self.name = "B4_HOLD_RATE"
+        elif self._no_wait:
+            self.name = "B4_NO_WAIT"
         elif not self._short_grid:
             self.name = "B4_2H"
         else:
@@ -1000,20 +1020,25 @@ class BuyerDynamicTaskStrategy(_BuyerStaticGridBase):
 
     def _estimate_demand(self, obs: Observation, cfg: dict[str, Any]) -> dict[str, Any]:
         """Compute time-segmented arrival rates, task value, scenario probs, and notified task set."""
-        if self._static_demand:
-            # Strict B4_STATIC ablation: uniform contract prior ONLY, zero personal/realized/notified demand signals!
-            uniform_rates = cfg.get("static_uniform_prior_rate", {"WEEKLY": 5.0, "FIXED": 2.0})
-            uniform_vals = cfg.get("static_uniform_task_value_fen", {"WEEKLY": 100, "FIXED": 150})
-            rate = float(uniform_rates.get(obs.contract_type, 5.0 if obs.contract_type == "WEEKLY" else 2.0))
+        uniform_rates = cfg.get("static_uniform_prior_rate", {"WEEKLY": 5.0, "FIXED": 2.0})
+        uniform_vals = cfg.get("static_uniform_task_value_fen", {"WEEKLY": 100, "FIXED": 150})
+        if self._static_demand or self._prior_only:
+            # B4_STATIC: uniform contract prior ONLY; B4_PRIOR_ONLY: ONLY swap the 5 rates to personal visible prior!
+            if self._prior_only:
+                rate = max(0.05, float(obs.prior_rate_per_hour))
+                dmode = "PRIOR_ONLY_STATIC"
+            else:
+                rate = float(uniform_rates.get(obs.contract_type, 5.0 if obs.contract_type == "WEEKLY" else 2.0))
+                dmode = "STATIC_UNIFORM_PRIOR"
             val_fen = int(uniform_vals.get(obs.contract_type, 100 if obs.contract_type == "WEEKLY" else 150))
             scenarios = [(50, 0.25), (100, 0.50), (200, 0.25)] if obs.contract_type == "WEEKLY" else [(500, 1.0)]
             return {
-                "mode": "STATIC_UNIFORM_PRIOR",
-                "prior_rate_per_hour": rate,
-                "long_rate_per_hour": rate,
-                "short_rate_per_hour": rate,
-                "near_rate_per_hour": rate,
-                "far_rate_per_hour": rate,
+                "mode": dmode,
+                "prior_rate_per_hour": round(rate, 4),
+                "long_rate_per_hour": round(rate, 4),
+                "short_rate_per_hour": round(rate, 4),
+                "near_rate_per_hour": round(rate, 4),
+                "far_rate_per_hour": round(rate, 4),
                 "est_task_value_fen": val_fen,
                 "scenarios": scenarios,
                 "notified_tasks_used": (),
@@ -1029,16 +1054,29 @@ class BuyerDynamicTaskStrategy(_BuyerStaticGridBase):
         w_short = float(cfg["short_prior_weight_hours"])
         beta_short = float(cfg["short_blend_weight"])
 
-        prior_rate = max(0.05, float(obs.prior_rate_per_hour))
+        if self._uniform_start:
+            prior_rate = max(0.05, float(uniform_rates.get(obs.contract_type, 5.0 if obs.contract_type == "WEEKLY" else 2.0)))
+        else:
+            prior_rate = max(0.05, float(obs.prior_rate_per_hour))
         realized_since_entry = [tr for tr in obs.realized_tasks if int(tr.use_at) >= entry_s]
         n_long = len(realized_since_entry)
         n_missed = sum(1 for tr in realized_since_entry if not tr.completed)
-        long_rate = max(0.05, (prior_rate * w_long + float(n_long)) / max(1e-6, w_long + t_obs_h))
-
         t_short_h = min(float(short_win_s), max(0.0, float(obs.now_s - entry_s))) / 3600.0
         n_short = sum(1 for tr in realized_since_entry if (obs.now_s - short_win_s) <= int(tr.use_at) <= obs.now_s)
-        short_rate = max(0.05, (long_rate * w_short + float(n_short)) / max(1e-6, w_short + t_short_h))
-        near_rate = max(0.05, beta_short * short_rate + (1.0 - beta_short) * long_rate)
+
+        if self._hold_rate:
+            # Freeze long/short/near/far rates at personal visible prior; keep notices, realized value, cost probs!
+            long_rate = prior_rate
+            short_rate = prior_rate
+            near_rate = prior_rate
+            far_rate = prior_rate
+            dmode = "HOLD_RATE_DYNAMIC"
+        else:
+            long_rate = max(0.05, (prior_rate * w_long + float(n_long)) / max(1e-6, w_long + t_obs_h))
+            short_rate = max(0.05, (long_rate * w_short + float(n_short)) / max(1e-6, w_short + t_short_h))
+            near_rate = max(0.05, beta_short * short_rate + (1.0 - beta_short) * long_rate)
+            far_rate = long_rate
+            dmode = "UNIFORM_START_DYNAMIC" if self._uniform_start else "PERSONAL_SHRINKAGE_DYNAMIC"
 
         est_val_fen = _estimate_task_value_fen(obs)
         if obs.contract_type == "WEEKLY":
@@ -1047,12 +1085,12 @@ class BuyerDynamicTaskStrategy(_BuyerStaticGridBase):
             scenarios = [(500, 1.0)]
 
         return {
-            "mode": "PERSONAL_SHRINKAGE_DYNAMIC",
+            "mode": dmode,
             "prior_rate_per_hour": round(prior_rate, 4),
             "long_rate_per_hour": round(long_rate, 4),
             "short_rate_per_hour": round(short_rate, 4),
             "near_rate_per_hour": round(near_rate, 4),
-            "far_rate_per_hour": round(long_rate, 4),
+            "far_rate_per_hour": round(far_rate, 4),
             "est_task_value_fen": int(est_val_fen),
             "scenarios": scenarios,
             "notified_tasks_used": tuple(obs.notified_tasks),
@@ -1072,7 +1110,7 @@ class BuyerDynamicTaskStrategy(_BuyerStaticGridBase):
         wait_step_s = max(60, int(cfg["wait_option_step_seconds"]))
         wait_base_ratio = float(cfg["wait_option_base_ratio"])
         wait_supply_bonus = float(cfg["wait_option_supply_bonus_ratio"])
-        wait_max_ratio = float(cfg["wait_option_max_ratio"])
+        wait_max_ratio = 0.0 if self._no_wait else float(cfg["wait_option_max_ratio"])
         near_horizon_s = int(cfg["near_horizon_seconds"])
 
         t_avail = obs.now_s + tau_deliv
@@ -1707,6 +1745,10 @@ STRATEGY_REGISTRY: dict[str, Any] = {
     "B4": BuyerDynamicTaskStrategy,
     "B4_DYNAMIC": BuyerDynamicTaskStrategy,
     "B4_STATIC": lambda overrides=None: BuyerDynamicTaskStrategy(static_demand=True, short_grid=True, overrides=overrides),
+    "B4_PRIOR_ONLY": lambda overrides=None: BuyerDynamicTaskStrategy(prior_only=True, short_grid=True, overrides=overrides),
+    "B4_UNIFORM_START": lambda overrides=None: BuyerDynamicTaskStrategy(uniform_start=True, short_grid=True, overrides=overrides),
+    "B4_HOLD_RATE": lambda overrides=None: BuyerDynamicTaskStrategy(hold_rate=True, short_grid=True, overrides=overrides),
+    "B4_NO_WAIT": lambda overrides=None: BuyerDynamicTaskStrategy(no_wait=True, short_grid=True, overrides=overrides),
     "B4_2H": lambda overrides=None: BuyerDynamicTaskStrategy(static_demand=False, short_grid=False, overrides=overrides),
     "S0": SellerHoldStrategy,
     "S0_HOLD": SellerHoldStrategy,
@@ -1724,7 +1766,10 @@ STRATEGY_REGISTRY: dict[str, Any] = {
 }
 
 
-BUYER_STRATEGIES: tuple[str, ...] = ("B0", "B1", "B1_4H", "B2", "B3", "B3_L0", "B3_SHORT", "B4", "B4_STATIC", "B4_2H")
+BUYER_STRATEGIES: tuple[str, ...] = (
+    "B0", "B1", "B1_4H", "B2", "B3", "B3_L0", "B3_SHORT",
+    "B4", "B4_STATIC", "B4_PRIOR_ONLY", "B4_UNIFORM_START", "B4_HOLD_RATE", "B4_NO_WAIT", "B4_2H",
+)
 SELLER_STRATEGIES: tuple[str, ...] = ("S0", "S1", "S2", "S2_D60", "S3", "S4", "S4_NOBOOK")
 
 

@@ -34,7 +34,8 @@ from tokenx.c2c.sim.scenario import load_scenarios_config, load_strategy_params
 from tokenx.c2c.sim.strategies import BUYER_STRATEGIES, SELLER_STRATEGIES, build_strategy
 from tokenx.c2c.sim.workload import generate_world_blueprint
 
-CHECKPOINT_VERSION = "v0.4.0-ckpt-1"
+CHECKPOINT_VERSION = "v0.4.1-ckpt-1"
+IDEM_RECEIPT_RETENTION_LIMIT = 256
 VALID_BUYERS = tuple(BUYER_STRATEGIES)
 VALID_SELLERS = tuple(SELLER_STRATEGIES)
 
@@ -102,9 +103,19 @@ class ManagedRun:
     decisions_snapshot: list[dict[str, Any]] = field(default_factory=list)
     tasks_snapshot: list[dict[str, Any]] = field(default_factory=list)
     receipts_snapshot: list[dict[str, Any]] = field(default_factory=list)
+    # Retained committed idempotency receipts persisted atomically inside current generation
+    idem_receipts_snapshot: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.stopped_event.set()
+
+
+@dataclass
+class _InFlightIdem:
+    request_hash: str
+    done_event: threading.Event = field(default_factory=threading.Event)
+    response: dict[str, Any] | None = None
+    error: BaseException | None = None
 
 
 @dataclass
@@ -131,8 +142,13 @@ class SimManager:
         self._experiments: dict[str, ManagedExperiment] = {}
         self._step_hook: Callable[[str, int], None] | None = None
         self._persist_hook: Callable[[str, str, int], None] | None = None
+        self._export_hook: Callable[[str, int], None] | None = None
+        self._idem_hook: Callable[[str, str], None] | None = None
+        self._inflight_idem: dict[str, _InFlightIdem] = {}
+        self._idem_receipts_dir = self.sim_runs_dir / ".idem_receipts"
+        self._idem_receipts_dir.mkdir(parents=True, exist_ok=True)
         self._idem_path = self.sim_runs_dir / "_idempotency.json"
-        self._idem_cache: dict[str, dict[str, Any]] = self._load_idem()
+        self._idem_cache: dict[str, dict[str, Any]] = self._load_and_rebuild_idem()
 
     def set_step_hook(self, hook: Callable[[str, int], None] | None) -> None:
         """Register an optional deterministic test hook invoked on each background worker step."""
@@ -143,6 +159,16 @@ class SimManager:
         """Register an optional deterministic fault-injection hook: hook(stage, run_id, next_generation)."""
         with self._lock:
             self._persist_hook = hook
+
+    def set_export_hook(self, hook: Callable[[str, int], None] | None) -> None:
+        """Register an optional deterministic test hook invoked inside export_run_bundle after atomic capture."""
+        with self._lock:
+            self._export_hook = hook
+
+    def set_idem_hook(self, hook: Callable[[str, str], None] | None) -> None:
+        """Register an optional deterministic barrier/fault hook for idempotency transitions: hook(stage, scope_key)."""
+        with self._lock:
+            self._idem_hook = hook
 
     def close_all(self) -> None:
         """Stop background workers cleanly and close all open SQLite engine handles."""
@@ -157,38 +183,188 @@ class SimManager:
                     mrun.engine.close()
                     mrun.engine = None
 
-    def _load_idem(self) -> dict[str, dict[str, Any]]:
+    def _idem_scope_key(self, op: str, key: str, scope_id: str | None = None) -> str:
+        return f"{op}::{scope_id or '*'}::{key}"
+
+    def _durable_idem_file(self, scope_key: str) -> Path:
+        return self._idem_receipts_dir / f"{_sha256_text(scope_key)}.json"
+
+    def _load_and_rebuild_idem(self) -> dict[str, dict[str, Any]]:
+        """Rebuild idempotency index from durable per-run generation commits + durable create/experiment receipts.
+
+        _idempotency.json is treated strictly as a best-effort secondary cache, NEVER as the sole source of truth!
+        """
+        cache: dict[str, dict[str, Any]] = {}
         if self._idem_path.exists():
             try:
-                return json.loads(self._idem_path.read_text(encoding="utf-8"))
+                raw = _strict_json_loads(self._idem_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    cache.update(raw)
             except Exception:
-                return {}
-        return {}
+                pass
+        # 1. Recover durable standalone receipts (create_run / create_experiment)
+        if self._idem_receipts_dir.exists():
+            for fp in sorted(self._idem_receipts_dir.glob("*.json")):
+                try:
+                    obj = _strict_json_loads(fp.read_text(encoding="utf-8"))
+                    if isinstance(obj, dict) and obj.get("scope_key") and obj.get("request_hash"):
+                        cache[str(obj["scope_key"])] = obj
+                except Exception:
+                    continue
+        # 2. Recover authoritative receipts embedded inside each run's confirmed generation!
+        if self.sim_runs_dir.exists():
+            for run_dir in sorted(self.sim_runs_dir.iterdir()):
+                if not run_dir.is_dir() or run_dir.name.startswith("."):
+                    continue
+                if not (run_dir / "current.json").exists():
+                    continue
+                try:
+                    _, _, _, _, _, _, run_receipts = self._read_active_generation_checkpoint(
+                        run_dir, expected_run_id=run_dir.name
+                    )
+                    for sk, rec in run_receipts.items():
+                        if isinstance(rec, dict) and rec.get("request_hash"):
+                            cache[sk] = rec
+                except Exception:
+                    continue
+        return cache
 
     def _save_idem(self) -> None:
         atomic_write_text(self._idem_path, json.dumps(self._idem_cache, ensure_ascii=False, indent=2))
 
+    def _save_idem_best_effort(self, mrun: ManagedRun | None = None) -> None:
+        try:
+            with self._lock:
+                ihook = self._idem_hook
+                if ihook is not None:
+                    ihook("before_cache_save", mrun.run_id if mrun else "*")
+                self._save_idem()
+        except Exception as exc:
+            if mrun is not None:
+                with mrun.state_lock:
+                    mrun.meta["idem_cache_warning"] = f"{type(exc).__name__}: {exc}"
+
+    def _lookup_committed_idem(
+        self,
+        scope_key: str,
+        req_hash: str,
+        mrun: ManagedRun | None = None,
+    ) -> dict[str, Any] | None:
+        """Check authoritative committed receipts (run generation first, then durable index)."""
+        existing: dict[str, Any] | None = None
+        if mrun is not None:
+            with mrun.state_lock:
+                existing = mrun.idem_receipts_snapshot.get(scope_key)
+        if existing is None:
+            with self._lock:
+                existing = self._idem_cache.get(scope_key)
+        if existing is None:
+            df = self._durable_idem_file(scope_key)
+            if df.exists():
+                try:
+                    obj = _strict_json_loads(df.read_text(encoding="utf-8"))
+                    if isinstance(obj, dict) and obj.get("request_hash"):
+                        existing = obj
+                        with self._lock:
+                            self._idem_cache[scope_key] = obj
+                except Exception:
+                    pass
+        if existing is None:
+            return None
+        if existing.get("request_hash") != req_hash:
+            raise ConflictError("IDEMPOTENCY_CONFLICT", "相同 Idempotency-Key 携带了不同的仿真请求参数")
+        return deepcopy(existing["response"])
+
+    def _acquire_idem_slot(
+        self,
+        scope_key: str,
+        req_hash: str,
+        mrun: ManagedRun | None = None,
+    ) -> tuple[dict[str, Any] | None, _InFlightIdem | None]:
+        """Atomically check committed receipt OR claim/join an in-flight reservation for (scope_key, req_hash)."""
+        while True:
+            hit = self._lookup_committed_idem(scope_key, req_hash, mrun=mrun)
+            if hit is not None:
+                return hit, None
+            with self._lock:
+                # Re-check committed cache under lock
+                existing = self._idem_cache.get(scope_key)
+                if existing is not None:
+                    if existing.get("request_hash") != req_hash:
+                        raise ConflictError("IDEMPOTENCY_CONFLICT", "相同 Idempotency-Key 携带了不同的仿真请求参数")
+                    return deepcopy(existing["response"]), None
+                inflight = self._inflight_idem.get(scope_key)
+                if inflight is None:
+                    slot = _InFlightIdem(request_hash=req_hash)
+                    self._inflight_idem[scope_key] = slot
+                    return None, slot
+                if inflight.request_hash != req_hash:
+                    raise ConflictError("IDEMPOTENCY_CONFLICT", "相同 Idempotency-Key 正在以不同请求参数执行")
+            # Another thread is executing the exact same (scope_key, req_hash): wait cleanly for its outcome!
+            finished = inflight.done_event.wait(timeout=30.0)
+            if not finished:
+                raise ConflictError("IDEMPOTENCY_IN_PROGRESS", "相同 Idempotency-Key 的仿真写操作仍在进行中，请稍后重试")
+            if inflight.response is not None:
+                return deepcopy(inflight.response), None
+            # Previous attempt failed pre-commit -> loop and either observe committed receipt or retry cleanly
+            if inflight.error is not None:
+                hit_after = self._lookup_committed_idem(scope_key, req_hash, mrun=mrun)
+                if hit_after is not None:
+                    return hit_after, None
+                raise inflight.error
+
+    def _finish_idem_slot(
+        self,
+        scope_key: str,
+        slot: _InFlightIdem | None,
+        *,
+        response: dict[str, Any] | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        if slot is None:
+            return
+        with self._lock:
+            slot.response = deepcopy(response) if response is not None else None
+            slot.error = error
+            if self._inflight_idem.get(scope_key) is slot:
+                self._inflight_idem.pop(scope_key, None)
+            slot.done_event.set()
+
+    def _store_durable_standalone_idem(
+        self,
+        scope_key: str,
+        *,
+        op: str,
+        key: str,
+        req_hash: str,
+        response: dict[str, Any],
+    ) -> None:
+        rec = {
+            "scope_key": scope_key,
+            "op": op,
+            "key": key,
+            "request_hash": req_hash,
+            "committed_generation": 1,
+            "response": deepcopy(response),
+        }
+        atomic_write_text(self._durable_idem_file(scope_key), json.dumps(rec, ensure_ascii=False))
+        with self._lock:
+            self._idem_cache[scope_key] = rec
+        self._save_idem_best_effort()
+
     def _check_idem(self, key: str | None, op: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         if not key:
             return None
-        full_key = f"{op}::{key}"
-        req_hash = canonical_sha256(payload)
-        with self._lock:
-            existing = self._idem_cache.get(full_key)
-            if existing is None:
-                return None
-            if existing["request_hash"] != req_hash:
-                raise ConflictError("IDEMPOTENCY_CONFLICT", "相同 Idempotency-Key 携带了不同的仿真请求参数")
-            return deepcopy(existing["response"])
+        scope_key = self._idem_scope_key(op, key, payload.get("run_id"))
+        return self._lookup_committed_idem(scope_key, canonical_sha256(payload))
 
     def _store_idem(self, key: str | None, op: str, payload: dict[str, Any], response: dict[str, Any]) -> None:
         if not key:
             return
-        full_key = f"{op}::{key}"
-        req_hash = canonical_sha256(payload)
-        with self._lock:
-            self._idem_cache[full_key] = {"request_hash": req_hash, "response": deepcopy(response)}
-            self._save_idem()
+        scope_key = self._idem_scope_key(op, key, payload.get("run_id"))
+        self._store_durable_standalone_idem(
+            scope_key, op=op, key=key, req_hash=canonical_sha256(payload), response=response
+        )
 
     def get_options(self) -> dict[str, Any]:
         cfg = load_scenarios_config("LEGACY")
@@ -365,15 +541,23 @@ class SimManager:
         run_dir: Path,
         *,
         expected_run_id: str | None = None,
-    ) -> tuple[Path | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, list[dict[str, Any]]]]:
+    ) -> tuple[
+        Path | None,
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+        dict[str, list[dict[str, Any]]],
+        dict[str, dict[str, Any]],
+    ]:
         """Resolve and strictly verify ALL files of the confirmed generation pointed to by current.json.
 
         Validates run_id, generation number, cross-file consistency, required file presence, SHA-256 digests,
-        and JSONL record counts (never silently returns empty summary or zero events!).
+        idempotency receipts (for v0.4.1+), and JSONL record counts (never silently returns empty summary or zero events!).
         """
         cur_ptr_file = run_dir / "current.json"
         if not cur_ptr_file.exists():
-            return None, None, None, None, None, {}
+            return None, None, None, None, None, {}, {}
         try:
             ptr = _strict_json_loads(cur_ptr_file.read_text(encoding="utf-8"))
         except Exception as exc:
@@ -393,9 +577,20 @@ class SimManager:
             raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", f"当前快照代目录缺失：{ptr.get('dir')}")
 
         files_manifest = ptr.get("files")
-        # Support strict verification for v0.4.0 manifests with full files dict, AND legacy v0.3.2 manifests
+        idem_receipts: dict[str, dict[str, Any]] = {}
+        # Support strict verification for v0.4.1/v0.4.0 manifests with full files dict, AND legacy v0.3.2 manifests
         if isinstance(files_manifest, dict):
-            required_core = ("meta.json", "checkpoint.json", "summary.json", "sim_events.jsonl", "decisions.jsonl", "tasks.jsonl", "receipts.jsonl")
+            is_v041_ckpt = str(ptr.get("checkpoint_version", "")) == CHECKPOINT_VERSION
+            required_core: tuple[str, ...] = (
+                "meta.json",
+                "checkpoint.json",
+                "summary.json",
+                "sim_events.jsonl",
+                "decisions.jsonl",
+                "tasks.jsonl",
+                "receipts.jsonl",
+                *(("idempotency_receipts.json",) if is_v041_ckpt else ()),
+            )
             for req_name in required_core:
                 if req_name not in files_manifest:
                     raise ConflictError("CORRUPT_CHECKPOINT", f"current.json 清单缺少必需文件声明：{req_name}")
@@ -430,6 +625,19 @@ class SimManager:
                 meta = _strict_json_loads(raw_by_name["meta.json"])
                 ckpt = _strict_json_loads(raw_by_name["checkpoint.json"])
                 summary = _strict_json_loads(raw_by_name["summary.json"]) if "summary.json" in raw_by_name else None
+                if "idempotency_receipts.json" in raw_by_name:
+                    raw_idem = _strict_json_loads(raw_by_name["idempotency_receipts.json"])
+                    if not isinstance(raw_idem, dict):
+                        raise ValueError("idempotency_receipts.json 必须为 JSON 对象")
+                    exp_idem_cnt = files_manifest["idempotency_receipts.json"].get("record_count")
+                    if exp_idem_cnt is not None and len(raw_idem) != int(exp_idem_cnt):
+                        raise ConflictError(
+                            "CHECKPOINT_VERIFICATION_FAILED",
+                            f"快照代 {ptr['dir']} idempotency_receipts.json 条数不匹配：expected={exp_idem_cnt}, actual={len(raw_idem)}",
+                        )
+                    idem_receipts = raw_idem
+            except ConflictError:
+                raise
             except Exception as exc:
                 raise ConflictError("CORRUPT_CHECKPOINT", f"快照代 {ptr['dir']} JSON 文件解析失败：{exc}") from exc
         else:
@@ -478,7 +686,7 @@ class SimManager:
             raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "已提交快照代缺少有效 summary.json，禁止静默返回空摘要")
         if ckpt.get("result_digest") and summary.get("result_digest") != ckpt["result_digest"]:
             raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "summary.json 与 checkpoint.json 的 result_digest 不一致")
-        return gen_dir, ptr, ckpt, meta, summary, parsed_logs
+        return gen_dir, ptr, ckpt, meta, summary, parsed_logs, idem_receipts
 
     def _reload_confirmed_generation_into_mrun(self, mrun: ManagedRun) -> None:
         """Discard any uncommitted in-memory state/engine and restore strictly from last confirmed disk generation."""
@@ -502,6 +710,7 @@ class SimManager:
                 mrun.decisions_snapshot = list(reloaded.decisions_snapshot)
                 mrun.tasks_snapshot = list(reloaded.tasks_snapshot)
                 mrun.receipts_snapshot = list(reloaded.receipts_snapshot)
+                mrun.idem_receipts_snapshot = deepcopy(reloaded.idem_receipts_snapshot)
 
     def _persist_run_checkpoint(
         self,
@@ -512,14 +721,18 @@ class SimManager:
         strategy_params: dict[str, Any] | None = None,
         strategy_codes: dict[str, str] | None = None,
         error_message: str = "",
-    ) -> None:
-        """Commit-first generational atomic v0.4.0 checkpoint (called ONLY while holding write_lock).
+        idem_commit: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Commit-first generational atomic v0.4.1 checkpoint (called ONLY while holding write_lock).
 
         Order strictly enforced:
-          1. Prepare & validate full generation in staging directory (ZERO mutation of mrun confirmed views!).
-          2. Atomically publish current.json (THE single commit point!).
-          3. Publish confirmed views to mrun under state_lock.
-          4. Best-effort post-commit compatibility copies (errors NEVER fail or roll back the committed op).
+          1. Prepare & validate full generation + retained idempotency_receipts.json in staging directory
+             (ZERO mutation of mrun confirmed views!).
+          2. Atomically publish current.json (THE single commit point binding state + idempotency receipt!).
+          3. Publish confirmed views + committed idempotency receipt to mrun under state_lock.
+          4. Best-effort post-commit compatibility copies & secondary _idempotency.json cache
+             (failures NEVER fail or roll back the committed op!).
+        Returns the exact captured state response for this committed generation.
         """
         mrun.run_dir.mkdir(parents=True, exist_ok=True)
         eng = mrun.engine
@@ -533,6 +746,7 @@ class SimManager:
 
         with mrun.state_lock:
             base_meta = dict(mrun.meta)
+            prior_idem_receipts = deepcopy(mrun.idem_receipts_snapshot)
 
         new_meta = dict(base_meta)
         new_meta["status"] = status
@@ -547,17 +761,59 @@ class SimManager:
         new_meta["state_digest"] = state_digest
         new_meta["snapshot_generation"] = next_gen
         new_meta.pop("compat_copy_warning", None)
+        new_meta.pop("idem_cache_warning", None)
 
         existing_ckpt: dict[str, Any] = {}
         if (mrun.run_dir / "current.json").exists():
-            _, _, prev_ck, _, _, _ = self._read_active_generation_checkpoint(mrun.run_dir, expected_run_id=mrun.run_id)
+            _, _, prev_ck, _, _, _, disk_receipts = self._read_active_generation_checkpoint(
+                mrun.run_dir, expected_run_id=mrun.run_id
+            )
             if prev_ck:
                 existing_ckpt = prev_ck
+            if disk_receipts:
+                merged_prev = deepcopy(disk_receipts)
+                merged_prev.update(prior_idem_receipts)
+                prior_idem_receipts = merged_prev
 
         frozen_sc = scenarios_cfg or existing_ckpt.get("scenarios_config") or load_scenarios_config()
         frozen_sp = strategy_params or existing_ckpt.get("strategy_params") or load_strategy_params()
         frozen_codes = strategy_codes or existing_ckpt.get("strategy_codes") or {}
         code_fp = existing_ckpt.get("code_fingerprint") or compute_code_fingerprint()
+
+        captured_response = {
+            "meta": dict(new_meta),
+            "status": status,
+            "error_message": error_message,
+            "snapshot_generation": next_gen,
+            "snapshot_is_live_interim": False,
+            "has_v031_checkpoint": True,
+            "live_book": deepcopy(live_book),
+            "summary": deepcopy(summary),
+        }
+
+        new_idem_receipts = deepcopy(prior_idem_receipts)
+        committed_idem_record: dict[str, Any] | None = None
+        if idem_commit is not None:
+            sk = str(idem_commit["scope_key"])
+            committed_idem_record = {
+                "scope_key": sk,
+                "op": str(idem_commit["op"]),
+                "key": str(idem_commit["key"]),
+                "run_id": mrun.run_id,
+                "request_hash": str(idem_commit["request_hash"]),
+                "committed_generation": next_gen,
+                "response": deepcopy(captured_response),
+            }
+            new_idem_receipts[sk] = committed_idem_record
+            # Retain bounded most-recent receipts while preserving insertion/generation order
+            if len(new_idem_receipts) > IDEM_RECEIPT_RETENTION_LIMIT:
+                ordered_keys = sorted(
+                    new_idem_receipts.keys(),
+                    key=lambda k: int(new_idem_receipts[k].get("committed_generation", 0)),
+                )
+                for drop_k in ordered_keys[: len(new_idem_receipts) - IDEM_RECEIPT_RETENTION_LIMIT]:
+                    if drop_k != sk:
+                        new_idem_receipts.pop(drop_k, None)
 
         checkpoint_payload: dict[str, Any] = {
             "checkpoint_version": CHECKPOINT_VERSION,
@@ -596,6 +852,7 @@ class SimManager:
         summary_text = json.dumps(summary, ensure_ascii=False)
         meta_text = json.dumps(new_meta, ensure_ascii=False, indent=2)
         ckpt_text = json.dumps(checkpoint_payload, ensure_ascii=False)
+        idem_text = json.dumps(new_idem_receipts, ensure_ascii=False)
         events_text = _serialize_jsonl(events_copy)
         decisions_text = _serialize_jsonl(decisions_copy)
         tasks_text = _serialize_jsonl(tasks_copy)
@@ -605,6 +862,7 @@ class SimManager:
             ("meta.json", meta_text, None),
             ("checkpoint.json", ckpt_text, None),
             ("summary.json", summary_text, None),
+            ("idempotency_receipts.json", idem_text, len(new_idem_receipts)),
             ("sim_events.jsonl", events_text, len(events_copy)),
             ("decisions.jsonl", decisions_text, len(decisions_copy)),
             ("tasks.jsonl", tasks_text, len(tasks_copy)),
@@ -648,17 +906,19 @@ class SimManager:
             "meta_sha256": files_manifest["meta.json"]["sha256"],
             "summary_sha256": files_manifest["summary.json"]["sha256"],
             "checkpoint_sha256": files_manifest["checkpoint.json"]["sha256"],
+            "idempotency_receipts_sha256": files_manifest["idempotency_receipts.json"]["sha256"],
+            "committed_idem_scope_key": committed_idem_record["scope_key"] if committed_idem_record else None,
             "files": files_manifest,
         }
 
-        # Phase 2: ATOMIC COMMIT POINT (current.json pointer swap!)
+        # Phase 2: ATOMIC COMMIT POINT (current.json pointer swap — binds state + idempotency receipt!)
         with self._lock:
             phook = self._persist_hook
         if phook is not None:
             phook("before_current_commit", mrun.run_id, next_gen)
         atomic_write_text(mrun.run_dir / "current.json", json.dumps(current_manifest, ensure_ascii=False, indent=2))
 
-        # Phase 3: Commit succeeded! Now publish confirmed in-memory snapshot atomically under state_lock!
+        # Phase 3: Commit succeeded! Now publish confirmed in-memory snapshot + receipt atomically under state_lock!
         with mrun.state_lock:
             mrun.generation = next_gen
             mrun.status = status
@@ -671,8 +931,13 @@ class SimManager:
             mrun.decisions_snapshot = decisions_copy
             mrun.tasks_snapshot = tasks_copy
             mrun.receipts_snapshot = receipts_copy
+            mrun.idem_receipts_snapshot = deepcopy(new_idem_receipts)
 
-        # Phase 4: Best-effort post-commit compatibility copies (failures NEVER invalidate committed state!)
+        if committed_idem_record is not None:
+            with self._lock:
+                self._idem_cache[committed_idem_record["scope_key"]] = deepcopy(committed_idem_record)
+
+        # Phase 4: Best-effort post-commit compatibility copies & secondary cache (failures NEVER roll back!)
         try:
             if phook is not None:
                 phook("after_current_commit_compat", mrun.run_id, next_gen)
@@ -681,6 +946,17 @@ class SimManager:
         except Exception as compat_exc:
             with mrun.state_lock:
                 mrun.meta["compat_copy_warning"] = f"{type(compat_exc).__name__}: {compat_exc}"
+
+        if committed_idem_record is not None:
+            self._save_idem_best_effort(mrun)
+            if phook is not None:
+                phook("after_idem_commit", mrun.run_id, next_gen)
+
+        ret = deepcopy(captured_response)
+        with mrun.state_lock:
+            if "compat_copy_warning" in mrun.meta:
+                ret["meta"]["compat_copy_warning"] = mrun.meta["compat_copy_warning"]
+        return ret
 
     def create_run(
         self,
@@ -708,119 +984,141 @@ class SimManager:
             "target_strategy": target_strategy,
             "auto_run": bool(auto_run),
         }
-        replay = self._check_idem(idempotency_key, "create_run", payload)
-        if replay is not None:
-            return replay
+        scope_key = self._idem_scope_key("create_run", idempotency_key) if idempotency_key else None
+        req_hash = canonical_sha256(payload)
+        slot: _InFlightIdem | None = None
+        if scope_key is not None:
+            replay, slot = self._acquire_idem_slot(scope_key, req_hash)
+            if replay is not None:
+                return replay
 
-        self._validate_run_params(
-            market_mode=mmode,
-            preset=preset,
-            shock_name=shock_name,
-            master_seed=master_seed,
-            buyer_strategy=buyer_strategy,
-            seller_strategy=seller_strategy,
-            target_agent_id=target_agent_id,
-            target_strategy=target_strategy,
-        )
-
-        cfg = load_scenarios_config(mmode)
-        params = load_strategy_params(mmode)
-        bp = generate_world_blueprint(
-            preset=preset,
-            shock_name=shock_name,
-            master_seed=master_seed,
-            config=cfg,
-            market_mode=mmode,
-        )
-
-        strategy_codes: dict[str, str] = {}
-        strategies: dict[str, Any] = {}
-        for a in bp.agents:
-            code = buyer_strategy if a.side == "BUYER" else seller_strategy
-            if target_agent_id and a.agent_id == target_agent_id and target_strategy:
-                code = target_strategy
-            strategy_codes[a.agent_id] = code
-            strategies[a.agent_id] = build_strategy(code)
-
-        # Globally collision-free run_id (safe across same-second restarts!)
-        while True:
-            uid = uuid.uuid4().hex[:8]
-            mode_tag = "dyn" if mmode == "DYNAMIC" else "leg"
-            run_id = f"SIM-{int(time.time())}-{uid}-{mode_tag}-{preset}-{shock_name}-s{master_seed}"
-            run_dir = self.sim_runs_dir / run_id
-            if not run_dir.exists():
-                run_dir.mkdir(parents=True, exist_ok=False)
-                break
-
-        eng = SimulationEngine(
-            db_path=run_dir / "sim.db",
-            blueprint=bp,
-            strategies=strategies,
-            strategy_params=params,
-            record_snapshots=True,
-            snapshot_interval_s=1800,
-        )
-        git_info = get_git_status_info()
-        meta = {
-            "synthetic_data": True,
-            "run_id": run_id,
-            "engine_version": ENGINE_VERSION,
-            "market_mode": mmode,
-            "code_version": git_info["git_head"],
-            "git_dirty": git_info["git_dirty"],
-            "code_fingerprint": compute_code_fingerprint(),
-            "scenario_version": bp.scenario_version,
-            "strategy_params_version": params.get("params_version", "strategy-params-v1.0-frozen"),
-            "preset": preset,
-            "shock_name": shock_name,
-            "master_seed": master_seed,
-            "buyer_strategy": buyer_strategy,
-            "seller_strategy": seller_strategy,
-            "target_agent_id": target_agent_id,
-            "target_strategy": target_strategy,
-            "strategy_codes": strategy_codes,
-            "input_digest": bp.input_digest,
-            "start_time_s": bp.start_time_s,
-            "trade_end_s": bp.effective_trade_end_s,
-            "end_time_s": bp.end_time_s,
-            "start_time_display": format_beijing_display(bp.start_time_s),
-            "trade_end_display": format_beijing_display(bp.effective_trade_end_s),
-            "end_time_display": format_beijing_display(bp.end_time_s),
-            "entry_waves_seconds": cfg.get("entry_waves_seconds", []),
-            "shocks": [
-                {
-                    "shock_id": s.shock_id,
-                    "shock_name": s.shock_name,
-                    "trigger_at_s": int(s.trigger_at_s),
-                    "end_at_s": int(s.end_at_s),
-                    "summary": s.summary,
-                }
-                for s in bp.shocks
-            ],
-            "agent_count": len(bp.agents),
-            "task_count": len(bp.tasks),
-            "status": "PAUSED",
-            "finished": False,
-        }
-        mrun = ManagedRun(run_id=run_id, run_dir=run_dir, meta=meta, engine=eng, status="PAUSED")
-        with mrun.write_lock:
-            self._persist_run_checkpoint(
-                mrun,
-                status="PAUSED",
-                scenarios_cfg=cfg,
-                strategy_params=params,
-                strategy_codes=strategy_codes,
+        try:
+            self._validate_run_params(
+                market_mode=mmode,
+                preset=preset,
+                shock_name=shock_name,
+                master_seed=master_seed,
+                buyer_strategy=buyer_strategy,
+                seller_strategy=seller_strategy,
+                target_agent_id=target_agent_id,
+                target_strategy=target_strategy,
             )
 
-        with self._lock:
-            self._runs[run_id] = mrun
+            cfg = load_scenarios_config(mmode)
+            params = load_strategy_params(mmode)
+            bp = generate_world_blueprint(
+                preset=preset,
+                shock_name=shock_name,
+                master_seed=master_seed,
+                config=cfg,
+                market_mode=mmode,
+            )
 
-        if auto_run:
-            self.start_run_background(run_id)
+            strategy_codes: dict[str, str] = {}
+            strategies: dict[str, Any] = {}
+            for a in bp.agents:
+                code = buyer_strategy if a.side == "BUYER" else seller_strategy
+                if target_agent_id and a.agent_id == target_agent_id and target_strategy:
+                    code = target_strategy
+                strategy_codes[a.agent_id] = code
+                strategies[a.agent_id] = build_strategy(code)
 
-        resp = self.get_run_state(run_id)
-        self._store_idem(idempotency_key, "create_run", payload, resp)
-        return resp
+            # Globally collision-free run_id (safe across same-second restarts!)
+            while True:
+                uid = uuid.uuid4().hex[:8]
+                mode_tag = "dyn" if mmode == "DYNAMIC" else "leg"
+                run_id = f"SIM-{int(time.time())}-{uid}-{mode_tag}-{preset}-{shock_name}-s{master_seed}"
+                run_dir = self.sim_runs_dir / run_id
+                if not run_dir.exists():
+                    run_dir.mkdir(parents=True, exist_ok=False)
+                    break
+
+            eng = SimulationEngine(
+                db_path=run_dir / "sim.db",
+                blueprint=bp,
+                strategies=strategies,
+                strategy_params=params,
+                record_snapshots=True,
+                snapshot_interval_s=1800,
+            )
+            git_info = get_git_status_info()
+            meta = {
+                "synthetic_data": True,
+                "run_id": run_id,
+                "engine_version": ENGINE_VERSION,
+                "market_mode": mmode,
+                "code_version": git_info["git_head"],
+                "git_dirty": git_info["git_dirty"],
+                "code_fingerprint": compute_code_fingerprint(),
+                "scenario_version": bp.scenario_version,
+                "strategy_params_version": params.get("params_version", "strategy-params-v1.0-frozen"),
+                "preset": preset,
+                "shock_name": shock_name,
+                "master_seed": master_seed,
+                "buyer_strategy": buyer_strategy,
+                "seller_strategy": seller_strategy,
+                "target_agent_id": target_agent_id,
+                "target_strategy": target_strategy,
+                "strategy_codes": strategy_codes,
+                "input_digest": bp.input_digest,
+                "start_time_s": bp.start_time_s,
+                "trade_end_s": bp.effective_trade_end_s,
+                "end_time_s": bp.end_time_s,
+                "start_time_display": format_beijing_display(bp.start_time_s),
+                "trade_end_display": format_beijing_display(bp.effective_trade_end_s),
+                "end_time_display": format_beijing_display(bp.end_time_s),
+                "entry_waves_seconds": cfg.get("entry_waves_seconds", []),
+                "shocks": [
+                    {
+                        "shock_id": s.shock_id,
+                        "shock_name": s.shock_name,
+                        "trigger_at_s": int(s.trigger_at_s),
+                        "end_at_s": int(s.end_at_s),
+                        "summary": s.summary,
+                    }
+                    for s in bp.shocks
+                ],
+                "agent_count": len(bp.agents),
+                "task_count": len(bp.tasks),
+                "status": "PAUSED",
+                "finished": False,
+            }
+            mrun = ManagedRun(run_id=run_id, run_dir=run_dir, meta=meta, engine=eng, status="PAUSED")
+            idem_commit = (
+                {"scope_key": scope_key, "op": "create_run", "key": idempotency_key, "request_hash": req_hash}
+                if scope_key is not None
+                else None
+            )
+            with mrun.write_lock:
+                resp = self._persist_run_checkpoint(
+                    mrun,
+                    status="PAUSED",
+                    scenarios_cfg=cfg,
+                    strategy_params=params,
+                    strategy_codes=strategy_codes,
+                    idem_commit=idem_commit,
+                )
+
+            with self._lock:
+                self._runs[run_id] = mrun
+
+            if auto_run:
+                self.start_run_background(run_id)
+                resp = self.get_run_state(run_id)
+            if scope_key is not None:
+                # Best-effort standalone copy in .idem_receipts for fast lookup; authoritative receipt is already in g000001!
+                try:
+                    self._store_durable_standalone_idem(
+                        scope_key, op="create_run", key=idempotency_key or "", req_hash=req_hash, response=resp
+                    )
+                except Exception:
+                    pass
+                self._finish_idem_slot(scope_key, slot, response=resp)
+            return resp
+        except BaseException as exc:
+            if scope_key is not None:
+                self._finish_idem_slot(scope_key, slot, error=exc)
+            raise
 
     def _read_jsonl(self, path: Path) -> list[dict[str, Any]]:
         if not path.exists():
@@ -837,15 +1135,15 @@ class SimManager:
         run_dir = self.sim_runs_dir / run_id
         cur_ptr_file = run_dir / "current.json"
         if cur_ptr_file.exists():
-            # Verified generational load: meta, summary, live_book, and ALL JSONL logs strictly from ONE confirmed generation!
-            gen_dir, ptr, ckpt, meta, cached, parsed_logs = self._read_active_generation_checkpoint(
+            # Verified generational load: meta, summary, live_book, receipts, and ALL JSONL logs strictly from ONE confirmed generation!
+            gen_dir, ptr, ckpt, meta, cached, parsed_logs, idem_receipts = self._read_active_generation_checkpoint(
                 run_dir, expected_run_id=run_id
             )
             assert gen_dir is not None and ptr is not None and ckpt is not None and meta is not None
             raw_status = ckpt.get("status") or meta.get("status") or ("COMPLETED" if meta.get("finished") else "PAUSED")
             if raw_status == "RUNNING":
                 raw_status = "COMPLETED" if meta.get("finished") else "PAUSED"
-            # Older checkpoint versions (e.g. v0.3.2) stay readable in LEGACY_READONLY
+            # Older checkpoint versions (e.g. v0.3.2 / v0.4.0) stay readable in LEGACY_READONLY
             is_current_ckpt_ver = (ckpt.get("checkpoint_version") == CHECKPOINT_VERSION) and (ckpt.get("engine_version") == ENGINE_VERSION)
             if not is_current_ckpt_ver and raw_status != "COMPLETED":
                 raw_status = "LEGACY_READONLY"
@@ -865,6 +1163,7 @@ class SimManager:
                 decisions_snapshot=parsed_logs.get("decisions.jsonl", []),
                 tasks_snapshot=parsed_logs.get("tasks.jsonl", []),
                 receipts_snapshot=parsed_logs.get("receipts.jsonl", []),
+                idem_receipts_snapshot=deepcopy(idem_receipts),
             )
 
         # Legacy read-only path (v0.3 / v0.3.1 runs without generational current.json)
@@ -950,7 +1249,7 @@ class SimManager:
                 "该历史仿真缺少 v0.4.0 可验证分代检查点（current.json），仅支持只读查看，禁止静默续算",
             )
 
-        _, ptr, ckpt, _, _, _ = self._read_active_generation_checkpoint(mrun.run_dir, expected_run_id=mrun.run_id)
+        _, ptr, ckpt, _, _, _, _ = self._read_active_generation_checkpoint(mrun.run_dir, expected_run_id=mrun.run_id)
         assert ptr is not None and ckpt is not None
 
         if ckpt.get("checkpoint_version") != CHECKPOINT_VERSION:
@@ -1085,7 +1384,7 @@ class SimManager:
             mf = p / "meta.json"
             if cur_f.exists():
                 try:
-                    _, _, _, m, _, _ = self._read_active_generation_checkpoint(p, expected_run_id=p.name)
+                    _, _, _, m, _, _, _ = self._read_active_generation_checkpoint(p, expected_run_id=p.name)
                     if m is not None:
                         if m.get("status") == "RUNNING":
                             m["status"] = "COMPLETED" if m.get("finished") else "PAUSED"
@@ -1115,6 +1414,7 @@ class SimManager:
                 "meta": dict(mrun.meta),
                 "status": mrun.status,
                 "error_message": mrun.error_message,
+                "snapshot_generation": int(mrun.generation),
                 "snapshot_is_live_interim": bool(mrun.snapshot_is_live_interim),
                 "has_v031_checkpoint": bool(mrun.has_v031_checkpoint),
                 "live_book": deepcopy(mrun.live_book),
@@ -1123,38 +1423,58 @@ class SimManager:
 
     def step_run(self, run_id: str, steps: int = 1, *, idempotency_key: str | None = None) -> dict[str, Any]:
         payload = {"run_id": run_id, "steps": int(steps)}
-        replay = self._check_idem(idempotency_key, "step_run", payload)
-        if replay is not None:
-            return replay
         mrun = self._get_or_load_run(run_id)
         steps = max(1, min(200, int(steps)))
-        with mrun.state_lock:
-            if mrun.status == "RUNNING":
-                raise ConflictError("RUN_IN_PROGRESS", "仿真正在后台运行，请先暂停后再单步执行")
-            if mrun.status == "LEGACY_READONLY":
-                raise ConflictError("LEGACY_READONLY_RUN", "旧版仿真仅支持只读查看")
+        scope_key = self._idem_scope_key("step_run", idempotency_key, run_id) if idempotency_key else None
+        req_hash = canonical_sha256(payload)
+        slot: _InFlightIdem | None = None
+        if scope_key is not None:
+            replay, slot = self._acquire_idem_slot(scope_key, req_hash, mrun=mrun)
+            if replay is not None:
+                return replay
 
-        if not mrun.write_lock.acquire(blocking=False):
-            raise ConflictError("RUN_IN_PROGRESS", "仿真当前有并发写操作正在执行，请稍后再试")
         try:
-            eng = self._ensure_engine_for_resume(mrun)
-            for _ in range(steps):
-                last_res = eng.step_next_event()
-                if last_res.get("finished"):
-                    break
-            new_status = "COMPLETED" if eng._finished else "PAUSED"
-            self._persist_run_checkpoint(mrun, status=new_status)
-            if eng._finished:
-                eng.close()
-                mrun.engine = None
-        except Exception:
-            self._reload_confirmed_generation_into_mrun(mrun)
+            with mrun.state_lock:
+                if mrun.status == "RUNNING":
+                    raise ConflictError("RUN_IN_PROGRESS", "仿真正在后台运行，请先暂停后再单步执行")
+                if mrun.status == "LEGACY_READONLY":
+                    raise ConflictError("LEGACY_READONLY_RUN", "旧版仿真仅支持只读查看")
+
+            if not mrun.write_lock.acquire(blocking=False):
+                raise ConflictError("RUN_IN_PROGRESS", "仿真当前有并发写操作正在执行，请稍后再试")
+            try:
+                if scope_key is not None:
+                    replay_locked = self._lookup_committed_idem(scope_key, req_hash, mrun=mrun)
+                    if replay_locked is not None:
+                        self._finish_idem_slot(scope_key, slot, response=replay_locked)
+                        return replay_locked
+                eng = self._ensure_engine_for_resume(mrun)
+                for _ in range(steps):
+                    last_res = eng.step_next_event()
+                    if last_res.get("finished"):
+                        break
+                new_status = "COMPLETED" if eng._finished else "PAUSED"
+                idem_commit = (
+                    {"scope_key": scope_key, "op": "step_run", "key": idempotency_key, "request_hash": req_hash}
+                    if scope_key is not None
+                    else None
+                )
+                resp = self._persist_run_checkpoint(mrun, status=new_status, idem_commit=idem_commit)
+                if eng._finished:
+                    eng.close()
+                    mrun.engine = None
+            except Exception:
+                self._reload_confirmed_generation_into_mrun(mrun)
+                raise
+            finally:
+                mrun.write_lock.release()
+            if scope_key is not None:
+                self._finish_idem_slot(scope_key, slot, response=resp)
+            return resp
+        except BaseException as exc:
+            if scope_key is not None:
+                self._finish_idem_slot(scope_key, slot, error=exc)
             raise
-        finally:
-            mrun.write_lock.release()
-        resp = self.get_run_state(run_id)
-        self._store_idem(idempotency_key, "step_run", payload, resp)
-        return resp
 
     def advance_run(
         self,
@@ -1165,42 +1485,62 @@ class SimManager:
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         payload = {"run_id": run_id, "delta_minutes": delta_minutes, "target_s": target_s}
-        replay = self._check_idem(idempotency_key, "advance_run", payload)
-        if replay is not None:
-            return replay
         mrun = self._get_or_load_run(run_id)
-        with mrun.state_lock:
-            if mrun.status == "RUNNING":
-                raise ConflictError("RUN_IN_PROGRESS", "仿真正在后台运行，请先暂停后再快进")
-            if mrun.status == "LEGACY_READONLY":
-                raise ConflictError("LEGACY_READONLY_RUN", "旧版仿真仅支持只读查看")
+        scope_key = self._idem_scope_key("advance_run", idempotency_key, run_id) if idempotency_key else None
+        req_hash = canonical_sha256(payload)
+        slot: _InFlightIdem | None = None
+        if scope_key is not None:
+            replay, slot = self._acquire_idem_slot(scope_key, req_hash, mrun=mrun)
+            if replay is not None:
+                return replay
 
-        if not mrun.write_lock.acquire(blocking=False):
-            raise ConflictError("RUN_IN_PROGRESS", "仿真当前有并发写操作正在执行，请稍后再试")
         try:
-            eng = self._ensure_engine_for_resume(mrun)
-            if target_s is None:
-                dm = int(delta_minutes or 30)
-                if dm <= 0:
-                    raise ValidationError("INVALID_DELTA", "快进分钟数必须为正整数")
-                target_s = eng._current_s + dm * 60
-            eng.advance_to(int(target_s))
-            if eng._next_event_timestamp(None)[0] is None:
-                eng._ensure_exchange_clock(eng._current_s)
-                eng._finished = True
-            new_status = "COMPLETED" if eng._finished else "PAUSED"
-            self._persist_run_checkpoint(mrun, status=new_status)
-            if eng._finished:
-                eng.close()
-                mrun.engine = None
-        except Exception:
-            self._reload_confirmed_generation_into_mrun(mrun)
+            with mrun.state_lock:
+                if mrun.status == "RUNNING":
+                    raise ConflictError("RUN_IN_PROGRESS", "仿真正在后台运行，请先暂停后再快进")
+                if mrun.status == "LEGACY_READONLY":
+                    raise ConflictError("LEGACY_READONLY_RUN", "旧版仿真仅支持只读查看")
+
+            if not mrun.write_lock.acquire(blocking=False):
+                raise ConflictError("RUN_IN_PROGRESS", "仿真当前有并发写操作正在执行，请稍后再试")
+            try:
+                if scope_key is not None:
+                    replay_locked = self._lookup_committed_idem(scope_key, req_hash, mrun=mrun)
+                    if replay_locked is not None:
+                        self._finish_idem_slot(scope_key, slot, response=replay_locked)
+                        return replay_locked
+                eng = self._ensure_engine_for_resume(mrun)
+                if target_s is None:
+                    dm = int(delta_minutes or 30)
+                    if dm <= 0:
+                        raise ValidationError("INVALID_DELTA", "快进分钟数必须为正整数")
+                    target_s = eng._current_s + dm * 60
+                eng.advance_to(int(target_s))
+                if eng._next_event_timestamp(None)[0] is None:
+                    eng._ensure_exchange_clock(eng._current_s)
+                    eng._finished = True
+                new_status = "COMPLETED" if eng._finished else "PAUSED"
+                idem_commit = (
+                    {"scope_key": scope_key, "op": "advance_run", "key": idempotency_key, "request_hash": req_hash}
+                    if scope_key is not None
+                    else None
+                )
+                resp = self._persist_run_checkpoint(mrun, status=new_status, idem_commit=idem_commit)
+                if eng._finished:
+                    eng.close()
+                    mrun.engine = None
+            except Exception:
+                self._reload_confirmed_generation_into_mrun(mrun)
+                raise
+            finally:
+                mrun.write_lock.release()
+            if scope_key is not None:
+                self._finish_idem_slot(scope_key, slot, response=resp)
+            return resp
+        except BaseException as exc:
+            if scope_key is not None:
+                self._finish_idem_slot(scope_key, slot, error=exc)
             raise
-        finally:
-            mrun.write_lock.release()
-        resp = self.get_run_state(run_id)
-        self._store_idem(idempotency_key, "advance_run", payload, resp)
-        return resp
 
     def start_run_background(self, run_id: str) -> dict[str, Any]:
         mrun = self._get_or_load_run(run_id)
@@ -1339,19 +1679,29 @@ class SimManager:
         }
 
     def get_agent_detail(self, run_id: str, agent_id: str) -> dict[str, Any]:
-        state = self.get_run_state(run_id)
-        summary = state["summary"] or {}
+        mrun = self._get_or_load_run(run_id)
+        with mrun.state_lock:
+            gen = int(mrun.generation)
+            meta = dict(mrun.meta)
+            summary = deepcopy(mrun.summary) or {}
+            decisions_all = list(mrun.decisions_snapshot)
+            tasks_all = list(mrun.tasks_snapshot)
         agent_row = next((a for a in summary.get("agents", []) if a["agent_id"] == agent_id), None)
         if agent_row is None:
             raise NotFoundError("AGENT_NOT_FOUND", f"仿真运行 {run_id} 中未找到主体 {agent_id}")
 
-        decisions = self.get_run_events(run_id, stream="decisions", agent_id=agent_id, offset=0, limit=200)["items"]
-        tasks = self.get_run_events(run_id, stream="tasks", agent_id=agent_id, offset=0, limit=200)["items"]
-        trades = self.get_run_events(run_id, stream="trades", agent_id=agent_id, offset=0, limit=200)["items"]
+        decisions = [r for r in decisions_all if r.get("agent_id") == agent_id][:200]
+        tasks = [r for r in tasks_all if r.get("agent_id") == agent_id][:200]
+        trades = [
+            r
+            for r in summary.get("trades", [])
+            if r.get("buyer_user_id") == agent_id or r.get("seller_user_id") == agent_id
+        ][:200]
         return {
             "run_id": run_id,
-            "input_digest": state["meta"].get("input_digest"),
-            "meta": state["meta"],
+            "snapshot_generation": gen,
+            "input_digest": meta.get("input_digest"),
+            "meta": meta,
             "agent": agent_row,
             "decisions": decisions,
             "tasks": tasks,
@@ -1368,7 +1718,7 @@ class SimManager:
 
         ckpt: dict[str, Any] | None = None
         if (mrun.run_dir / "current.json").exists():
-            _, _, ckpt, _, _, _ = self._read_active_generation_checkpoint(mrun.run_dir, expected_run_id=mrun.run_id)
+            _, _, ckpt, _, _, _, _ = self._read_active_generation_checkpoint(mrun.run_dir, expected_run_id=mrun.run_id)
         elif (mrun.run_dir / "checkpoint.json").exists():
             ckpt = json.loads((mrun.run_dir / "checkpoint.json").read_text(encoding="utf-8"))
         if ckpt:
@@ -1460,25 +1810,113 @@ class SimManager:
             "comparisons": rows,
         }
 
-    def export_run_bundle(self, run_id: str) -> dict[str, Any]:
-        state = self.get_run_state(run_id)
-        decisions = self.get_run_events(run_id, stream="decisions", offset=0, limit=200)["items"]
-        tasks = self.get_run_events(run_id, stream="tasks", offset=0, limit=200)["items"]
-        events = self.get_run_events(run_id, stream="events", offset=0, limit=200)["items"]
+    def export_run_bundle(self, run_id: str, *, preview_limit: int = 200) -> dict[str, Any]:
+        """Atomically capture ONE immutable confirmed/live snapshot of meta, book, summary, and ALL event lists."""
+        mrun = self._get_or_load_run(run_id)
+        lim = max(1, min(10000, int(preview_limit)))
+        with mrun.state_lock:
+            gen = int(mrun.generation)
+            status = str(mrun.status)
+            is_interim = bool(mrun.snapshot_is_live_interim)
+            meta = dict(mrun.meta)
+            live_book = deepcopy(mrun.live_book)
+            summary = deepcopy(mrun.summary)
+            decisions_all = deepcopy(mrun.decisions_snapshot)
+            tasks_all = deepcopy(mrun.tasks_snapshot)
+            events_all = deepcopy(mrun.events_snapshot)
+            receipts_all = deepcopy(mrun.receipts_snapshot)
+
+        with self._lock:
+            ehook = self._export_hook
+        if ehook is not None:
+            # Invoked AFTER atomic snapshot capture so concurrent advances cannot tear this bundle!
+            ehook(run_id, gen)
+
+        dec_prev = decisions_all[:lim]
+        tsk_prev = tasks_all[:lim]
+        evt_prev = events_all[:lim]
+        rcp_prev = receipts_all[:lim]
         return {
             "synthetic_data": True,
-            "engine_version": state["meta"].get("engine_version", "0.3.0"),
-            "meta": state["meta"],
-            "live_book": state["live_book"],
-            "summary": state["summary"],
-            "decisions_preview": decisions,
-            "tasks_preview": tasks,
-            "events_preview": events,
+            "engine_version": meta.get("engine_version", ENGINE_VERSION),
+            "snapshot_generation": gen,
+            "status": status,
+            "snapshot_is_live_interim": is_interim,
+            "persisted_state_confirmed": not is_interim,
+            "preview_limit": lim,
+            "preview_truncation": {
+                "decisions_total": len(decisions_all),
+                "decisions_returned": len(dec_prev),
+                "decisions_truncated": len(decisions_all) > len(dec_prev),
+                "tasks_total": len(tasks_all),
+                "tasks_returned": len(tsk_prev),
+                "tasks_truncated": len(tasks_all) > len(tsk_prev),
+                "events_total": len(events_all),
+                "events_returned": len(evt_prev),
+                "events_truncated": len(events_all) > len(evt_prev),
+                "receipts_total": len(receipts_all),
+                "receipts_returned": len(rcp_prev),
+                "receipts_truncated": len(receipts_all) > len(rcp_prev),
+            },
+            "meta": meta,
+            "live_book": live_book,
+            "summary": summary,
+            "decisions_preview": dec_prev,
+            "tasks_preview": tsk_prev,
+            "events_preview": evt_prev,
+            "receipts_preview": rcp_prev,
         }
 
     # ------------------------------------------------------------------
     # Paired Experiments (Backtests)
     # ------------------------------------------------------------------
+    def _discover_disk_batches(self) -> dict[str, tuple[Path, dict[str, Any]]]:
+        """Discover both top-level batch dirs and nested suite batch dirs (read-only, strictly inside backtests_dir)."""
+        found: dict[str, tuple[Path, dict[str, Any]]] = {}
+        if not self.backtests_dir.exists():
+            return found
+        for p in sorted(self.backtests_dir.iterdir(), reverse=True):
+            if not p.is_dir() or p.name.startswith("."):
+                continue
+            mf = p / "manifest.json"
+            if mf.exists():
+                try:
+                    m = json.loads(mf.read_text(encoding="utf-8"))
+                    bid = str(m.get("batch_id") or p.name)
+                    found[p.name] = (p, m)
+                    if bid != p.name and bid not in found:
+                        found[bid] = (p, m)
+                except Exception:
+                    continue
+                continue
+            # Also scan 1-level nested suite directories (e.g. v040-...-suite/dynamic_val_3001_3120 or v041-.../group_c_oos)
+            suite_meta: dict[str, Any] = {}
+            smf = p / "suite_manifest.json"
+            if smf.exists():
+                try:
+                    suite_meta = json.loads(smf.read_text(encoding="utf-8"))
+                except Exception:
+                    suite_meta = {}
+            suite_batches_meta = suite_meta.get("batches") if isinstance(suite_meta.get("batches"), dict) else {}
+            for sub in sorted(p.iterdir()):
+                if not sub.is_dir() or sub.name.startswith("."):
+                    continue
+                sub_mf = sub / "manifest.json"
+                if not sub_mf.exists():
+                    continue
+                try:
+                    m = json.loads(sub_mf.read_text(encoding="utf-8"))
+                    b_info = suite_batches_meta.get(sub.name) if isinstance(suite_batches_meta, dict) else None
+                    if isinstance(b_info, dict) and b_info.get("group"):
+                        m = {**m, "suite_group": b_info["group"], "suite_root": p.name}
+                    else:
+                        m = {**m, "suite_root": p.name}
+                    bid = str(m.get("batch_id") or f"{p.name}-{sub.name}")
+                    found[bid] = (sub, m)
+                except Exception:
+                    continue
+        return found
+
     def list_experiments(self) -> list[dict[str, Any]]:
         items: dict[str, dict[str, Any]] = {}
         with self._lock:
@@ -1489,16 +1927,15 @@ class SimManager:
                     "error_message": mex.error_message,
                     **mex.meta,
                 }
-        for p in sorted(self.backtests_dir.iterdir(), reverse=True):
-            if not p.is_dir() or p.name.startswith("."):
+        seen_paths: set[Path] = set()
+        for bid, (bpath, m) in self._discover_disk_batches().items():
+            rp = bpath.resolve()
+            if rp in seen_paths:
                 continue
-            mf = p / "manifest.json"
-            if mf.exists() and p.name not in items:
-                try:
-                    m = json.loads(mf.read_text(encoding="utf-8"))
-                    items[p.name] = {"status": "COMPLETED", "error_message": "", **m}
-                except Exception:
-                    continue
+            seen_paths.add(rp)
+            key = str(m.get("batch_id") or bid)
+            if key not in items:
+                items[key] = {"status": "COMPLETED", "error_message": "", **m, "batch_id": key}
         return sorted(items.values(), key=lambda x: x.get("batch_id", ""), reverse=True)
 
     def get_experiment(self, batch_id: str) -> dict[str, Any]:
@@ -1506,7 +1943,11 @@ class SimManager:
         with self._lock:
             mex = self._experiments.get(batch_id)
         if mex is None and not batch_dir.exists():
-            raise NotFoundError("EXPERIMENT_NOT_FOUND", f"未找到配对回测批次: {batch_id}")
+            discovered = self._discover_disk_batches()
+            if batch_id in discovered:
+                batch_dir = discovered[batch_id][0]
+            else:
+                raise NotFoundError("EXPERIMENT_NOT_FOUND", f"未找到配对回测批次: {batch_id}")
 
         status = mex.status if mex else "COMPLETED"
         err = mex.error_message if mex else ""
@@ -1563,66 +2004,81 @@ class SimManager:
             "experiments": experiments,
             "batch_id": batch_id,
         }
-        replay = self._check_idem(idempotency_key, "create_experiment", payload)
-        if replay is not None:
-            return replay
+        scope_key = self._idem_scope_key("create_experiment", idempotency_key) if idempotency_key else None
+        req_hash = canonical_sha256(payload)
+        slot: _InFlightIdem | None = None
+        if scope_key is not None:
+            replay, slot = self._acquire_idem_slot(scope_key, req_hash)
+            if replay is not None:
+                return replay
 
-        cfg = load_scenarios_config(eff_mmode)
-        if preset not in cfg["presets"]:
-            raise ValidationError("INVALID_PRESET", f"未知市场规模: {preset}")
-        if shocks:
-            for sh in shocks:
-                if sh not in cfg["shocks"]:
-                    raise ValidationError("INVALID_SHOCK", f"未知冲击: {sh}")
+        try:
+            cfg = load_scenarios_config(eff_mmode)
+            if preset not in cfg["presets"]:
+                raise ValidationError("INVALID_PRESET", f"未知市场规模: {preset}")
+            if shocks:
+                for sh in shocks:
+                    if sh not in cfg["shocks"]:
+                        raise ValidationError("INVALID_SHOCK", f"未知冲击: {sh}")
 
-        bid = batch_id or f"BT-{int(time.time())}-{uuid.uuid4().hex[:6]}-{mode}-{preset}"
-        batch_dir = self.backtests_dir / bid
-        mex = ManagedExperiment(
-            batch_id=bid,
-            batch_dir=batch_dir,
-            status="RUNNING",
-            meta={
-                "batch_id": bid,
-                "engine_version": ENGINE_VERSION,
-                "market_mode": eff_mmode,
-                "mode": mode,
-                "preset": preset,
-                "shocks": shocks or [],
-                "seeds": seeds or [],
-            },
-        )
-        with self._lock:
-            self._experiments[bid] = mex
-
-        def _worker() -> None:
-            try:
-                run_backtest_batch(
-                    batch_id=bid,
-                    mode=mode,
-                    market_mode=eff_mmode,
-                    out_dir=batch_dir,
-                    preset=preset,
-                    shocks=shocks,
-                    seeds=seeds,
-                    experiments=experiments,
-                    include_ablations=(mode in ("full", "dynamic_quick", "dynamic_full", "dynamic_val")),
-                    max_workers=1,
-                    resume=False,
+            bid = batch_id or f"BT-{int(time.time())}-{uuid.uuid4().hex[:6]}-{mode}-{preset}"
+            batch_dir = self.backtests_dir / bid
+            mex = ManagedExperiment(
+                batch_id=bid,
+                batch_dir=batch_dir,
+                status="RUNNING",
+                meta={
+                    "batch_id": bid,
+                    "engine_version": ENGINE_VERSION,
+                    "market_mode": eff_mmode,
+                    "mode": mode,
+                    "preset": preset,
+                    "shocks": shocks or [],
+                    "seeds": seeds or [],
+                },
+            )
+            resp = {"batch_id": bid, "status": "RUNNING", "mode": mode, "market_mode": eff_mmode, "preset": preset, "engine_version": ENGINE_VERSION}
+            if scope_key is not None:
+                self._store_durable_standalone_idem(
+                    scope_key, op="create_experiment", key=idempotency_key or "", req_hash=req_hash, response=resp
                 )
-                with self._lock:
-                    mex.status = "COMPLETED"
-            except Exception as exc:
-                with self._lock:
-                    mex.status = "FAILED"
-                    mex.error_message = f"{type(exc).__name__}: {exc}"
 
-        th = threading.Thread(target=_worker, name=f"bt-{bid[:16]}", daemon=True)
-        mex.worker_thread = th
-        th.start()
+            with self._lock:
+                self._experiments[bid] = mex
 
-        resp = {"batch_id": bid, "status": "RUNNING", "mode": mode, "market_mode": eff_mmode, "preset": preset, "engine_version": ENGINE_VERSION}
-        self._store_idem(idempotency_key, "create_experiment", payload, resp)
-        return resp
+            def _worker() -> None:
+                try:
+                    run_backtest_batch(
+                        batch_id=bid,
+                        mode=mode,
+                        market_mode=eff_mmode,
+                        out_dir=batch_dir,
+                        preset=preset,
+                        shocks=shocks,
+                        seeds=seeds,
+                        experiments=experiments,
+                        include_ablations=(mode in ("full", "dynamic_quick", "dynamic_full", "dynamic_val")),
+                        max_workers=1,
+                        resume=False,
+                    )
+                    with self._lock:
+                        mex.status = "COMPLETED"
+                except Exception as exc:
+                    with self._lock:
+                        mex.status = "FAILED"
+                        mex.error_message = f"{type(exc).__name__}: {exc}"
+
+            th = threading.Thread(target=_worker, name=f"bt-{bid[:16]}", daemon=True)
+            mex.worker_thread = th
+            th.start()
+
+            if scope_key is not None:
+                self._finish_idem_slot(scope_key, slot, response=resp)
+            return resp
+        except BaseException as exc:
+            if scope_key is not None:
+                self._finish_idem_slot(scope_key, slot, error=exc)
+            raise
 
 
 def build_sim_routes(

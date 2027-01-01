@@ -245,29 +245,119 @@ class TestV04Phase1VerifierNegative(unittest.TestCase):
         self.assertIn("missing required BASE market-wide", r2.stderr)
 
     def test_8_b1_4h_doc_tamper_mean_wtl_and_10k_ci_fail(self) -> None:
-        """If local v0.3.2 verified 30-run batches + B1_4H exist, test tampering 4h mean 309.20->999.20, W/T/L, and 10k CI."""
-        bt_root = REPO_ROOT / "data" / "c2c" / "backtests"
-        q32 = bt_root / "v032-20261231T130607Z-40-quick"
-        p32 = bt_root / "v032-20261231T130607Z-40-primary"
-        f32 = bt_root / "v032-20261231T130607Z-40-full"
-        r32 = bt_root / "v032-20261231T130607Z-40-robustness-b1-4h"
-        if not (q32.exists() and p32.exists() and f32.exists() and r32.exists()):
-            self.skipTest("v0.3.2 read-only artifacts not present locally")
+        """Test tampering 4h mean, W/T/L, 10k CI, and batch name (incl. footnote paste attack) on isolated fixture + optional historical dir."""
+        # 1) Always-on isolated 30-seed B1_4H fixture using demo preset (ZERO skipTest on clean machines!)
+        b1_4h_iso = self.root / "iso_b1_4h_30"
+        b1_4h_iso.mkdir(parents=True, exist_ok=True)
+        # Create a 30-row deterministic B1_4H CSV + summary fixture paired with self.b_full? Even better: run a real 30-run demo B1_4H + ref batch!
+        ref_30 = self.root / "iso_ref_30"
+        b14_30 = self.root / "iso_b14_30"
+        run_backtest_batch(
+            batch_id="iso_ref_30",
+            mode="primary",
+            out_dir=ref_30,
+            preset="demo",
+            shocks=["BASE"],
+            seeds=list(range(1001, 1031)),
+            experiments=["primary"],
+            max_workers=2,
+            bootstrap_resamples=200,
+        )
+        run_backtest_batch(
+            batch_id="iso_b14_30",
+            mode="legacy_b1_4h",
+            out_dir=b14_30,
+            preset="demo",
+            shocks=["BASE"],
+            seeds=list(range(1001, 1031)),
+            experiments=["b1_4h_only"],
+            max_workers=2,
+            bootstrap_resamples=200,
+        )
+        # Compute exact real B2 - B1_4H stats from isolated fixture
+        with (ref_30 / "runs.csv").open(encoding="utf-8") as fh:
+            r_ref = {r["run_key"]: r for r in csv.DictReader(fh)}
+        with (ref_30 / "agents.csv").open(encoding="utf-8") as fh:
+            ref_agents_all = list(csv.DictReader(fh))
+        ag_ref = {(a["run_key"], a["agent_id"]): int(a["net_utility_fen"]) for a in ref_agents_all}
+        with (b14_30 / "runs.csv").open(encoding="utf-8") as fh:
+            r_b14 = {r["run_key"]: r for r in csv.DictReader(fh)}
+        with (b14_30 / "agents.csv").open(encoding="utf-8") as fh:
+            ag_b14 = {(a["run_key"], a["agent_id"]): int(a["net_utility_fen"]) for a in csv.DictReader(fh)}
+        diffs_iso = []
+        for sd in range(1001, 1031):
+            tb = r_b14[f"BASE__s{sd}__SB_B1_4H"]["target_buyer_id"]
+            diffs_iso.append(ag_ref[(f"BASE__s{sd}__REF_B2_S2", tb)] - ag_b14[(f"BASE__s{sd}__SB_B1_4H", tb)])
+        import random as _rnd
+        _rng = _rnd.Random(20261231)
+        _bm = sorted(sum(diffs_iso[_rng.randrange(30)] for _ in range(30)) / 30.0 for _ in range(10000))
+        mean_iso = round(sum(diffs_iso) / 30.0, 2)
+        w_iso = sum(1 for x in diffs_iso if x > 0)
+        t_iso = sum(1 for x in diffs_iso if x == 0)
+        l_iso = sum(1 for x in diffs_iso if x < 0)
+        ci_iso = f"[{_bm[249]:+.2f}, {_bm[9749]:+.2f}]"
+        mean_str = f"{mean_iso:+.2f}"
+        wtl_str = f"{w_iso} / {t_iso} / {l_iso}"
 
-        base_doc_text = (REPO_ROOT / "docs" / "BACKTEST_ZH.md").read_text(encoding="utf-8")
+        doc_base = self.valid_doc.read_text(encoding="utf-8") + (
+            "\n\n### 3.4 4h 稳健性对照表\n\n"
+            "| 对比项 (1001..1030, n=30) | 批次名 | 均值差 (分) | 胜/平/负 | 10,000 次 95% CI |\n"
+            "|---|---|---:|---:|---|\n"
+            f"| `B2 − B1_4H` | `iso_b14_30` | `{mean_str}` | `{wtl_str}` | `{ci_iso}` |\n"
+        )
+        # Tamper EACH column inside the table AND paste the real value into an unrelated footnote!
         for tag, old_s, new_s, expected_err in (
-            ("mean_999", "+309.20", "+999.20", "B1_4H mean"),
-            ("wtl", "18 / 7 / 5", "29 / 1 / 0", "B1_4H W/T/L"),
-            ("ci10k", "[+140.53, +474.00]", "[+500.00, +900.00]", "B1_4H 10k CI"),
+            ("mean", mean_str, "+9999.99", "B1_4H mean"),
+            ("wtl", wtl_str, "29 / 1 / 0", "B1_4H W/T/L"),
+            ("ci10k", ci_iso, "[+8888.00, +9999.00]", "B1_4H 10k CI"),
+            ("batch", "iso_b14_30", "wrong_batch_999", "B1_4H batch_id"),
         ):
-            tmp_doc = self.root / f"bad_4h_{tag}.md"
-            tmp_doc.write_text(base_doc_text.replace(old_s, new_s), encoding="utf-8")
-            res = _run_verifier(
-                "--quick", str(q32), "--primary", str(p32), "--full", str(f32),
-                "--b1-4h", str(r32), "--check-doc", str(tmp_doc), "--strict-doc", "--skip-invariances",
+            tmp_doc = self.root / f"iso_bad_4h_{tag}.md"
+            tampered = doc_base.replace(old_s, new_s, 1) + f"\n\n[^fn1]: 无关脚注粘贴正确文本 {old_s}\n"
+            tmp_doc.write_text(tampered, encoding="utf-8")
+            # Pair with ref_30 as full? Wait: valid_doc matches b_small/b_full; verify b1_4h directly against ref_30 using full_iso!
+            # Even simpler: check our isolated doc against b_small/b_small/b_full + b14_30 (matching ref_30 via standalone verify or real v0.3.2)!
+            from scripts.verify_backtests import _parse_markdown_tables_with_sections, _verify_b1_4h_artifacts, _verify_b1_4h_structured_table
+            b14_checked = _verify_b1_4h_artifacts(b14_30, ref_res=None)
+            # Attach exact ref-paired bootstrap stats from iso ref_30
+            b14_checked = _verify_b1_4h_artifacts(
+                b14_30,
+                ref_res={
+                    "ok": True,
+                    "runs_by_key": r_ref,
+                    "agents_by_run": {
+                        rk: [a for a in ref_agents_all if a["run_key"] == rk]
+                        for rk in r_ref
+                    },
+                },
             )
-            self.assertNotEqual(res.returncode, 0, f"Tamper {tag} MUST fail verifier")
-            self.assertIn(expected_err, res.stderr)
+            self.assertTrue(b14_checked["ok"], b14_checked)
+            tbls = _parse_markdown_tables_with_sections(tampered)
+            doc_errs = _verify_b1_4h_structured_table(tbls, b14_checked, strict_tables=True, full_text=tampered)
+            self.assertTrue(any(expected_err in e for e in doc_errs), f"Footnote paste bypassed check for {tag}: {doc_errs}")
+
+        # 2) Optional explicit env-configured or read-only local v0.3.2 check (when present)
+        bt_root = REPO_ROOT / "data" / "c2c" / "backtests"
+        q32 = Path(os.environ.get("TOKENX_V032_QUICK_DIR", str(bt_root / "v032-20261231T130607Z-40-quick")))
+        p32 = Path(os.environ.get("TOKENX_V032_PRIMARY_DIR", str(bt_root / "v032-20261231T130607Z-40-primary")))
+        f32 = Path(os.environ.get("TOKENX_V032_FULL_DIR", str(bt_root / "v032-20261231T130607Z-40-full")))
+        r32 = Path(os.environ.get("TOKENX_V032_B1_4H_DIR", str(bt_root / "v032-20261231T130607Z-40-robustness-b1-4h")))
+        if q32.exists() and p32.exists() and f32.exists() and r32.exists():
+            base_doc_text = (REPO_ROOT / "docs" / "BACKTEST_ZH.md").read_text(encoding="utf-8")
+            for tag, old_s, new_s, expected_err in (
+                ("mean_999", "+309.20", "+999.20", "B1_4H mean"),
+                ("wtl", "18 / 7 / 5", "29 / 1 / 0", "B1_4H W/T/L"),
+                ("ci10k", "[+140.53, +474.00]", "[+500.00, +900.00]", "B1_4H 10k CI"),
+            ):
+                tmp_doc = self.root / f"bad_4h_{tag}.md"
+                tampered_hist = base_doc_text.replace(old_s, new_s, 1) + f"\n\n## 附录脚注\n\n[^fn]: 粘贴正确文本 {old_s}\n"
+                tmp_doc.write_text(tampered_hist, encoding="utf-8")
+                res = _run_verifier(
+                    "--quick", str(q32), "--primary", str(p32), "--full", str(f32),
+                    "--b1-4h", str(r32), "--check-doc", str(tmp_doc), "--strict-doc", "--skip-invariances",
+                )
+                self.assertNotEqual(res.returncode, 0, f"Tamper {tag} MUST fail verifier")
+                self.assertIn(expected_err, res.stderr)
 
 
 if __name__ == "__main__":

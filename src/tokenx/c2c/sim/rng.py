@@ -11,7 +11,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-ENGINE_VERSION = "0.4.0"
+ENGINE_VERSION = "0.4.1"
+PROGRESS_SCHEMA_VERSION = "v0.4.1-prog-1"
+AUDIT_SCHEMA_VERSION = "v0.4.1-audit-1"
 
 # Source files that directly determine simulation economics, matching, strategies, accounting, and checkpoint recovery.
 # Intentionally excludes docs/, README.md, web/, report.py wording, output paths, and worker counts.
@@ -43,6 +45,16 @@ _CODE_FINGERPRINT_RELPATHS: tuple[str, ...] = (
     "src/tokenx/c2c/sim/configs/strategy_params_v1.json",
     "src/tokenx/c2c/sim/configs/strategy_params_v2.json",
     "src/tokenx/c2c/sim/configs/experiment_protocol_v04.json",
+    "src/tokenx/c2c/sim/configs/experiment_protocol_v041.json",
+)
+
+# Verification, analysis, reporting, and packaging scripts hashed separately from economic code_fingerprint.
+_ANALYSIS_SCRIPT_RELPATHS: tuple[str, ...] = (
+    "src/tokenx/c2c/sim/report.py",
+    "scripts/verify_backtests.py",
+    "scripts/analyze_v04_research.py",
+    "scripts/analyze_v041_research.py",
+    "scripts/build_v041_evidence_zip.py",
 )
 
 
@@ -82,6 +94,19 @@ def compute_code_fingerprint(root: Path | None = None) -> str:
             h.update(b"<MISSING>")
         h.update(b"\n---END---\n")
     return h.hexdigest()
+
+
+def compute_analysis_script_checksums(root: Path | None = None) -> dict[str, str | None]:
+    """Compute individual SHA-256 checksums for verification, analysis, reporting, and packaging scripts."""
+    base = root or repo_root_path()
+    out: dict[str, str | None] = {}
+    for rel in _ANALYSIS_SCRIPT_RELPATHS:
+        p = base / rel
+        if p.exists():
+            out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+        else:
+            out[rel] = None
+    return out
 
 
 def get_git_status_info(root: Path | None = None) -> dict[str, Any]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import io
 import json
@@ -10,15 +11,18 @@ import os
 import random
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from tokenx.c2c.sim.accounting import format_term_label_s
 from tokenx.c2c.sim.engine import SimulationEngine
 from tokenx.c2c.sim.rng import (
+    AUDIT_SCHEMA_VERSION,
     ENGINE_VERSION,
+    PROGRESS_SCHEMA_VERSION,
     atomic_write_text,
     canonical_sha256,
     compute_code_fingerprint,
@@ -28,7 +32,7 @@ from tokenx.c2c.sim.rng import (
 )
 from tokenx.c2c.sim.scenario import load_scenarios_config, load_strategy_params
 from tokenx.c2c.sim.strategies import build_strategy
-from tokenx.c2c.sim.workload import generate_world_blueprint
+from tokenx.c2c.sim.workload import apply_world_intervention, generate_world_blueprint
 
 ALL_SHOCKS = ("BASE", "DEADLINE_RUSH", "SELLER_RETURN", "HEAVY_USE", "SLOW_DELIVERY")
 MARKET_WIDE_ARMS: tuple[tuple[str, str, str], ...] = (
@@ -51,8 +55,129 @@ DYNAMIC_MARKET_WIDE_ARMS: tuple[tuple[str, str, str], ...] = (
 DYNAMIC_SINGLE_BUYER_CODES: tuple[str, ...] = ("B1_4H", "B3", "B3_SHORT", "B4", "B4_STATIC", "B4_2H")
 DYNAMIC_SINGLE_SELLER_CODES: tuple[str, ...] = ("S2_D60", "S3", "S4", "S4_NOBOOK")
 
-# Per-process exogenous world cache keyed by (market_mode, scenario_version, preset, shock_name, master_seed)
-_WORLD_CACHE: dict[tuple[str, str, str, str, int], Any] = {}
+# Group B (5 supplemental ablation arms on 3001..3120 BASE)
+GROUP_B_SINGLE_BUYER_CODES: tuple[str, ...] = (
+    "B4_PRIOR_ONLY",
+    "B4_UNIFORM_START",
+    "B4_HOLD_RATE",
+    "B4_NO_WAIT",
+)
+
+# Group C (10 arms across 5 shocks on brand-new OOS 4001..4120)
+GROUP_C_ARMS: tuple[tuple[str, str, str, str, str | None, str | None], ...] = (
+    # (arm_id, experiment, bg_buyer, bg_seller, target_buyer_strategy, target_seller_strategy)
+    ("MW_B0_S0", "market_wide", "B0", "S0", None, None),
+    ("REF_B2_S2", "reference", "B2", "S2", None, None),
+    ("SB_B4", "single_buyer", "B2", "S2", "B4", None),
+    ("SB_B4_STATIC", "single_buyer", "B2", "S2", "B4_STATIC", None),
+    ("SB_B4_HOLD_RATE", "single_buyer", "B2", "S2", "B4_HOLD_RATE", None),
+    ("SS_S3", "single_seller", "B2", "S2", None, "S3"),
+    ("SS_S4", "single_seller", "B2", "S2", None, "S4"),
+    ("MW_B4_S2", "market_wide", "B4", "S2", None, None),
+    ("MW_B2_S4", "market_wide", "B2", "S4", None, None),
+    ("MW_B4_S4", "market_wide", "B4", "S4", None, None),
+)
+
+# Group D (36 jobs per seed across 8 environments on brand-new 5001..5064)
+GROUP_D_ENV_SPECS: tuple[tuple[str, str, tuple[tuple[str, str, str, str, str | None, str | None], ...]], ...] = (
+    (
+        "D0_BASE",
+        "BASE",
+        (
+            ("MW_B0_S0", "market_wide", "B0", "S0", None, None),
+            ("REF_B2_S2", "reference", "B2", "S2", None, None),
+            ("SB_B4", "single_buyer", "B2", "S2", "B4", None),
+            ("SB_B4_STATIC", "single_buyer", "B2", "S2", "B4_STATIC", None),
+            ("SB_B4_PRIOR_ONLY", "single_buyer", "B2", "S2", "B4_PRIOR_ONLY", None),
+            ("SB_B4_UNIFORM_START", "single_buyer", "B2", "S2", "B4_UNIFORM_START", None),
+            ("SB_B4_HOLD_RATE", "single_buyer", "B2", "S2", "B4_HOLD_RATE", None),
+            ("SB_B4_2H", "single_buyer", "B2", "S2", "B4_2H", None),
+            ("MW_B4_S4", "market_wide", "B4", "S4", None, None),
+            ("MW_B4_2H_S4", "market_wide", "B4_2H", "S4", None, None),
+        ),
+    ),
+    (
+        "D1_WRONG_PRIOR",
+        "BASE",
+        (
+            ("SB_B4", "single_buyer", "B2", "S2", "B4", None),
+            ("SB_B4_HOLD_RATE", "single_buyer", "B2", "S2", "B4_HOLD_RATE", None),
+        ),
+    ),
+    (
+        "D2_SUPPLY_HALF",
+        "BASE",
+        (
+            ("MW_B0_S0", "market_wide", "B0", "S0", None, None),
+            ("REF_B2_S2", "reference", "B2", "S2", None, None),
+            ("MW_B4_S4", "market_wide", "B4", "S4", None, None),
+        ),
+    ),
+    (
+        "D2_DEMAND_HALF",
+        "BASE",
+        (
+            ("MW_B0_S0", "market_wide", "B0", "S0", None, None),
+            ("REF_B2_S2", "reference", "B2", "S2", None, None),
+            ("MW_B4_S4", "market_wide", "B4", "S4", None, None),
+        ),
+    ),
+    (
+        "D3_ULTRASHORT",
+        "BASE",
+        (
+            ("MW_B0_S0", "market_wide", "B0", "S0", None, None),
+            ("REF_B2_S2", "reference", "B2", "S2", None, None),
+            ("SB_B4", "single_buyer", "B2", "S2", "B4", None),
+            ("SB_B4_2H", "single_buyer", "B2", "S2", "B4_2H", None),
+            ("MW_B4_S4", "market_wide", "B4", "S4", None, None),
+            ("MW_B4_2H_S4", "market_wide", "B4_2H", "S4", None, None),
+        ),
+    ),
+    (
+        "D4_SELLER_RETURN",
+        "SELLER_RETURN",
+        (
+            ("MW_B0_S0", "market_wide", "B0", "S0", None, None),
+            ("REF_B2_S2", "reference", "B2", "S2", None, None),
+            ("SS_S4", "single_seller", "B2", "S2", None, "S4"),
+            ("MW_B4_S4", "market_wide", "B4", "S4", None, None),
+        ),
+    ),
+    (
+        "D4_DELAY_BASE",
+        "BASE",
+        (
+            ("MW_B0_S0", "market_wide", "B0", "S0", None, None),
+            ("REF_B2_S2", "reference", "B2", "S2", None, None),
+            ("SS_S4", "single_seller", "B2", "S2", None, "S4"),
+            ("MW_B4_S4", "market_wide", "B4", "S4", None, None),
+        ),
+    ),
+    (
+        "D4_DELAY_SELLER_RETURN",
+        "SELLER_RETURN",
+        (
+            ("MW_B0_S0", "market_wide", "B0", "S0", None, None),
+            ("REF_B2_S2", "reference", "B2", "S2", None, None),
+            ("SS_S4", "single_seller", "B2", "S2", None, "S4"),
+            ("MW_B4_S4", "market_wide", "B4", "S4", None, None),
+        ),
+    ),
+)
+
+# Per-process exogenous world cache keyed strictly by full effective config digest + world parameters
+# (NEVER mixes strategy arm or software version into PRNG substreams; returns isolated defensive copies of mutable dicts)
+_WORLD_CACHE: dict[tuple[str, str, str, str, int, str, str], Any] = {}
+
+
+def _clone_blueprint_safe(bp: Any) -> Any:
+    """Return a defensively isolated copy of mutable dicts on a frozen WorldBlueprint."""
+    return replace(
+        bp,
+        delivery_config=copy.deepcopy(bp.delivery_config),
+        metadata=copy.deepcopy(bp.metadata),
+    )
 
 
 def _get_cached_world(
@@ -62,28 +187,42 @@ def _get_cached_world(
     master_seed: int,
     scenarios_cfg: dict[str, Any],
     market_mode: str = "LEGACY",
+    env_name: str = "",
+    target_buyer_id: str | None = None,
 ) -> Any:
-    key = (
-        str(market_mode).upper(),
-        str(scenarios_cfg.get("config_version", "")),
-        str(preset),
-        str(shock_name),
-        int(master_seed),
-    )
-    bp = _WORLD_CACHE.get(key)
-    if bp is None:
-        bp = generate_world_blueprint(
+    mm = str(market_mode).strip().upper()
+    cfg_digest = canonical_sha256(scenarios_cfg)
+    env_norm = str(env_name or "").strip().upper()
+    tb_key = str(target_buyer_id or "") if env_norm == "D1_WRONG_PRIOR" else ""
+    base_key = (mm, cfg_digest, str(preset), str(shock_name), int(master_seed), "", "")
+    base_bp = _WORLD_CACHE.get(base_key)
+    if base_bp is None:
+        base_bp = generate_world_blueprint(
             preset=preset,
             shock_name=shock_name,
             master_seed=int(master_seed),
-            config=scenarios_cfg,
-            market_mode=market_mode,
+            config=copy.deepcopy(scenarios_cfg),
+            market_mode=mm,
         )
-        # Keep worker cache bounded
         if len(_WORLD_CACHE) > 512:
             _WORLD_CACHE.clear()
-        _WORLD_CACHE[key] = bp
-    return bp
+        _WORLD_CACHE[base_key] = base_bp
+
+    if env_norm in ("", "NONE", "D0_BASE", "D4_SELLER_RETURN"):
+        return _clone_blueprint_safe(base_bp)
+
+    full_key = (mm, cfg_digest, str(preset), str(shock_name), int(master_seed), env_norm, tb_key)
+    bp = _WORLD_CACHE.get(full_key)
+    if bp is None:
+        bp = apply_world_intervention(
+            _clone_blueprint_safe(base_bp),
+            env_name=env_norm,
+            target_buyer_id=target_buyer_id,
+        )
+        if len(_WORLD_CACHE) > 512:
+            _WORLD_CACHE.clear()
+        _WORLD_CACHE[full_key] = bp
+    return _clone_blueprint_safe(bp)
 
 
 def _safe_ratio(num: int | float, den: int | float, zero_reason: str) -> dict[str, Any]:
@@ -109,6 +248,7 @@ class RunJob:
     keep_artifacts: bool = False
     artifact_dir: str | None = None
     market_mode: str = "LEGACY"
+    env_name: str = ""
 
 
 def get_code_version() -> str:
@@ -136,8 +276,12 @@ def select_target_agents(
     return tb, ts
 
 
+def _reject_nonfinite_constant(token: str) -> Any:
+    raise ValueError(f"JSON 包含非法非有限数值: {token!r}")
+
+
 def _strict_json_loads(raw_text: str) -> Any:
-    """Parse JSON strictly rejecting duplicate keys in any object."""
+    """Parse JSON strictly rejecting duplicate keys and NaN/Infinity constants."""
 
     def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -147,7 +291,33 @@ def _strict_json_loads(raw_text: str) -> Any:
             out[k] = v
         return out
 
-    return json.loads(raw_text, object_pairs_hook=_no_dups)
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_no_dups,
+        parse_constant=_reject_nonfinite_constant,
+    )
+
+
+def _strict_int(val: Any, field_name: str, rkey: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(
+            f"断点记录类型校验失败 [run_key={rkey}] 字段 {field_name}: expected=int, actual={type(val).__name__}({val!r})"
+        )
+    return int(val)
+
+
+def _assert_finite_tree(obj: Any, path: str, rkey: str) -> None:
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(
+                f"断点记录含非有限浮点值 [run_key={rkey}] 字段 {path}: actual={obj!r}"
+            )
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _assert_finite_tree(v, f"{path}.{k}", rkey)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            _assert_finite_tree(v, f"{path}[{i}]", rkey)
 
 
 def _compute_canonical_economic_digest(rec: dict[str, Any]) -> str:
@@ -185,11 +355,13 @@ def _compute_canonical_economic_digest(rec: dict[str, Any]) -> str:
 
 
 def _compute_record_integrity_digest(rec: dict[str, Any]) -> str:
-    """Compute canonical integrity digest over all reusable economic & audit fields (excludes elapsed_s/has_saved_artifacts)."""
+    """Compute canonical integrity digest over ALL reusable economic, dynamic & audit fields (excludes elapsed_s/has_saved_artifacts)."""
     payload = {
+        "progress_schema_version": PROGRESS_SCHEMA_VERSION,
         "engine_version": rec["engine_version"],
         "market_mode": rec.get("market_mode", "LEGACY"),
         "scenario_version": rec["scenario_version"],
+        "env_name": rec.get("env_name", ""),
         "run_key": rec["run_key"],
         "experiment": rec["experiment"],
         "shock_name": rec["shock_name"],
@@ -220,11 +392,18 @@ def _compute_record_integrity_digest(rec: dict[str, Any]) -> str:
         "lots": rec["lots"],
         "trades": rec["trades"],
         "markdown_events": rec["markdown_events"],
+        "intraday_15m_bins": rec.get("intraday_15m_bins", []),
+        "shock_window_activity": rec.get("shock_window_activity", {}),
+        "opportunity_events": rec.get("opportunity_events", []),
+        "order_intervals": rec.get("order_intervals", {}),
+        "intervention_audit": rec.get("intervention_audit"),
     }
     return canonical_sha256(payload)
 
 
 def _expected_strategy_map_for_job(job: RunJob, bp: Any) -> dict[str, str]:
+    interv = bp.metadata.get("intervention") if isinstance(bp.metadata, dict) else None
+    forced = dict(interv.get("forced_strategy_overrides", {})) if isinstance(interv, dict) else {}
     out: dict[str, str] = {}
     for a in bp.agents:
         code = job.bg_buyer if a.side == "BUYER" else job.bg_seller
@@ -232,6 +411,8 @@ def _expected_strategy_map_for_job(job: RunJob, bp: Any) -> dict[str, str]:
             code = job.target_buyer_strategy
         if job.target_seller_id and a.agent_id == job.target_seller_id and job.target_seller_strategy:
             code = job.target_seller_strategy
+        if a.agent_id in forced:
+            code = str(forced[a.agent_id])
         out[a.agent_id] = build_strategy(code).name
     return dict(sorted(out.items()))
 
@@ -251,6 +432,7 @@ def _validate_resumed_run_record(
 
     if not isinstance(rec, dict):
         _fail("<record>", "dict", type(rec).__name__)
+    _assert_finite_tree(rec, "record", rkey)
 
     required_fields = (
         "engine_version", "market_mode", "scenario_version", "start_time_s", "trade_end_s", "consumption_end_s",
@@ -263,15 +445,24 @@ def _validate_resumed_run_record(
         "terminal_drain", "by_side", "market_metrics", "by_contract",
         "consumption_window_split", "delivery_rates_4way", "retry_lot_outcomes",
         "agents", "lots", "trades", "markdown_events",
+        "intraday_15m_bins", "shock_window_activity", "opportunity_events", "order_intervals",
     )
     for fld in required_fields:
         if fld not in rec:
             _fail(fld, "<present>", "<missing>")
 
-    # Metadata & job alignment
+    # Metadata & job alignment (reject bool-as-int!)
+    _strict_int(rec["master_seed"], "master_seed", rkey)
+    _strict_int(rec["welfare_fen"], "welfare_fen", rkey)
+    _strict_int(rec["completed_task_value_fen"], "completed_task_value_fen", rkey)
+    _strict_int(rec["friction_fen"], "friction_fen", rkey)
+    _strict_int(rec["early_entry_violation_count"], "early_entry_violation_count", rkey)
+
     for fld, exp_val in (
         ("engine_version", ENGINE_VERSION),
+        ("market_mode", job.market_mode),
         ("scenario_version", expected_bp.scenario_version),
+        ("env_name", job.env_name),
         ("run_key", job.run_key),
         ("experiment", job.experiment),
         ("shock_name", job.shock_name),
@@ -286,8 +477,9 @@ def _validate_resumed_run_record(
         ("target_seller_strategy", job.target_seller_strategy),
         ("input_digest", expected_bp.input_digest),
     ):
-        if rec.get(fld) != exp_val:
-            _fail(fld, exp_val, rec.get(fld))
+        actual_val = rec.get(fld, "") if fld == "env_name" else rec.get(fld)
+        if actual_val != exp_val:
+            _fail(fld, exp_val, actual_val)
 
     exp_smap = _expected_strategy_map_for_job(job, expected_bp)
     if not isinstance(rec["strategy_map"], dict) or dict(sorted(rec["strategy_map"].items())) != exp_smap:
@@ -459,6 +651,101 @@ def _validate_resumed_run_record(
     if not isinstance(mds, list) or len(mds) != int(mm["markdown_triggered_count"]):
         _fail("markdown_events.length", mm["markdown_triggered_count"], len(mds) if isinstance(mds, list) else type(mds).__name__)
 
+    # Recompute consumption_window_split, delivery_rates_4way, retry_lot_outcomes consistency
+    cws = rec["consumption_window_split"]
+    if not isinstance(cws, dict) or "in_trading" not in cws or "post_close" not in cws:
+        _fail("consumption_window_split", "<in_trading+post_close dict>", type(cws).__name__)
+    in_tc = _strict_int(cws["in_trading"]["tasks_completed"], "consumption_window_split.in_trading.tasks_completed", rkey)
+    post_tc = _strict_int(cws["post_close"]["tasks_completed"], "consumption_window_split.post_close.tasks_completed", rkey)
+    if in_tc + post_tc != _strict_int(mm["tasks_completed"], "market_metrics.tasks_completed", rkey):
+        _fail("consumption_window_split.tasks_completed_sum", mm["tasks_completed"], in_tc + post_tc)
+    if in_tc != _strict_int(mm["in_trading_tasks_completed"], "market_metrics.in_trading_tasks_completed", rkey):
+        _fail("market_metrics.in_trading_tasks_completed", in_tc, mm["in_trading_tasks_completed"])
+    if post_tc != _strict_int(mm["post_close_tasks_completed"], "market_metrics.post_close_tasks_completed", rkey):
+        _fail("market_metrics.post_close_tasks_completed", post_tc, mm["post_close_tasks_completed"])
+    in_tv = _strict_int(cws["in_trading"]["task_value_completed_fen"], "consumption_window_split.in_trading.task_value_completed_fen", rkey)
+    post_tv = _strict_int(cws["post_close"]["task_value_completed_fen"], "consumption_window_split.post_close.task_value_completed_fen", rkey)
+    if in_tv + post_tv != sum_comp_val:
+        _fail("consumption_window_split.task_value_sum", sum_comp_val, in_tv + post_tv)
+
+    d4 = rec["delivery_rates_4way"]
+    uniq_lck_lots = len({str(t["lot_id"]) for t in trades})
+    uniq_set_lots = len(settled_lot_seen)
+    uniq_lck_buyers = len({str(t["buyer_user_id"]) for t in trades})
+    uniq_set_buyers = len({str(t["buyer_user_id"]) for t in trades if t.get("status") == "SETTLED"})
+    for dfld, dexp in (
+        ("unique_locked_lots_count", uniq_lck_lots),
+        ("unique_settled_lots_count", uniq_set_lots),
+        ("unique_locked_buyers_count", uniq_lck_buyers),
+        ("unique_settled_buyers_count", uniq_set_buyers),
+    ):
+        if _strict_int(d4.get(dfld), f"delivery_rates_4way.{dfld}", rkey) != dexp:
+            _fail(f"delivery_rates_4way.{dfld}", dexp, d4.get(dfld))
+    if d4["by_attempt"]["numerator"] != settled_cnt or d4["by_attempt"]["denominator"] != len(trades):
+        _fail("delivery_rates_4way.by_attempt", (settled_cnt, len(trades)), d4["by_attempt"])
+
+    # Verify DYNAMIC intraday_15m_bins & shock_window_activity directly against blueprint, trades & opportunity_events!
+    if job.market_mode == "DYNAMIC":
+        bins = rec["intraday_15m_bins"]
+        trade_dur_s = max(900, int(expected_bp.effective_trade_end_s) - int(expected_bp.start_time_s))
+        exp_num_bins = max(1, (trade_dur_s + 899) // 900)
+        if not isinstance(bins, list) or len(bins) != exp_num_bins:
+            _fail("intraday_15m_bins.length", exp_num_bins, len(bins) if isinstance(bins, list) else type(bins).__name__)
+        seen_bin_idx: set[int] = set()
+        tr_by_bin: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for t in trades:
+            bi_t = max(0, min(exp_num_bins - 1, (int(t["locked_at_s"]) - int(expected_bp.start_time_s)) // 900))
+            tr_by_bin[bi_t].append(t)
+        opps_ev = rec["opportunity_events"]
+        if not isinstance(opps_ev, list):
+            _fail("opportunity_events", "list", type(opps_ev).__name__)
+        opps_by_bi: dict[int, list[list[Any]]] = defaultdict(list)
+        for ev in opps_ev:
+            if not isinstance(ev, list) or len(ev) != 12:
+                _fail("opportunity_events.row", "12-element list", ev)
+            bi_o = max(0, min(exp_num_bins - 1, _strict_int(ev[1], "opportunity_events.bin_index", rkey)))
+            opps_by_bi[bi_o].append(ev)
+        for b in bins:
+            bi = _strict_int(b.get("bin_index"), "intraday_15m_bins.bin_index", rkey)
+            if bi < 0 or bi >= exp_num_bins or bi in seen_bin_idx:
+                _fail("intraday_15m_bins.bin_index", f"unique in 0..{exp_num_bins - 1}", bi)
+            seen_bin_idx.add(bi)
+            b_start = int(expected_bp.start_time_s) + bi * 900
+            b_end = min(int(expected_bp.effective_trade_end_s), b_start + 900)
+            exp_new_b = sum(1 for a in expected_bp.agents if a.side == "BUYER" and b_start <= a.entry_time_s < b_end)
+            exp_new_s = sum(1 for a in expected_bp.agents if a.side == "SELLER" and b_start <= a.entry_time_s < b_end)
+            exp_locks = len(tr_by_bin[bi])
+            exp_set = sum(1 for x in tr_by_bin[bi] if x.get("status") == "SETTLED")
+            if _strict_int(b.get("new_buyers"), f"intraday_15m_bins[{bi}].new_buyers", rkey) != exp_new_b:
+                _fail(f"intraday_15m_bins[{bi}].new_buyers", exp_new_b, b.get("new_buyers"))
+            if _strict_int(b.get("new_sellers"), f"intraday_15m_bins[{bi}].new_sellers", rkey) != exp_new_s:
+                _fail(f"intraday_15m_bins[{bi}].new_sellers", exp_new_s, b.get("new_sellers"))
+            if _strict_int(b.get("locks"), f"intraday_15m_bins[{bi}].locks", rkey) != exp_locks:
+                _fail(f"intraday_15m_bins[{bi}].locks", exp_locks, b.get("locks"))
+            if _strict_int(b.get("settled"), f"intraday_15m_bins[{bi}].settled", rkey) != exp_set:
+                _fail(f"intraday_15m_bins[{bi}].settled", exp_set, b.get("settled"))
+            if _strict_int(b.get("delivery_failed"), f"intraday_15m_bins[{bi}].delivery_failed", rkey) != (exp_locks - exp_set):
+                _fail(f"intraday_15m_bins[{bi}].delivery_failed", exp_locks - exp_set, b.get("delivery_failed"))
+            cat_exp = Counter(str(ev[7]) for ev in opps_by_bi[bi])
+            obc = b.get("opportunities_by_category") or {}
+            for cname in ("CROSSED_LOCKED", "PRICE_NOT_CROSSING", "TERM_INCOMPATIBLE", "ONE_SIDED_ONLY", "CONTRACT_MISMATCH", "CANCEL_OR_REPRICE"):
+                if _strict_int(obc.get(cname), f"intraday_15m_bins[{bi}].opportunities_by_category.{cname}", rkey) != int(cat_exp.get(cname, 0)):
+                    _fail(f"intraday_15m_bins[{bi}].opportunities_by_category.{cname}", int(cat_exp.get(cname, 0)), obc.get(cname))
+
+        swa = rec["shock_window_activity"]
+        if not isinstance(swa, dict) or swa.get("shock_name") != expected_bp.shock_name:
+            _fail("shock_window_activity.shock_name", expected_bp.shock_name, swa.get("shock_name") if isinstance(swa, dict) else type(swa).__name__)
+        mw_phases = swa.get("market_wide") or {}
+        if expected_bp.shocks:
+            exp_ph_set = {"PRE_SHOCK", "IN_SHOCK", "POST_SHOCK"}
+        else:
+            exp_ph_set = {"NO_SHOCK"}
+        if set(mw_phases.keys()) != exp_ph_set:
+            _fail("shock_window_activity.market_wide.phases", sorted(exp_ph_set), sorted(mw_phases.keys()))
+        mw_locks_sum = sum(_strict_int(p.get("locks"), f"shock_window_activity.market_wide.{k}.locks", rkey) for k, p in mw_phases.items())
+        if mw_locks_sum != len(trades):
+            _fail("shock_window_activity.market_wide.locks_sum", len(trades), mw_locks_sum)
+
     # Recompute canonical economic result_digest AND record_integrity_digest!
     recomputed_res_digest = _compute_canonical_economic_digest(rec)
     if rec["result_digest"] != recomputed_res_digest:
@@ -477,7 +764,11 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
         master_seed=job.master_seed,
         scenarios_cfg=scenarios_cfg,
         market_mode=job.market_mode,
+        env_name=job.env_name,
+        target_buyer_id=job.target_buyer_id,
     )
+    interv = bp.metadata.get("intervention") if isinstance(bp.metadata, dict) else None
+    forced_overrides = dict(interv.get("forced_strategy_overrides", {})) if isinstance(interv, dict) else {}
     strategies: dict[str, Any] = {}
     for a in bp.agents:
         code = job.bg_buyer if a.side == "BUYER" else job.bg_seller
@@ -485,6 +776,8 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
             code = job.target_buyer_strategy
         if job.target_seller_id and a.agent_id == job.target_seller_id and job.target_seller_strategy:
             code = job.target_seller_strategy
+        if a.agent_id in forced_overrides:
+            code = str(forced_overrides[a.agent_id])
         strategies[a.agent_id] = build_strategy(code)
 
     if job.keep_artifacts and job.artifact_dir:
@@ -510,12 +803,14 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
                     {
                         "engine_version": ENGINE_VERSION,
                         "market_mode": bp.market_mode,
+                        "env_name": job.env_name,
                         "run_key": job.run_key,
                         "preset": bp.preset,
                         "shock_name": bp.shock_name,
                         "master_seed": bp.master_seed,
                         "scenario_version": bp.scenario_version,
                         "input_digest": bp.input_digest,
+                        "intervention": interv,
                         "strategy_map": summary["strategy_map"],
                         "agent_count": len(bp.agents),
                         "task_count": len(bp.tasks),
@@ -546,9 +841,11 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
 
     elapsed_s = round(time.perf_counter() - t0, 4)
     rec = {
+        "progress_schema_version": PROGRESS_SCHEMA_VERSION,
         "engine_version": ENGINE_VERSION,
         "market_mode": summary["market_mode"],
         "scenario_version": summary["scenario_version"],
+        "env_name": job.env_name,
         "start_time_s": summary["start_time_s"],
         "trade_end_s": summary["trade_end_s"],
         "consumption_end_s": summary["consumption_end_s"],
@@ -587,6 +884,9 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
         "markdown_events": summary["markdown_events"],
         "intraday_15m_bins": summary.get("intraday_15m_bins", []) if job.market_mode == "DYNAMIC" else [],
         "shock_window_activity": summary.get("shock_window_activity", {}) if job.market_mode == "DYNAMIC" else {},
+        "opportunity_events": summary.get("opportunity_events", []) if job.market_mode == "DYNAMIC" else [],
+        "order_intervals": summary.get("order_intervals", {}) if job.market_mode == "DYNAMIC" else {},
+        "intervention_audit": summary.get("intervention_audit"),
         "timeline": summary["timeline"] if job.keep_artifacts else [],
         "elapsed_s": elapsed_s,
         "has_saved_artifacts": bool(job.keep_artifacts and job.artifact_dir),
@@ -668,9 +968,14 @@ def paired_bootstrap_summary(
     boot_means.sort()
     if unified_v04_rule and eff_resamples == 10000:
         lo_idx, hi_idx = 249, 9749
+        lo99_idx, hi99_idx = 49, 9949
+        ci99_lo: float | None = round(boot_means[lo99_idx], 2)
+        ci99_hi: float | None = round(boot_means[hi99_idx], 2)
     else:
         lo_idx = int(0.025 * (eff_resamples - 1))
         hi_idx = int(0.975 * (eff_resamples - 1))
+        ci99_lo = None
+        ci99_hi = None
     ci_lo = round(boot_means[lo_idx], 2)
     ci_hi = round(boot_means[hi_idx], 2)
     crosses_zero = (ci_lo <= 0.0 <= ci_hi)
@@ -686,7 +991,7 @@ def paired_bootstrap_summary(
         note = f"95% 配对自助法置信区间 [{ci_lo}, {ci_hi}] 分严格小于零（模拟数据，不得外推为真实收益保证）。"
 
     underperform = round(losses / n, 4)
-    return {
+    out_summary: dict[str, Any] = {
         "n_seeds": n,
         "mean": round(mean_v, 2),
         "median": round(med_v, 2),
@@ -721,6 +1026,93 @@ def paired_bootstrap_summary(
         "bootstrap_rule": "v04_unified_rule" if unified_v04_rule else "legacy_v032_rule",
         "small_sample_warning": small_sample,
         "evidence_note": note,
+    }
+    if ci99_lo is not None and ci99_hi is not None:
+        out_summary["ci99_low"] = ci99_lo
+        out_summary["ci99_high"] = ci99_hi
+        out_summary["ci99_crosses_zero"] = (ci99_lo <= 0.0 <= ci99_hi)
+        out_summary["ci99_indices_0_based"] = [49, 9949]
+    return out_summary
+
+
+def paired_bootstrap_5shock_mean(
+    per_seed_rows: list[dict[str, Any]],
+    *,
+    n_shocks: int = 5,
+    n_resamples: int = 10000,
+) -> dict[str, Any]:
+    """Confirmatory v0.4.1 primary test: 5-shock equal-weight mean d_s = sum_h diff_{s,h} / 5, resampled by seed."""
+    ordered = sorted(per_seed_rows, key=lambda r: int(r["master_seed"]))
+    n = len(ordered)
+    if n == 0:
+        return {"available": False, "n_seeds": 0}
+    # Keep exact integer sums S_s = sum_h diff_{s,h}; divide by n_shocks only at output (zero intermediate rounding!)
+    sums_int = [int(r["sum_diff_fen"]) for r in ordered]
+    sorted_d = sorted(s / float(n_shocks) for s in sums_int)
+    mean_v = sum(sums_int) / float(n_shocks * n)
+    mid = n // 2
+    med_v = sorted_d[mid] if n % 2 == 1 else (sorted_d[mid - 1] + sorted_d[mid]) / 2.0
+    p10_idx = max(0, min(n - 1, int(math.floor(0.10 * (n - 1)))))
+    p10_v = round(sorted_d[p10_idx], 2)
+
+    wins = sum(1 for s in sums_int if s > 0)
+    ties = sum(1 for s in sums_int if s == 0)
+    losses = sum(1 for s in sums_int if s < 0)
+
+    rng = random.Random(20261231)
+    boot_means: list[float] = []
+    denom = float(n_shocks * n)
+    for _ in range(n_resamples):
+        acc = 0
+        for _ in range(n):
+            acc += sums_int[rng.randrange(n)]
+        boot_means.append(acc / denom)
+    boot_means.sort()
+    lo_idx, hi_idx = (249, 9749) if n_resamples == 10000 else (int(0.025 * (n_resamples - 1)), int(0.975 * (n_resamples - 1)))
+    lo99_idx, hi99_idx = (49, 9949) if n_resamples == 10000 else (int(0.005 * (n_resamples - 1)), int(0.995 * (n_resamples - 1)))
+    ci_lo = round(boot_means[lo_idx], 2)
+    ci_hi = round(boot_means[hi_idx], 2)
+    ci99_lo = round(boot_means[lo99_idx], 2)
+    ci99_hi = round(boot_means[hi99_idx], 2)
+    worst_r = min(ordered, key=lambda r: (int(r["sum_diff_fen"]), int(r["master_seed"])))
+    best_r = max(ordered, key=lambda r: (int(r["sum_diff_fen"]), -int(r["master_seed"])))
+    return {
+        "available": True,
+        "n_seeds": n,
+        "n_shocks": n_shocks,
+        "resampling_unit": "seed_cluster_5shocks",
+        "equal_weight_disclaimer": "五情景等权为课程预设权重，不代表真实市场发生概率。",
+        "mean": round(mean_v, 2),
+        "median": round(med_v, 2),
+        "p10": p10_v,
+        "win_count": wins,
+        "tie_count": ties,
+        "loss_count": losses,
+        "win_rate": round(wins / n, 4),
+        "tie_rate": round(ties / n, 4),
+        "underperform_rate": round(losses / n, 4),
+        "ci95_low": ci_lo,
+        "ci95_high": ci_hi,
+        "ci_crosses_zero": (ci_lo <= 0.0 <= ci_hi),
+        "ci99_low": ci99_lo,
+        "ci99_high": ci99_hi,
+        "ci99_crosses_zero": (ci99_lo <= 0.0 <= ci99_hi),
+        "n_resamples": n_resamples,
+        "ci_indices_0_based": [lo_idx, hi_idx],
+        "ci99_indices_0_based": [lo99_idx, hi99_idx],
+        "worst_sample": {
+            "master_seed": int(worst_r["master_seed"]),
+            "agent_id": worst_r.get("agent_id"),
+            "mean_diff_fen": round(int(worst_r["sum_diff_fen"]) / float(n_shocks), 2),
+            "sum_diff_fen": int(worst_r["sum_diff_fen"]),
+        },
+        "best_sample": {
+            "master_seed": int(best_r["master_seed"]),
+            "agent_id": best_r.get("agent_id"),
+            "mean_diff_fen": round(int(best_r["sum_diff_fen"]) / float(n_shocks), 2),
+            "sum_diff_fen": int(best_r["sum_diff_fen"]),
+        },
+        "per_seed": ordered,
     }
 
 
@@ -794,6 +1186,38 @@ def build_experiment_jobs(
     sample_seed = seeds[0] if seeds else None
     sample_shock = shocks[0] if shocks else None
 
+    # Group D: 36 jobs per seed across 8 exogenous environments (unambiguous env__shock__s<seed>__<arm> keys!)
+    if "group_d_36job" in experiments:
+        for seed in seeds:
+            tb, ts = select_target_agents(preset, seed, scenarios_cfg, market_mode=mm)
+            for env_name, env_shock, arm_specs in GROUP_D_ENV_SPECS:
+                targets_by_shock_seed[(env_shock, seed)] = (tb, ts)
+                is_rep_d = (seed == sample_seed and env_name in ("D0_BASE", "D3_ULTRASHORT", "D4_DELAY_SELLER_RETURN"))
+                for arm_id, exp_kind, bg_b, bg_s, tb_st, ts_st in arm_specs:
+                    rkey = f"{env_name}__{env_shock}__s{seed}__{arm_id}"
+                    if rkey in jobs_by_key:
+                        continue
+                    keep_a = bool(is_rep_d and arm_id in ("REF_B2_S2", "SB_B4", "MW_B4_S4"))
+                    jobs_by_key[rkey] = RunJob(
+                        run_key=rkey,
+                        experiment=exp_kind,
+                        shock_name=env_shock,
+                        master_seed=seed,
+                        preset=preset,
+                        arm_id=arm_id,
+                        bg_buyer=bg_b,
+                        bg_seller=bg_s,
+                        target_buyer_id=(tb if tb_st else None),
+                        target_buyer_strategy=tb_st,
+                        target_seller_id=(ts if ts_st else None),
+                        target_seller_strategy=ts_st,
+                        keep_artifacts=keep_a,
+                        artifact_dir=(str(out_dir / "samples" / rkey) if keep_a else None),
+                        market_mode=mm,
+                        env_name=env_name,
+                    )
+        return list(jobs_by_key.values()), targets_by_shock_seed
+
     for shock in shocks:
         for seed in seeds:
             tb, ts = select_target_agents(preset, seed, scenarios_cfg, market_mode=mm)
@@ -809,8 +1233,9 @@ def build_experiment_jobs(
                 ts_id: str | None = None,
                 ts_st: str | None = None,
                 rep_sample: bool = False,
+                env_name: str = "",
             ) -> None:
-                rkey = f"{shock}__s{seed}__{arm_id}"
+                rkey = f"{env_name}__{shock}__s{seed}__{arm_id}" if env_name else f"{shock}__s{seed}__{arm_id}"
                 if rkey in jobs_by_key:
                     return
                 art_dir = str(out_dir / "samples" / rkey) if rep_sample else None
@@ -830,9 +1255,33 @@ def build_experiment_jobs(
                     keep_artifacts=rep_sample,
                     artifact_dir=art_dir,
                     market_mode=mm,
+                    env_name=env_name,
                 )
 
             is_rep = (seed == sample_seed and shock == sample_shock)
+
+            # Group B: 5 supplemental ablation arms (reuses Group A dynamic_val for R/B4/STATIC/B4_2H/M)
+            if "group_b_5arm" in experiments:
+                for bcode in GROUP_B_SINGLE_BUYER_CODES:
+                    add_job(f"SB_{bcode}", "single_buyer", "B2", "S2", tb_id=tb, tb_st=bcode, rep_sample=(is_rep and bcode in ("B4_PRIOR_ONLY", "B4_HOLD_RATE")))
+                add_job("MW_B4_2H_S4", "market_wide", "B4_2H", "S4", rep_sample=is_rep)
+                continue
+
+            # Group C: 10 arms across 5 shocks on brand-new OOS 4001..4120
+            if "group_c_10arm" in experiments:
+                for arm_id, exp_kind, bg_b, bg_s, tb_st, ts_st in GROUP_C_ARMS:
+                    add_job(
+                        arm_id,
+                        exp_kind,
+                        bg_b,
+                        bg_s,
+                        tb_id=(tb if tb_st else None),
+                        tb_st=tb_st,
+                        ts_id=(ts if ts_st else None),
+                        ts_st=ts_st,
+                        rep_sample=(is_rep and arm_id in ("REF_B2_S2", "SB_B4", "MW_B4_S4")),
+                    )
+                continue
 
             # Standalone B1_4H 30-run batch (strictly 1 arm per seed!)
             if "b1_4h_only" in experiments:
@@ -910,7 +1359,7 @@ def run_backtest_batch(
 
     t_start = time.perf_counter()
     if market_mode is None:
-        eff_market_mode = "DYNAMIC" if mode.startswith("dynamic") else "LEGACY"
+        eff_market_mode = "DYNAMIC" if (mode.startswith("dynamic") or mode.startswith("group_")) else "LEGACY"
     else:
         eff_market_mode = str(market_mode).strip().upper()
 
@@ -920,8 +1369,10 @@ def run_backtest_batch(
     eff_bootstrap = int(bootstrap_resamples) if bootstrap_resamples is not None else (10000 if use_v04_bootstrap else 2000)
 
     if shocks is None:
-        if mode in ("primary", "legacy_b1_4h", "legacy_base_2001_2120", "dynamic_val"):
+        if mode in ("primary", "legacy_b1_4h", "legacy_base_2001_2120", "dynamic_val", "group_b_ablation"):
             shocks = ["BASE"]
+        elif mode == "group_d_shift":
+            shocks = ["BASE", "SELLER_RETURN"]
         elif mode in ("quick", "dynamic_quick"):
             shocks = ["BASE", "SELLER_RETURN"]
         else:
@@ -931,10 +1382,14 @@ def run_backtest_batch(
             seeds = list(strategy_params.get("dev_seeds", [7, 11, 23]))
         elif mode == "legacy_base_2001_2120":
             seeds = list(range(2001, 2121))
-        elif mode == "dynamic_val":
+        elif mode in ("dynamic_val", "group_b_ablation"):
             s0 = int(strategy_params.get("validation_seeds_start", 3001))
             cnt = int(strategy_params.get("validation_seeds_count", 120))
             seeds = list(range(s0, s0 + cnt))
+        elif mode == "group_c_oos":
+            seeds = list(range(4001, 4121))
+        elif mode == "group_d_shift":
+            seeds = list(range(5001, 5065))
         else:
             s0 = int(strategy_params.get("eval_seeds_start", 1001))
             cnt = int(strategy_params.get("eval_seeds_count", 30))
@@ -946,6 +1401,12 @@ def run_backtest_batch(
             experiments = ["b1_4h_only"]
         elif mode == "legacy_base_2001_2120":
             experiments = ["legacy_4arm"]
+        elif mode == "group_b_ablation":
+            experiments = ["group_b_5arm"]
+        elif mode == "group_c_oos":
+            experiments = ["group_c_10arm"]
+        elif mode == "group_d_shift":
+            experiments = ["group_d_36job"]
         elif mode in ("dynamic_quick", "dynamic_full", "dynamic_val") or eff_market_mode == "DYNAMIC":
             experiments = ["dynamic_17"]
         else:
@@ -967,7 +1428,6 @@ def run_backtest_batch(
         raise ValueError(f"未知市场规模预设: {preset}")
 
     out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
 
     code_fingerprint = compute_code_fingerprint()
     git_info = get_git_status_info()
@@ -975,6 +1435,8 @@ def run_backtest_batch(
     # Pure economic config snapshot (excludes batch_id, output path, wall-clock, worker count!)
     economic_config_payload = {
         "engine_version": ENGINE_VERSION,
+        "audit_schema_version": AUDIT_SCHEMA_VERSION,
+        "progress_schema_version": PROGRESS_SCHEMA_VERSION,
         "market_mode": eff_market_mode,
         "mode": mode,
         "preset": preset,
@@ -1010,6 +1472,7 @@ def run_backtest_batch(
     failed_runs: dict[str, str] = {}
     jobs_by_key = {j.run_key: j for j in jobs}
 
+    # STRICT READ-ONLY --resume GUARD: validate EVERYTHING BEFORE creating/writing ANY file on disk!
     if resume:
         if not progress_file.exists():
             raise ValueError(
@@ -1018,58 +1481,76 @@ def run_backtest_batch(
         try:
             saved = _strict_json_loads(progress_file.read_text(encoding="utf-8"))
         except Exception as exc:
-            raise ValueError(f"断点检查点 progress.json 损坏或含重复键，拒绝续跑（旧产物已保留）：{exc}") from exc
+            raise ValueError(f"断点检查点 {progress_file} 损坏、含重复键或非有限值，拒绝续跑（原目录已完整保留）：{exc}") from exc
 
         if not isinstance(saved, dict):
-            raise ValueError("progress.json 根节点必须为 JSON 对象（旧产物已保留）")
+            raise ValueError(f"{progress_file} 根节点必须为 JSON 对象（原目录已完整保留）")
 
         mismatches: list[str] = []
+        if saved.get("progress_schema_version") != PROGRESS_SCHEMA_VERSION:
+            mismatches.append(
+                f"progress_schema_version: expected={PROGRESS_SCHEMA_VERSION!r}, actual={saved.get('progress_schema_version')!r} "
+                "(旧版本断点缺少 v0.4.1 动态完整性字段，拒绝直接续跑)"
+            )
         if saved.get("engine_version") != ENGINE_VERSION:
-            mismatches.append(f"engine_version: saved={saved.get('engine_version')} != current={ENGINE_VERSION}")
+            mismatches.append(f"engine_version: expected={ENGINE_VERSION!r}, actual={saved.get('engine_version')!r}")
         if saved.get("code_fingerprint") != code_fingerprint:
-            mismatches.append(f"code_fingerprint: saved={str(saved.get('code_fingerprint'))[:12]} != current={code_fingerprint[:12]}")
+            mismatches.append(f"code_fingerprint: expected={code_fingerprint}, actual={saved.get('code_fingerprint')}")
         if saved.get("config_digest") != config_digest:
-            mismatches.append(f"config_digest: saved={str(saved.get('config_digest'))[:12]} != current={config_digest[:12]}")
+            mismatches.append(f"config_digest: expected={config_digest}, actual={saved.get('config_digest')}")
         if saved.get("planned_run_keys") != planned_keys:
-            mismatches.append("planned_run_keys 不一致")
+            mismatches.append(f"planned_run_keys: expected_len={len(planned_keys)}, actual_len={len(saved.get('planned_run_keys') or [])}")
+        if saved.get("total_jobs") != len(planned_keys):
+            mismatches.append(f"total_jobs: expected={len(planned_keys)}, actual={saved.get('total_jobs')!r}")
         if mismatches:
             raise ValueError(
-                f"断点校验失败，禁止混用不同代码或配置的新旧结果（旧产物已保留，请新建批次目录）：{'; '.join(mismatches)}"
+                f"断点校验失败 [{progress_file}]，禁止混用不同版本/代码/配置的新旧结果（原目录已完整保留）：{'; '.join(mismatches)}"
             )
 
         raw_completed = saved.get("completed_runs")
         if not isinstance(raw_completed, dict):
-            raise ValueError("progress.json 缺少有效的 completed_runs 字典")
+            raise ValueError(f"{progress_file} 缺少有效的 completed_runs 字典")
         raw_failed = saved.get("failed_runs", {})
         if not isinstance(raw_failed, dict):
-            raise ValueError("progress.json 的 failed_runs 必须为字典")
+            raise ValueError(f"{progress_file} 的 failed_runs 必须为字典")
+        if saved.get("completed_count") != len(raw_completed):
+            raise ValueError(
+                f"{progress_file} 字段 completed_count 与实际记录冲突: expected={len(raw_completed)}, actual={saved.get('completed_count')!r}"
+            )
+        if saved.get("failed_count") != len(raw_failed):
+            raise ValueError(
+                f"{progress_file} 字段 failed_count 与实际记录冲突: expected={len(raw_failed)}, actual={saved.get('failed_count')!r}"
+            )
+        overlap_cf = sorted(set(raw_completed.keys()) & set(raw_failed.keys()))
+        if overlap_cf:
+            raise ValueError(f"{progress_file} 存在同时出现在 completed_runs 与 failed_runs 的运行键: {overlap_cf[:5]}")
 
         planned_set_check = set(planned_keys)
         unknown_completed = sorted(set(raw_completed.keys()) - planned_set_check)
         if unknown_completed:
-            raise ValueError(f"progress.json 存在未知或错位运行键（旧产物已保留）：{unknown_completed[:5]}")
+            raise ValueError(f"{progress_file} 存在未知或跨世界错位运行键（原目录已完整保留）：{unknown_completed[:5]}")
         unknown_failed = sorted(set(raw_failed.keys()) - planned_set_check)
         if unknown_failed:
-            raise ValueError(f"progress.json.failed_runs 存在未知运行键（旧产物已保留）：{unknown_failed[:5]}")
+            raise ValueError(f"{progress_file}.failed_runs 存在未知运行键（原目录已完整保留）：{unknown_failed[:5]}")
 
-        # Deeply validate EVERY saved completed run against independently generated world blueprint & economic identities!
-        world_cache: dict[tuple[str, int], Any] = {}
+        # Deeply validate EVERY saved completed run against independently generated world blueprint & economic/dynamic identities!
         for rk, rec in raw_completed.items():
             job_obj = jobs_by_key[rk]
-            wkey = (job_obj.shock_name, int(job_obj.master_seed))
-            if wkey not in world_cache:
-                world_cache[wkey] = generate_world_blueprint(
-                    preset=job_obj.preset,
-                    shock_name=job_obj.shock_name,
-                    master_seed=int(job_obj.master_seed),
-                    config=scenarios_cfg,
-                    market_mode=eff_market_mode,
-                )
-            _validate_resumed_run_record(rk, rec, job_obj, world_cache[wkey])
+            bp_exp = _get_cached_world(
+                preset=job_obj.preset,
+                shock_name=job_obj.shock_name,
+                master_seed=int(job_obj.master_seed),
+                scenarios_cfg=scenarios_cfg,
+                market_mode=eff_market_mode,
+                env_name=job_obj.env_name,
+                target_buyer_id=job_obj.target_buyer_id,
+            )
+            _validate_resumed_run_record(rk, rec, job_obj, bp_exp)
 
         results_by_key = dict(raw_completed)
         failed_runs = dict(raw_failed)
 
+    out_path.mkdir(parents=True, exist_ok=True)
     pending_jobs = [j for j in jobs if j.run_key not in results_by_key]
 
     def _save_progress() -> None:
@@ -1078,6 +1559,7 @@ def run_backtest_batch(
             json.dumps(
                 {
                     "batch_id": batch_id,
+                    "progress_schema_version": PROGRESS_SCHEMA_VERSION,
                     "engine_version": ENGINE_VERSION,
                     "code_fingerprint": code_fingerprint,
                     "config_digest": config_digest,
@@ -1093,6 +1575,7 @@ def run_backtest_batch(
         )
 
     workers = max(1, min(int(max_workers), len(pending_jobs) or 1))
+    save_every = max(25, len(pending_jobs) // 25) if len(pending_jobs) > 250 else 25
     if pending_jobs:
         if workers == 1:
             for idx, job in enumerate(pending_jobs, 1):
@@ -1101,7 +1584,7 @@ def run_backtest_batch(
                     failed_runs.pop(job.run_key, None)
                 except Exception as exc:
                     failed_runs[job.run_key] = f"{type(exc).__name__}: {exc}"
-                if idx % 20 == 0 or idx == len(pending_jobs):
+                if idx % save_every == 0 or idx == len(pending_jobs):
                     _save_progress()
         else:
             with ProcessPoolExecutor(max_workers=workers) as ex:
@@ -1118,7 +1601,7 @@ def run_backtest_batch(
                     except Exception as exc:
                         failed_runs[job.run_key] = f"{type(exc).__name__}: {exc}"
                     done_cnt += 1
-                    if done_cnt % 25 == 0 or done_cnt == len(pending_jobs):
+                    if done_cnt % save_every == 0 or done_cnt == len(pending_jobs):
                         _save_progress()
     else:
         _save_progress()
@@ -1208,6 +1691,8 @@ def run_backtest_batch(
     manifest = {
         "synthetic_data": True,
         "engine_version": ENGINE_VERSION,
+        "audit_schema_version": AUDIT_SCHEMA_VERSION,
+        "progress_schema_version": PROGRESS_SCHEMA_VERSION,
         "market_mode": eff_market_mode,
         "batch_id": batch_id,
         "mode": mode,
@@ -1240,8 +1725,18 @@ def run_backtest_batch(
 
 
 def _term_label(hours: float) -> str:
-    h = int(round(hours))
-    return f"{h}h"
+    """Format duration from hours without truncating half-hour terms (e.g. 1.5 -> '1.5h')."""
+    sec = int(round(float(hours) * 3600.0))
+    return format_term_label_s(sec)
+
+
+def _term_label_from_trade(trade: dict[str, Any], market_mode: str) -> str:
+    if market_mode == "DYNAMIC" and "entry_term_s" in trade:
+        return format_term_label_s(int(trade["entry_term_s"]))
+    if "initial_term_s" in trade:
+        return format_term_label_s(int(trade["initial_term_s"]))
+    term_key = "entry_term_hours" if market_mode == "DYNAMIC" else "initial_term_hours"
+    return _term_label(trade.get(term_key, trade["initial_term_hours"]))
 
 
 def _aggregate_batch_results(
@@ -1283,8 +1778,13 @@ def _aggregate_batch_results(
     is_dynamic_17 = "dynamic_17" in experiments
     is_legacy_4arm = "legacy_4arm" in experiments
     is_b1_4h_only = "b1_4h_only" in experiments
+    is_group_b = "group_b_5arm" in experiments
+    is_group_c = "group_c_10arm" in experiments
+    is_group_d = "group_d_36job" in experiments
 
-    def get_run(shock: str, seed: int, arm_id: str) -> dict[str, Any] | None:
+    def get_run(shock: str, seed: int, arm_id: str, env_name: str = "") -> dict[str, Any] | None:
+        if env_name:
+            return results_by_key.get(f"{env_name}__{shock}__s{seed}__{arm_id}")
         return results_by_key.get(f"{shock}__s{seed}__{arm_id}")
 
     def _compute_externality_row(
@@ -1350,11 +1850,23 @@ def _aggregate_batch_results(
             comp_map.setdefault(comp_id, []).append(row)
 
         # ---- Exp 1a: Single-Buyer Replacement ----
-        if "primary" in experiments or "single_buyer" in experiments or is_dynamic_17 or is_legacy_4arm or is_b1_4h_only:
+        if (
+            "primary" in experiments
+            or "single_buyer" in experiments
+            or is_dynamic_17
+            or is_legacy_4arm
+            or is_b1_4h_only
+            or is_group_b
+            or is_group_c
+        ):
             if is_b1_4h_only:
                 b_arms = [("B1_4H", "SB_B1_4H")]
             elif is_legacy_4arm:
                 b_arms = [("B1", "SB_B1"), ("B1_4H", "SB_B1_4H"), ("B2", "REF_B2_S2"), ("B3", "SB_B3")]
+            elif is_group_b:
+                b_arms = [(bc, f"SB_{bc}") for bc in GROUP_B_SINGLE_BUYER_CODES]
+            elif is_group_c:
+                b_arms = [("B2", "REF_B2_S2"), ("B4", "SB_B4"), ("B4_STATIC", "SB_B4_STATIC"), ("B4_HOLD_RATE", "SB_B4_HOLD_RATE")]
             elif is_dynamic_17:
                 b_arms = [
                     ("B1_4H", "SB_B1_4H"),
@@ -1393,8 +1905,7 @@ def _aggregate_batch_results(
                     neg_settled = sum(1 for a in settled_agents if a["net_utility_fen"] < 0)
                     tot_purch_units = sum(int(a["purchased_units"]) for _, a, _ in rows_a)
                     tot_purch_exp = sum(int(a.get("purchased_expired_units", a["expired_units"])) for _, a, _ in rows_a)
-                    term_key = "entry_term_hours" if market_mode == "DYNAMIC" else "initial_term_hours"
-                    term_counts = Counter(_term_label(t.get(term_key, t["initial_term_hours"])) for t in all_settled_trades)
+                    term_counts = Counter(_term_label_from_trade(t, market_mode) for t in all_settled_trades)
                     short_cnt = int(term_counts.get("3h", 0))
                     r_vals = [int(t["effective_remaining_s"]) for t in all_settled_trades]
 
@@ -1413,6 +1924,7 @@ def _aggregate_batch_results(
                         "settled_buy_rate": round(len(settled_agents) / n_s, 4),
                         "settled_buy_trade_count": len(all_settled_trades),
                         "initial_term_counts": {k: int(term_counts.get(k, 0)) for k in ("3h", "5h", "9h")},
+                        "exact_term_counts": dict(sorted(term_counts.items())),
                         "short_package_buy_rate": _safe_ratio(short_cnt, len(all_settled_trades), "无成功买入成交"),
                         "mean_effective_r_s": round(sum(r_vals) / len(r_vals), 1) if r_vals else None,
                         "abs_negative_utility_rate": _safe_ratio(neg_all, n_s, "无有效样本"),
@@ -1431,6 +1943,7 @@ def _aggregate_batch_results(
                 r_b3s = get_run(shock, seed, "SB_B3_SHORT")
                 r_b4 = get_run(shock, seed, "SB_B4")
                 r_b4st = get_run(shock, seed, "SB_B4_STATIC")
+                r_b4hr = get_run(shock, seed, "SB_B4_HOLD_RATE")
                 r_b42h = get_run(shock, seed, "SB_B4_2H")
 
                 if r_b2 and r_b1:
@@ -1559,6 +2072,8 @@ def _aggregate_batch_results(
                     ("SB_B4_minus_B3", r_b4, "B4", r_b3, "B3"),
                     ("SB_B4_minus_B3_SHORT", r_b4, "B4", r_b3s, "B3_SHORT"),
                     ("SB_B4_minus_B4_STATIC", r_b4, "B4", r_b4st, "B4_STATIC"),
+                    ("SB_B4_minus_B4_HOLD_RATE", r_b4, "B4", r_b4hr, "B4_HOLD_RATE"),
+                    ("SB_B4_HOLD_RATE_minus_B4_STATIC", r_b4hr, "B4_HOLD_RATE", r_b4st, "B4_STATIC"),
                     ("SB_B4_minus_B4_2H", r_b4, "B4", r_b42h, "B4_2H"),
                 ):
                     if ra and rb:
@@ -1587,8 +2102,10 @@ def _aggregate_batch_results(
                         )
 
         # ---- Exp 1b: Single-Seller Replacement ----
-        if "single_seller" in experiments or is_dynamic_17:
-            if is_dynamic_17:
+        if "single_seller" in experiments or is_dynamic_17 or is_group_c:
+            if is_group_c:
+                s_arms = [("S2", "REF_B2_S2"), ("S3", "SS_S3"), ("S4", "SS_S4")]
+            elif is_dynamic_17:
                 s_arms = [
                     ("S2", "REF_B2_S2"),
                     ("S2_D60", "SS_S2_D60"),
@@ -1679,8 +2196,21 @@ def _aggregate_batch_results(
                         )
 
         # ---- Exp 2: Market-Wide Replacement (Strict per-run integer buyer+seller==W aggregation!) ----
-        if "market_wide" in experiments or is_dynamic_17:
-            mw_arms_list = DYNAMIC_MARKET_WIDE_ARMS if is_dynamic_17 else MARKET_WIDE_ARMS
+        if "market_wide" in experiments or is_dynamic_17 or is_group_b or is_group_c:
+            if is_group_b:
+                mw_arms_list: tuple[tuple[str, str, str], ...] = (("MW_B4_2H_S4", "B4_2H", "S4"),)
+            elif is_group_c:
+                mw_arms_list = (
+                    ("MW_B0_S0", "B0", "S0"),
+                    ("MW_B2_S2", "B2", "S2"),
+                    ("MW_B4_S2", "B4", "S2"),
+                    ("MW_B2_S4", "B2", "S4"),
+                    ("MW_B4_S4", "B4", "S4"),
+                )
+            elif is_dynamic_17:
+                mw_arms_list = DYNAMIC_MARKET_WIDE_ARMS
+            else:
+                mw_arms_list = MARKET_WIDE_ARMS
             mw_stats: dict[str, dict[str, Any]] = {}
             no_trade_by_seed = {seed: get_run(shock, seed, "MW_B0_S0") for seed in seeds}
 
@@ -1769,10 +2299,9 @@ def _aggregate_batch_results(
                     w_purch_exp_total += int(r["by_contract"]["WEEKLY"].get("purchased_expired_units", 0))
                     f_delivered_total += int(r["by_contract"]["FIXED"]["delivered_units"])
                     f_purch_exp_total += int(r["by_contract"]["FIXED"].get("purchased_expired_units", 0))
-                    term_key = "entry_term_hours" if market_mode == "DYNAMIC" else "initial_term_hours"
                     for t in r.get("trades", []):
                         if t["status"] == "SETTLED" and t["contract_type"] == "WEEKLY":
-                            w_term_counts[_term_label(t.get(term_key, t["initial_term_hours"]))] += 1
+                            w_term_counts[_term_label_from_trade(t, market_mode)] += 1
 
                 w_util_vals = [r["by_contract"]["WEEKLY"]["purchased_utilization"]["value"] for _, r in runs if r["by_contract"]["WEEKLY"]["purchased_utilization"]["value"] is not None]
                 f_util_vals = [r["by_contract"]["FIXED"]["purchased_utilization"]["value"] for _, r in runs if r["by_contract"]["FIXED"]["purchased_utilization"]["value"] is not None]
@@ -1932,9 +2461,219 @@ def _aggregate_batch_results(
 
     stress_diagnosis = _build_stress_diagnosis(shocks, comparisons_by_shock, market_wide_summary)
 
+    # New v0.4.1 confirmatory primary test (Group C): 5-shock equal-weight per-seed d_s = sum_h [U_target(B4,s,h) - U_target(R,s,h)] / 5
+    primary_test_v041_5shock: dict[str, Any] | None = None
+    if is_group_c and len(shocks) == 5 and set(shocks) == set(ALL_SHOCKS):
+        per_seed_5shock: list[dict[str, Any]] = []
+        for sd in sorted(seeds):
+            tb, _ = targets_by_shock_seed[("BASE", sd)]
+            by_h: dict[str, int] = {}
+            ok_all_h = True
+            role_lbl = ""
+            for sh in ALL_SHOCKS:
+                r4 = get_run(sh, sd, "SB_B4")
+                r2 = get_run(sh, sd, "REF_B2_S2")
+                if r4 is None or r2 is None:
+                    ok_all_h = False
+                    break
+                a4 = _agent_row(r4, tb)
+                a2 = _agent_row(r2, tb)
+                role_lbl = str(a4["role"])
+                by_h[sh] = int(a4["net_utility_fen"]) - int(a2["net_utility_fen"])
+            if ok_all_h:
+                sum_d = sum(by_h.values())
+                per_seed_5shock.append(
+                    {
+                        "master_seed": sd,
+                        "agent_id": tb,
+                        "role": role_lbl,
+                        "sum_diff_fen": sum_d,
+                        "mean_diff_fen": round(sum_d / 5.0, 2),
+                        "by_shock_diff_fen": by_h,
+                    }
+                )
+        primary_test_v041_5shock = paired_bootstrap_5shock_mean(
+            per_seed_5shock,
+            n_shocks=5,
+            n_resamples=bootstrap_resamples,
+        )
+        per_shock_bonf: dict[str, Any] = {}
+        all_five_bonf_pos = True
+        for sh in ALL_SHOCKS:
+            c_sh = comparisons_by_shock.get(sh, {}).get("SB_B4_minus_B2")
+            if c_sh:
+                c99_lo = c_sh.get("ci99_low")
+                c99_hi = c_sh.get("ci99_high")
+                pos99 = (c99_lo is not None and c99_lo > 0.0)
+                if not pos99:
+                    all_five_bonf_pos = False
+                per_shock_bonf[sh] = {
+                    "mean": c_sh["mean"],
+                    "ci95_low": c_sh["ci95_low"],
+                    "ci95_high": c_sh["ci95_high"],
+                    "ci99_low": c99_lo,
+                    "ci99_high": c99_hi,
+                    "bonferroni_99_strictly_positive": pos99,
+                    "win_count": c_sh["win_count"],
+                    "tie_count": c_sh["tie_count"],
+                    "loss_count": c_sh["loss_count"],
+                }
+            else:
+                all_five_bonf_pos = False
+        primary_test_v041_5shock["per_shock_bonferroni_99"] = per_shock_bonf
+        primary_test_v041_5shock["all_five_shocks_bonferroni_99_positive"] = all_five_bonf_pos
+
+    # Group D summary across all 8 environments (D0..D4)
+    group_d_summary: dict[str, Any] | None = None
+    if is_group_d:
+        env_arm_stats: dict[str, dict[str, Any]] = {}
+        d_comp_map: dict[str, list[dict[str, Any]]] = {}
+
+        def _add_d_pair(comp_id: str, sd: int, aid: str, sa: str, sb: str, va: int, vb: int) -> None:
+            row = {
+                "shock_name": "GROUP_D",
+                "experiment": "group_d_shift",
+                "comparison": comp_id,
+                "master_seed": sd,
+                "agent_id": aid,
+                "strategy_a": sa,
+                "strategy_b": sb,
+                "a_utility_fen": int(va),
+                "b_utility_fen": int(vb),
+                "diff_fen": int(va) - int(vb),
+            }
+            paired_rows.append(row)
+            d_comp_map.setdefault(comp_id, []).append(row)
+
+        for env_name, env_shock, arm_specs in GROUP_D_ENV_SPECS:
+            e_map: dict[str, Any] = {}
+            for arm_id, _, _, _, _, _ in arm_specs:
+                runs_e = [get_run(env_shock, sd, arm_id, env_name=env_name) for sd in sorted(seeds)]
+                runs_e = [r for r in runs_e if r is not None]
+                if not runs_e:
+                    continue
+                n_e = len(runs_e)
+                e_map[arm_id] = {
+                    "n_seeds": n_e,
+                    "mean_welfare_fen": round(sum(int(r["welfare_fen"]) for r in runs_e) / n_e, 2),
+                    "mean_buyer_total_utility_fen": round(sum(int(r["by_side"]["BUYER"]["utility_sum_fen"]) for r in runs_e) / n_e, 2),
+                    "mean_seller_total_utility_fen": round(sum(int(r["by_side"]["SELLER"]["utility_sum_fen"]) for r in runs_e) / n_e, 2),
+                    "mean_settled_count": round(sum(int(r["market_metrics"]["settled_count"]) for r in runs_e) / n_e, 2),
+                    "mean_tasks_completed": round(sum(int(r["market_metrics"]["tasks_completed"]) for r in runs_e) / n_e, 2),
+                }
+            env_arm_stats[env_name] = e_map
+
+        for sd in sorted(seeds):
+            tb, ts = select_target_agents(preset, sd, scenarios_cfg, market_mode=market_mode)
+            # D1 wrong prior comparisons vs D0 & R
+            d0_r = get_run("BASE", sd, "REF_B2_S2", env_name="D0_BASE")
+            d0_b4 = get_run("BASE", sd, "SB_B4", env_name="D0_BASE")
+            d0_hr = get_run("BASE", sd, "SB_B4_HOLD_RATE", env_name="D0_BASE")
+            d0_us = get_run("BASE", sd, "SB_B4_UNIFORM_START", env_name="D0_BASE")
+            d1_b4 = get_run("BASE", sd, "SB_B4", env_name="D1_WRONG_PRIOR")
+            d1_hr = get_run("BASE", sd, "SB_B4_HOLD_RATE", env_name="D1_WRONG_PRIOR")
+            if d1_b4 and d1_hr:
+                _add_d_pair("D1_B4_minus_HOLD_RATE", sd, tb, "D1:B4", "D1:B4_HOLD_RATE", _agent_row(d1_b4, tb)["net_utility_fen"], _agent_row(d1_hr, tb)["net_utility_fen"])
+            if d1_b4 and d0_b4:
+                _add_d_pair("D1_B4_minus_D0_B4", sd, tb, "D1:B4", "D0:B4", _agent_row(d1_b4, tb)["net_utility_fen"], _agent_row(d0_b4, tb)["net_utility_fen"])
+            if d1_hr and d0_hr:
+                _add_d_pair("D1_HOLD_RATE_minus_D0_HOLD_RATE", sd, tb, "D1:B4_HOLD_RATE", "D0:B4_HOLD_RATE", _agent_row(d1_hr, tb)["net_utility_fen"], _agent_row(d0_hr, tb)["net_utility_fen"])
+            if d1_b4 and d0_r:
+                _add_d_pair("D1_B4_minus_D0_R", sd, tb, "D1:B4", "D0:B2", _agent_row(d1_b4, tb)["net_utility_fen"], _agent_row(d0_r, tb)["net_utility_fen"])
+            if d1_hr and d0_r:
+                _add_d_pair("D1_HOLD_RATE_minus_D0_R", sd, tb, "D1:B4_HOLD_RATE", "D0:B2", _agent_row(d1_hr, tb)["net_utility_fen"], _agent_row(d0_r, tb)["net_utility_fen"])
+            if d1_b4 and d0_us:
+                _add_d_pair("D1_B4_minus_D0_UNIFORM_START", sd, tb, "D1:B4", "D0:B4_UNIFORM_START", _agent_row(d1_b4, tb)["net_utility_fen"], _agent_row(d0_us, tb)["net_utility_fen"])
+            if d1_b4 and d0_b4 and d1_hr and d0_hr:
+                loss_b4 = int(_agent_row(d1_b4, tb)["net_utility_fen"]) - int(_agent_row(d0_b4, tb)["net_utility_fen"])
+                loss_hr = int(_agent_row(d1_hr, tb)["net_utility_fen"]) - int(_agent_row(d0_hr, tb)["net_utility_fen"])
+                _add_d_pair("D1_DiD_online_mitigation", sd, tb, "D1-D0:B4", "D1-D0:HOLD_RATE", loss_b4, loss_hr)
+
+            # D2 supply/demand half vs D0
+            d0_m = get_run("BASE", sd, "MW_B4_S4", env_name="D0_BASE")
+            d0_n = get_run("BASE", sd, "MW_B0_S0", env_name="D0_BASE")
+            for env_d2, tag_d2 in (("D2_SUPPLY_HALF", "D2S"), ("D2_DEMAND_HALF", "D2D")):
+                r_m = get_run("BASE", sd, "MW_B4_S4", env_name=env_d2)
+                r_r = get_run("BASE", sd, "REF_B2_S2", env_name=env_d2)
+                r_n = get_run("BASE", sd, "MW_B0_S0", env_name=env_d2)
+                if r_m and r_r:
+                    _add_d_pair(f"{tag_d2}_M_minus_R", sd, "MARKET", f"{tag_d2}:M", f"{tag_d2}:R", r_m["welfare_fen"], r_r["welfare_fen"])
+                if r_m and r_n:
+                    _add_d_pair(f"{tag_d2}_M_minus_N", sd, "MARKET", f"{tag_d2}:M", f"{tag_d2}:N", r_m["welfare_fen"], r_n["welfare_fen"])
+                if r_r and r_n:
+                    _add_d_pair(f"{tag_d2}_R_minus_N", sd, "MARKET", f"{tag_d2}:R", f"{tag_d2}:N", r_r["welfare_fen"], r_n["welfare_fen"])
+
+            # D3 ultrashort grid gain comparisons vs D0
+            d0_2h = get_run("BASE", sd, "SB_B4_2H", env_name="D0_BASE")
+            d0_g2 = get_run("BASE", sd, "MW_B4_2H_S4", env_name="D0_BASE")
+            d3_b4 = get_run("BASE", sd, "SB_B4", env_name="D3_ULTRASHORT")
+            d3_2h = get_run("BASE", sd, "SB_B4_2H", env_name="D3_ULTRASHORT")
+            d3_m = get_run("BASE", sd, "MW_B4_S4", env_name="D3_ULTRASHORT")
+            d3_g2 = get_run("BASE", sd, "MW_B4_2H_S4", env_name="D3_ULTRASHORT")
+            d3_r = get_run("BASE", sd, "REF_B2_S2", env_name="D3_ULTRASHORT")
+            if d0_b4 and d0_2h:
+                _add_d_pair("D0_SB_B4_minus_B4_2H", sd, tb, "D0:B4", "D0:B4_2H", _agent_row(d0_b4, tb)["net_utility_fen"], _agent_row(d0_2h, tb)["net_utility_fen"])
+            if d3_b4 and d3_2h:
+                _add_d_pair("D3_SB_B4_minus_B4_2H", sd, tb, "D3:B4", "D3:B4_2H", _agent_row(d3_b4, tb)["net_utility_fen"], _agent_row(d3_2h, tb)["net_utility_fen"])
+            if d3_b4 and d3_2h and d0_b4 and d0_2h:
+                g_d3 = int(_agent_row(d3_b4, tb)["net_utility_fen"]) - int(_agent_row(d3_2h, tb)["net_utility_fen"])
+                g_d0 = int(_agent_row(d0_b4, tb)["net_utility_fen"]) - int(_agent_row(d0_2h, tb)["net_utility_fen"])
+                _add_d_pair("D3_vs_D0_SB_grid_DiD", sd, tb, "D3:B4-B4_2H", "D0:B4-B4_2H", g_d3, g_d0)
+            if d0_m and d0_g2:
+                _add_d_pair("D0_M_minus_G2", sd, "MARKET", "D0:M", "D0:G2", d0_m["welfare_fen"], d0_g2["welfare_fen"])
+            if d3_m and d3_g2:
+                _add_d_pair("D3_M_minus_G2", sd, "MARKET", "D3:M", "D3:G2", d3_m["welfare_fen"], d3_g2["welfare_fen"])
+            if d3_m and d3_g2 and d0_m and d0_g2:
+                _add_d_pair("D3_vs_D0_MW_grid_DiD", sd, "MARKET", "D3:M-G2", "D0:M-G2", int(d3_m["welfare_fen"]) - int(d3_g2["welfare_fen"]), int(d0_m["welfare_fen"]) - int(d0_g2["welfare_fen"]))
+            if d3_m and d3_r:
+                _add_d_pair("D3_M_minus_R", sd, "MARKET", "D3:M", "D3:R", d3_m["welfare_fen"], d3_r["welfare_fen"])
+
+            # D4 delayed buyer 2x2 comparisons
+            sr_r = get_run("SELLER_RETURN", sd, "REF_B2_S2", env_name="D4_SELLER_RETURN")
+            sr_s4 = get_run("SELLER_RETURN", sd, "SS_S4", env_name="D4_SELLER_RETURN")
+            sr_m = get_run("SELLER_RETURN", sd, "MW_B4_S4", env_name="D4_SELLER_RETURN")
+            db_r = get_run("BASE", sd, "REF_B2_S2", env_name="D4_DELAY_BASE")
+            db_s4 = get_run("BASE", sd, "SS_S4", env_name="D4_DELAY_BASE")
+            db_m = get_run("BASE", sd, "MW_B4_S4", env_name="D4_DELAY_BASE")
+            ds_r = get_run("SELLER_RETURN", sd, "REF_B2_S2", env_name="D4_DELAY_SELLER_RETURN")
+            ds_s4 = get_run("SELLER_RETURN", sd, "SS_S4", env_name="D4_DELAY_SELLER_RETURN")
+            ds_m = get_run("SELLER_RETURN", sd, "MW_B4_S4", env_name="D4_DELAY_SELLER_RETURN")
+            if sr_s4 and sr_r:
+                _add_d_pair("D4_SR_S4_minus_S2", sd, ts, "SR:S4", "SR:S2", _agent_row(sr_s4, ts)["net_utility_fen"], _agent_row(sr_r, ts)["net_utility_fen"])
+            if ds_s4 and ds_r:
+                _add_d_pair("D4_DELAY_SR_S4_minus_S2", sd, ts, "DELAY_SR:S4", "DELAY_SR:S2", _agent_row(ds_s4, ts)["net_utility_fen"], _agent_row(ds_r, ts)["net_utility_fen"])
+            if ds_s4 and ds_r and sr_s4 and sr_r:
+                diff_del = int(_agent_row(ds_s4, ts)["net_utility_fen"]) - int(_agent_row(ds_r, ts)["net_utility_fen"])
+                diff_nod = int(_agent_row(sr_s4, ts)["net_utility_fen"]) - int(_agent_row(sr_r, ts)["net_utility_fen"])
+                _add_d_pair("D4_DELAY_vs_NODELAY_SR_S4_minus_S2_DiD", sd, ts, "DELAY_SR:S4-S2", "SR:S4-S2", diff_del, diff_nod)
+            if db_s4 and db_r:
+                _add_d_pair("D4_DELAY_BASE_S4_minus_S2", sd, ts, "DELAY_BASE:S4", "DELAY_BASE:S2", _agent_row(db_s4, ts)["net_utility_fen"], _agent_row(db_r, ts)["net_utility_fen"])
+            if ds_m and ds_r:
+                _add_d_pair("D4_DELAY_SR_M_minus_R", sd, "MARKET", "DELAY_SR:M", "DELAY_SR:R", ds_m["welfare_fen"], ds_r["welfare_fen"])
+            if sr_m and sr_r:
+                _add_d_pair("D4_SR_M_minus_R", sd, "MARKET", "SR:M", "SR:R", sr_m["welfare_fen"], sr_r["welfare_fen"])
+            if db_m and db_r:
+                _add_d_pair("D4_DELAY_BASE_M_minus_R", sd, "MARKET", "DELAY_BASE:M", "DELAY_BASE:R", db_m["welfare_fen"], db_r["welfare_fen"])
+
+        group_d_summary = {
+            "env_arm_stats": env_arm_stats,
+            "comparisons": {
+                cid: paired_bootstrap_summary(
+                    rows,
+                    n_resamples=bootstrap_resamples,
+                    bootstrap_seed=derive_seed(20261231, "GROUP_D", cid),
+                    rate_label=("总福利低于对照比例" if rows and rows[0]["agent_id"] == "MARKET" else "相对跑输率 (ΔU<0)"),
+                    unified_v04_rule=unified_v04_bootstrap,
+                )
+                for cid, rows in d_comp_map.items()
+            },
+        }
+
     return {
         "synthetic_data": True,
         "engine_version": ENGINE_VERSION,
+        "audit_schema_version": AUDIT_SCHEMA_VERSION,
+        "progress_schema_version": PROGRESS_SCHEMA_VERSION,
         "market_mode": market_mode,
         "code_version": git_info["git_head"],
         "git_dirty": git_info["git_dirty"],
@@ -1962,6 +2701,7 @@ def _aggregate_batch_results(
         "elapsed_total_s": elapsed_total_s,
         "primary_test_b2_vs_b1_base": primary_test,
         "primary_test_b4_vs_b2_base": primary_test_b4,
+        "primary_test_v041_5shock_b4_vs_b2": primary_test_v041_5shock,
         "primary_pairs": primary_pairs,
         "primary_decomposition": primary_b4_decomposition if market_mode == "DYNAMIC" else primary_decomposition,
         "primary_decomposition_b2_vs_b1": primary_decomposition,
@@ -1974,6 +2714,7 @@ def _aggregate_batch_results(
         "externalities_by_shock": externalities_by_shock,
         "markdown_diagnostics_by_shock": markdown_diagnostics_by_shock,
         "shock_vs_base_did": shock_vs_base_did,
+        "group_d_summary": group_d_summary,
         "stress_diagnosis": stress_diagnosis,
         "paired_rows": paired_rows,
     }
@@ -2064,6 +2805,7 @@ def _build_shock_vs_base_did(
         "SB_B4_minus_B2",
         "SB_B4_minus_B1_4H",
         "SB_B4_minus_B4_STATIC",
+        "SB_B4_minus_B4_HOLD_RATE",
         "SS_S2_minus_S1",
         "SS_S3_minus_S2",
         "SS_S2_minus_S0",
@@ -2211,6 +2953,7 @@ def _write_runs_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, di
         "in_trading_task_value_fen", "post_close_task_value_fen",
         "unique_locked_lots_count", "unique_settled_lots_count",
         "unique_locked_buyers_count", "unique_settled_buyers_count",
+        "env_name",
     ]
     out_rows = []
     for job in jobs:
@@ -2291,6 +3034,7 @@ def _write_runs_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, di
                 "unique_settled_lots_count": d4.get("unique_settled_lots_count", 0),
                 "unique_locked_buyers_count": d4.get("unique_locked_buyers_count", 0),
                 "unique_settled_buyers_count": d4.get("unique_settled_buyers_count", 0),
+                "env_name": r.get("env_name", ""),
             }
         )
     _atomic_write_csv(path, fields, out_rows)
@@ -2401,6 +3145,11 @@ def _write_intraday_15m_csv(path: Path, jobs: list[RunJob], results_by_key: dict
         "opp_crossed_locked", "opp_price_not_crossing", "opp_term_incompatible",
         "opp_one_sided_only", "opp_contract_mismatch", "opp_cancel_or_reprice",
         "cancels_reprices", "locks", "settled", "delivery_failed", "failed_by_reason_json",
+        "cumulative_entered_buyers", "cumulative_entered_sellers",
+        "acting_buyers_in_bin", "acting_sellers_in_bin",
+        "eligible_buyers_in_bin", "eligible_sellers_in_bin",
+        "resting_order_buyers_in_bin", "resting_order_sellers_in_bin",
+        "spread_samples_count", "spread_zero_count", "uncrossed_spread_samples_count",
     ]
     out_rows = []
     for job in jobs:
@@ -2439,6 +3188,17 @@ def _write_intraday_15m_csv(path: Path, jobs: list[RunJob], results_by_key: dict
                     "settled": b["settled"],
                     "delivery_failed": b["delivery_failed"],
                     "failed_by_reason_json": json.dumps(b.get("failed_by_reason", {}), ensure_ascii=False, sort_keys=True),
+                    "cumulative_entered_buyers": b.get("cumulative_entered_buyers", b["active_buyers"]),
+                    "cumulative_entered_sellers": b.get("cumulative_entered_sellers", b["active_sellers"]),
+                    "acting_buyers_in_bin": b.get("acting_buyers_in_bin", 0),
+                    "acting_sellers_in_bin": b.get("acting_sellers_in_bin", 0),
+                    "eligible_buyers_in_bin": b.get("eligible_buyers_in_bin", 0),
+                    "eligible_sellers_in_bin": b.get("eligible_sellers_in_bin", 0),
+                    "resting_order_buyers_in_bin": b.get("resting_order_buyers_in_bin", 0),
+                    "resting_order_sellers_in_bin": b.get("resting_order_sellers_in_bin", 0),
+                    "spread_samples_count": b.get("spread_samples_count", 0),
+                    "spread_zero_count": b.get("spread_zero_count", 0),
+                    "uncrossed_spread_samples_count": b.get("uncrossed_spread_samples_count", 0),
                 }
             )
     _atomic_write_csv(path, fields, out_rows)
@@ -2449,6 +3209,7 @@ def _write_shock_windows_csv(path: Path, jobs: list[RunJob], results_by_key: dic
         "run_key", "shock_name", "master_seed", "arm_id",
         "scope", "phase", "present_agents", "locks", "settled", "delivery_failed",
         "order_actions_json", "opportunities_json", "repricing_testable", "repricing_note",
+        "true_repricing_testable", "affected_exposure_json",
     ]
     out_rows = []
     for job in jobs:
@@ -2456,6 +3217,8 @@ def _write_shock_windows_csv(path: Path, jobs: list[RunJob], results_by_key: dic
         if not r:
             continue
         swa = r.get("shock_window_activity") or {}
+        exp_raw = swa.get("affected_agent_exposure") or {}
+        exp_compact = {k: v for k, v in exp_raw.items() if k != "per_agent"}
         for scope in ("market_wide", "affected_agents"):
             pmap = swa.get(scope) or {}
             for ph, pinfo in pmap.items():
@@ -2475,6 +3238,8 @@ def _write_shock_windows_csv(path: Path, jobs: list[RunJob], results_by_key: dic
                         "opportunities_json": json.dumps(pinfo.get("opportunities_by_category", {}), ensure_ascii=False, sort_keys=True),
                         "repricing_testable": swa.get("repricing_testable", False),
                         "repricing_note": swa.get("repricing_note") or "",
+                        "true_repricing_testable": swa.get("true_repricing_testable", False),
+                        "affected_exposure_json": json.dumps(exp_compact, ensure_ascii=False, sort_keys=True) if scope == "affected_agents" else "{}",
                     }
                 )
     _atomic_write_csv(path, fields, out_rows)

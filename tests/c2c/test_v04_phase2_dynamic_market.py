@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,7 +21,8 @@ from tokenx.c2c.sim.strategies import build_strategy
 from tokenx.c2c.sim.workload import generate_world_blueprint
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-V032_FULL_DIR = REPO_ROOT / "data" / "c2c" / "backtests" / "v032-20261231T130607Z-40-full"
+_V032_FULL_ENV = os.environ.get("TOKENX_V032_FULL_DIR", "")
+V032_FULL_DIR = Path(_V032_FULL_ENV) if _V032_FULL_ENV else (REPO_ROOT / "data" / "c2c" / "backtests" / "v032-20261231T130607Z-40-full")
 
 
 class TestV04Phase2DynamicMarket(unittest.TestCase):

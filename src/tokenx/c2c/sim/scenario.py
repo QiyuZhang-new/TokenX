@@ -87,6 +87,10 @@ def load_experiment_protocol() -> dict[str, Any]:
     return json.loads((CONFIG_DIR / "experiment_protocol_v04.json").read_text(encoding="utf-8"))
 
 
+def load_experiment_protocol_v041() -> dict[str, Any]:
+    return json.loads((CONFIG_DIR / "experiment_protocol_v041.json").read_text(encoding="utf-8"))
+
+
 @dataclass(frozen=True)
 class InitialLotSpec:
     lot_id: str
