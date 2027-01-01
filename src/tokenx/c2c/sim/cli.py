@@ -1,4 +1,4 @@
-"""Command-line interface for TokenX v0.3.2 simulation, paired backtesting, replay, and demo server."""
+"""Command-line interface for TokenX v0.4.0 simulation, LEGACY/DYNAMIC paired backtesting, replay, and demo server."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any
 from tokenx.c2c.sim.engine import SimulationEngine
 from tokenx.c2c.sim.experiment import ALL_SHOCKS, run_backtest_batch
 from tokenx.c2c.sim.rng import ENGINE_VERSION
-from tokenx.c2c.sim.scenario import load_scenarios_config, load_strategy_params
+from tokenx.c2c.sim.scenario import load_experiment_protocol, load_scenarios_config, load_strategy_params
 from tokenx.c2c.sim.strategies import build_strategy
 from tokenx.c2c.sim.workload import generate_world_blueprint
 
@@ -49,7 +49,7 @@ def _check_batch_exit(tag: str, summary: dict[str, Any], out_dir: Path) -> int:
 
 
 def _cmd_backtest_quick(args: argparse.Namespace) -> int:
-    params = load_strategy_params()
+    params = load_strategy_params("LEGACY")
     seeds = _parse_seeds(args.seeds) if args.seeds else list(params.get("dev_seeds", [7, 11, 23]))
     shocks = [s.strip() for s in args.shocks.split(",") if s.strip()] if args.shocks else ["BASE", "SELLER_RETURN"]
     out_dir = Path(args.out_dir)
@@ -57,6 +57,7 @@ def _cmd_backtest_quick(args: argparse.Namespace) -> int:
         summary = run_backtest_batch(
             batch_id=args.batch_id or out_dir.name,
             mode="quick",
+            market_mode="LEGACY",
             out_dir=out_dir,
             preset=args.preset,
             shocks=shocks,
@@ -81,13 +82,14 @@ def _cmd_backtest_quick(args: argparse.Namespace) -> int:
 
 
 def _cmd_backtest_primary(args: argparse.Namespace) -> int:
-    params = load_strategy_params()
+    params = load_strategy_params("LEGACY")
     seeds = _parse_seeds(args.seeds) if args.seeds else _default_eval_seeds(params)
     out_dir = Path(args.out_dir)
     try:
         summary = run_backtest_batch(
             batch_id=args.batch_id or out_dir.name,
             mode="primary",
+            market_mode="LEGACY",
             out_dir=out_dir,
             preset=args.preset,
             shocks=["BASE"],
@@ -114,7 +116,7 @@ def _cmd_backtest_primary(args: argparse.Namespace) -> int:
 
 
 def _cmd_backtest_full(args: argparse.Namespace) -> int:
-    params = load_strategy_params()
+    params = load_strategy_params("LEGACY")
     seeds = _parse_seeds(args.seeds) if args.seeds else _default_eval_seeds(params)
     shocks = [s.strip() for s in args.shocks.split(",") if s.strip()] if args.shocks else list(ALL_SHOCKS)
     experiments = [e.strip() for e in args.experiments.split(",") if e.strip()]
@@ -123,6 +125,7 @@ def _cmd_backtest_full(args: argparse.Namespace) -> int:
         summary = run_backtest_batch(
             batch_id=args.batch_id or out_dir.name,
             mode="full",
+            market_mode="LEGACY",
             out_dir=out_dir,
             preset=args.preset,
             shocks=shocks,
@@ -152,14 +155,125 @@ def _cmd_backtest_full(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_backtest_stage(args: argparse.Namespace) -> int:
+    """Unified runner for v0.4 stage batches: legacy_b1_4h, legacy_base_2001_2120, dynamic_quick, dynamic_full, dynamic_val."""
+    stage = args.stage
+    mode_map = {
+        "legacy_b1_4h": ("legacy_b1_4h", "LEGACY", ["BASE"], list(range(1001, 1031)), ["b1_4h_only"], False),
+        "legacy_base_2001_2120": ("legacy_base_2001_2120", "LEGACY", ["BASE"], list(range(2001, 2121)), ["legacy_4arm"], False),
+        "dynamic_quick": ("dynamic_quick", "DYNAMIC", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["dynamic_17"], True),
+        "dynamic_full": ("dynamic_full", "DYNAMIC", list(ALL_SHOCKS), list(range(1001, 1031)), ["dynamic_17"], True),
+        "dynamic_val": ("dynamic_val", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["dynamic_17"], True),
+    }
+    mode, mmode, def_shocks, def_seeds, def_exps, def_abl = mode_map[stage]
+    shocks = [s.strip() for s in args.shocks.split(",") if s.strip()] if args.shocks else def_shocks
+    seeds = _parse_seeds(args.seeds) if args.seeds else def_seeds
+    out_dir = Path(args.out_dir)
+    try:
+        summary = run_backtest_batch(
+            batch_id=args.batch_id or out_dir.name,
+            mode=mode,
+            market_mode=mmode,
+            out_dir=out_dir,
+            preset=args.preset,
+            shocks=shocks,
+            seeds=seeds,
+            experiments=def_exps,
+            include_ablations=def_abl,
+            max_workers=args.workers,
+            resume=args.resume,
+        )
+    except Exception as exc:
+        print(f"[{stage}] 失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+    rc = _check_batch_exit(stage, summary, out_dir)
+    if rc != 0:
+        return rc
+    print(
+        f"[{stage}] v{ENGINE_VERSION} ({mmode}) 完成：runs={summary['completed_runs']} "
+        f"failed={len(summary.get('failed_runs', {}))} early_violations={summary.get('early_entry_violation_total', 0)} "
+        f"elapsed={summary['elapsed_total_s']}s out={out_dir}"
+    )
+    pt4 = summary.get("primary_test_b4_vs_b2_base")
+    if pt4:
+        print(
+            f"  DYNAMIC BASE 主检验 B4-B2 (n={pt4.get('n_seeds')}): mean={pt4.get('mean')}分 "
+            f"95%CI=[{pt4.get('ci95_low')}, {pt4.get('ci95_high')}] W/T/L={pt4.get('win_count')}/{pt4.get('tie_count')}/{pt4.get('loss_count')}"
+        )
+    return 0
+
+
+def _cmd_backtest_v04_suite(args: argparse.Namespace) -> int:
+    """One-click runner executing all 8 formal batches (7,464 runs total) under a versioned root directory."""
+    proto = load_experiment_protocol()
+    out_root = Path(args.out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    batch_order = [
+        ("legacy_quick", "quick", "LEGACY", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["single_buyer", "single_seller", "market_wide"], False),
+        ("legacy_primary", "primary", "LEGACY", ["BASE"], list(range(1001, 1031)), ["primary"], False),
+        ("legacy_full", "full", "LEGACY", list(ALL_SHOCKS), list(range(1001, 1031)), ["single_buyer", "single_seller", "market_wide"], True),
+        ("legacy_b1_4h", "legacy_b1_4h", "LEGACY", ["BASE"], list(range(1001, 1031)), ["b1_4h_only"], False),
+        ("legacy_base_2001_2120", "legacy_base_2001_2120", "LEGACY", ["BASE"], list(range(2001, 2121)), ["legacy_4arm"], False),
+        ("dynamic_quick", "dynamic_quick", "DYNAMIC", ["BASE", "SELLER_RETURN"], [7, 11, 23], ["dynamic_17"], True),
+        ("dynamic_full_1001_1030", "dynamic_full", "DYNAMIC", list(ALL_SHOCKS), list(range(1001, 1031)), ["dynamic_17"], True),
+        ("dynamic_val_3001_3120", "dynamic_val", "DYNAMIC", ["BASE"], list(range(3001, 3121)), ["dynamic_17"], True),
+    ]
+    selected = {x.strip() for x in args.only.split(",") if x.strip()} if args.only else None
+    total_done = 0
+    suite_index: dict[str, Any] = {"engine_version": ENGINE_VERSION, "protocol_version": proto["protocol_version"], "batches": {}}
+    for bkey, mode, mmode, shocks, seeds, exps, abl in batch_order:
+        if selected is not None and bkey not in selected:
+            continue
+        bdir = out_root / bkey
+        print(f"=== [v04-suite] Running {bkey} ({mmode}, mode={mode}, workers={args.workers}, resume={args.resume}) ===", flush=True)
+        summary = run_backtest_batch(
+            batch_id=f"{out_root.name}-{bkey}",
+            mode=mode,
+            market_mode=mmode,
+            out_dir=bdir,
+            preset=args.preset,
+            shocks=shocks,
+            seeds=seeds,
+            experiments=exps,
+            include_ablations=abl,
+            max_workers=args.workers,
+            resume=args.resume and (bdir / "progress.json").exists(),
+        )
+        rc = _check_batch_exit(bkey, summary, bdir)
+        if rc != 0:
+            return rc
+        total_done += int(summary["completed_runs"])
+        suite_index["batches"][bkey] = {
+            "dir": bkey,
+            "market_mode": mmode,
+            "mode": mode,
+            "completed_runs": summary["completed_runs"],
+            "elapsed_total_s": summary["elapsed_total_s"],
+            "validation_ok": summary["validation_ok"],
+            "code_fingerprint": summary["code_fingerprint"],
+            "config_digest": summary["config_digest"],
+        }
+        print(
+            f"  -> {bkey} DONE: runs={summary['completed_runs']} elapsed={summary['elapsed_total_s']}s",
+            flush=True,
+        )
+    suite_index["total_completed_runs"] = total_done
+    (out_root / "suite_manifest.json").write_text(json.dumps(suite_index, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"[v04-suite] ALL DONE: total_runs={total_done} root={out_root}")
+    return 0
+
+
 def _cmd_replay(args: argparse.Namespace) -> int:
-    scenarios_cfg = load_scenarios_config()
-    params = load_strategy_params()
+    mmode = str(args.market_mode or "LEGACY").strip().upper()
+    scenarios_cfg = load_scenarios_config(mmode)
+    params = load_strategy_params(mmode)
     bp = generate_world_blueprint(
         preset=args.preset,
         shock_name=args.shock,
         master_seed=args.seed,
         config=scenarios_cfg,
+        market_mode=mmode,
     )
     strategies = {
         a.agent_id: build_strategy(args.bg_buyer if a.side == "BUYER" else args.bg_seller)
@@ -191,6 +305,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
     out: dict[str, Any] = {
         "engine_version": ENGINE_VERSION,
+        "market_mode": bp.market_mode,
         "preset": bp.preset,
         "shock_name": bp.shock_name,
         "master_seed": bp.master_seed,
@@ -229,7 +344,7 @@ def _cmd_sim_demo(args: argparse.Namespace) -> int:
         f"  - 主交易终端数据库: {db_path}\n"
         f"  - 仿真运行目录:     {args.sim_dir}\n"
         f"  - 回测结果目录:     {args.backtest_dir}\n"
-        f"  打开浏览器后可直接点击顶部「仿真与回测」页签，一键运行 12/24 人市场回放或配对实验。"
+        f"  打开浏览器后可直接点击顶部「仿真与回测」页签，选择 LEGACY / DYNAMIC 与 B4/S4 一键仿真或回测对照。"
     )
     app = create_app(db_path=db_path, sim_runs_dir=args.sim_dir, backtests_dir=args.backtest_dir)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
@@ -241,7 +356,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="tokenx-sim", description=f"TokenX v{ENGINE_VERSION} 多主体市场仿真与配对回测 CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_q = sub.add_parser("backtest-quick", help="快速开发种子配对回测")
+    p_q = sub.add_parser("backtest-quick", help="LEGACY 快速开发种子配对回测")
     p_q.add_argument("--preset", default="standard")
     p_q.add_argument("--shocks", default="BASE,SELLER_RETURN")
     p_q.add_argument("--seeds", default="")
@@ -251,7 +366,7 @@ def main(argv: list[str] | None = None) -> int:
     p_q.add_argument("--resume", action="store_true")
     p_q.set_defaults(func=_cmd_backtest_quick)
 
-    p_p = sub.add_parser("backtest", help="BASE 30 评估种子主检验 B2 vs B1")
+    p_p = sub.add_parser("backtest", help="LEGACY BASE 30 评估种子主检验 B2 vs B1")
     p_p.add_argument("--preset", default="standard")
     p_p.add_argument("--seeds", default="")
     p_p.add_argument("--out-dir", default="data/c2c/backtests/primary_base_30")
@@ -260,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     p_p.add_argument("--resume", action="store_true")
     p_p.set_defaults(func=_cmd_backtest_primary)
 
-    p_f = sub.add_parser("backtest-full", help="完整多情景、单主体+全市场+消融配对回测")
+    p_f = sub.add_parser("backtest-full", help="LEGACY 完整多情景、单主体+全市场+消融配对回测")
     p_f.add_argument("--preset", default="standard")
     p_f.add_argument("--shocks", default=",".join(ALL_SHOCKS))
     p_f.add_argument("--seeds", default="")
@@ -272,7 +387,27 @@ def main(argv: list[str] | None = None) -> int:
     p_f.add_argument("--resume", action="store_true")
     p_f.set_defaults(func=_cmd_backtest_full)
 
-    p_r = sub.add_parser("replay", help="按种子与策略精确重放单轮仿真")
+    p_st = sub.add_parser("backtest-stage", help="运行 v0.4 分阶段批次 (legacy_b1_4h / legacy_base_2001_2120 / dynamic_quick / dynamic_full / dynamic_val)")
+    p_st.add_argument("--stage", required=True, choices=["legacy_b1_4h", "legacy_base_2001_2120", "dynamic_quick", "dynamic_full", "dynamic_val"])
+    p_st.add_argument("--preset", default="standard")
+    p_st.add_argument("--shocks", default="")
+    p_st.add_argument("--seeds", default="")
+    p_st.add_argument("--out-dir", required=True)
+    p_st.add_argument("--batch-id", default="")
+    p_st.add_argument("--workers", type=int, default=default_workers)
+    p_st.add_argument("--resume", action="store_true")
+    p_st.set_defaults(func=_cmd_backtest_stage)
+
+    p_su = sub.add_parser("backtest-v04-suite", help="一键执行 v0.4.0 全部 8 批次 7,464 轮正式回测（支持 --only / --workers / --resume）")
+    p_su.add_argument("--preset", default="standard")
+    p_su.add_argument("--out-dir", required=True)
+    p_su.add_argument("--only", default="", help="可选逗号分隔批次子集")
+    p_su.add_argument("--workers", type=int, default=default_workers)
+    p_su.add_argument("--resume", action="store_true")
+    p_su.set_defaults(func=_cmd_backtest_v04_suite)
+
+    p_r = sub.add_parser("replay", help="按市场模式、种子与策略精确重放单轮仿真")
+    p_r.add_argument("--market-mode", default="LEGACY", choices=["LEGACY", "DYNAMIC"])
     p_r.add_argument("--preset", default="standard")
     p_r.add_argument("--shock", default="BASE")
     p_r.add_argument("--seed", type=int, required=True)

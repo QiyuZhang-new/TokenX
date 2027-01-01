@@ -1,4 +1,4 @@
-"""Exogenous world blueprint, task opportunity generator, and delivery quality streams."""
+"""Exogenous world blueprint, task opportunity generator, and delivery quality streams (LEGACY & DYNAMIC)."""
 
 from __future__ import annotations
 
@@ -30,26 +30,85 @@ def _pick_weighted(u: float, outcomes: list[dict[str, Any]]) -> dict[str, Any]:
     return outcomes[-1]
 
 
+def _legacy_agent_digest_dict(a: AgentProfile) -> dict[str, Any]:
+    """Preserve exact v0.3.2 LEGACY input_digest schema (excludes v0.4 optional fields when None)."""
+    d = asdict(a)
+    d.pop("entry_wave", None)
+    for l in d["initial_lots"]:
+        l.pop("available_at_s", None)
+    return d
+
+
+def _assign_dynamic_entry_waves(
+    roster_specs: list[tuple[str, str, str]],
+    *,
+    num_waves: int,
+    master_seed: int,
+    version: str,
+    preset: str,
+    roles_cfg: dict[str, Any],
+) -> dict[str, int]:
+    """Stratified balanced random wave assignment by (contract_type, side) balancing roles without pinning IDs."""
+    by_stratum_role: dict[tuple[str, str, str], list[str]] = {}
+    for aid, _, role_name in roster_specs:
+        rc = roles_cfg[role_name]
+        key = (str(rc["contract_type"]), str(rc["side"]), role_name)
+        by_stratum_role.setdefault(key, []).append(aid)
+
+    wave_by_agent: dict[str, int] = {}
+    # Assign balanced wave counts per (contract_type, side), balancing roles across waves and rotating remainders cleanly
+    strata = sorted({(k[0], k[1]) for k in by_stratum_role})
+    for ctype, side in strata:
+        role_names = sorted(k[2] for k in by_stratum_role if k[0] == ctype and k[1] == side)
+        rng_stratum = substream(master_seed, version, preset, "dynamic_entry_waves", ctype, side)
+        wave_order = list(range(num_waves))
+        rng_stratum.shuffle(wave_order)
+        cursor = 0
+        for rname in role_names:
+            aids = list(by_stratum_role[(ctype, side, rname)])
+            rng_r = substream(master_seed, version, preset, "dynamic_entry_waves_role", ctype, side, rname)
+            rng_r.shuffle(aids)
+            for aid in aids:
+                wave_by_agent[aid] = wave_order[cursor % num_waves]
+                cursor += 1
+    return wave_by_agent
+
+
 def generate_world_blueprint(
     *,
     preset: str = "standard",
     shock_name: str = "BASE",
     master_seed: int = 1001,
     config: dict[str, Any] | None = None,
+    market_mode: str | None = None,
 ) -> WorldBlueprint:
-    """Generate a fully strategy-independent exogenous market world with CRN across shocks."""
-    cfg = config or load_scenarios_config()
+    """Generate a fully strategy-independent exogenous market world with CRN across shocks.
+
+    Supports both:
+      - LEGACY (sim-scenarios-v1.0): 100% bit-for-bit identical to v0.3.2.
+      - DYNAMIC (sim-scenarios-v2.0-dynamic): 4-wave stratified entry over 9h trading window + 18h consumption tail.
+    """
+    if config is not None:
+        cfg = config
+        eff_mode = str(market_mode or cfg.get("market_mode") or "LEGACY").strip().upper()
+    else:
+        eff_mode = str(market_mode or "LEGACY").strip().upper()
+        cfg = load_scenarios_config(eff_mode)
+
     if preset not in cfg["presets"]:
         raise ValueError(f"Unknown preset: {preset}")
     if shock_name not in cfg["shocks"]:
         raise ValueError(f"Unknown shock: {shock_name}")
 
+    is_dynamic = (eff_mode == "DYNAMIC")
     version = str(cfg["config_version"])
     start_s = parse_beijing_time(cfg["start_time_iso"])
-    window_s = int(cfg["window_hours"]) * 3600
-    end_s = start_s + window_s
+    trading_window_s = int(cfg.get("trading_window_hours", cfg["window_hours"])) * 3600
+    consumption_window_s = int(cfg.get("consumption_window_hours", cfg["window_hours"])) * 3600
+    trade_end_s = start_s + trading_window_s
+    end_s = start_s + consumption_window_s
     slot_s = int(cfg["slot_seconds"])
-    num_slots = window_s // slot_s
+    num_slots = consumption_window_s // slot_s
     decision_interval_s = int(cfg["decision_interval_seconds"])
     buyer_friction_fen = int(cfg["buyer_friction_fen"])
     seller_friction_fen = int(cfg["seller_friction_fen"])
@@ -77,6 +136,20 @@ def generate_world_blueprint(
         role = "FIXED_LIGHT_SELLER" if i < max(1, fs // 2) else "FIXED_RETURNING_SELLER"
         roster_specs.append((f"fs_{i + 1:02d}", f"点数卖方{i + 1:02d}", role))
 
+    entry_waves_cfg: list[list[int]] = list(cfg.get("entry_waves_seconds", []))
+    wave_by_agent: dict[str, int] = {}
+    if is_dynamic:
+        if not entry_waves_cfg:
+            entry_waves_cfg = [[0, 1200], [7200, 10800], [16200, 19800], [25200, 28800]]
+        wave_by_agent = _assign_dynamic_entry_waves(
+            roster_specs,
+            num_waves=len(entry_waves_cfg),
+            master_seed=master_seed,
+            version=version,
+            preset=preset,
+            roles_cfg=cfg["roles"],
+        )
+
     agents: list[AgentProfile] = []
     for idx, (agent_id, display_name, role_name) in enumerate(roster_specs):
         r_cfg = cfg["roles"][role_name]
@@ -85,22 +158,32 @@ def generate_world_blueprint(
         rng_a = substream(master_seed, version, preset, "agent_init", agent_id)
 
         lo_cash, hi_cash = int(r_cfg["cash_range_fen"][0]), int(r_cfg["cash_range_fen"][1])
-        # Quantize initial cash cleanly to 100 fen increments
         cash_steps = max(1, (hi_cash - lo_cash) // 100)
         init_cash = lo_cash + rng_a.randint(0, cash_steps) * 100
 
-        # Stagger initial entry within first 20 minutes and phase within 15-min interval
-        entry_offset = rng_a.randint(0, 18) * 60 + rng_a.randint(0, 59)
+        if is_dynamic:
+            wave_idx = wave_by_agent[agent_id]
+            w_lo, w_hi = int(entry_waves_cfg[wave_idx][0]), int(entry_waves_cfg[wave_idx][1])
+            entry_offset = rng_a.randint(w_lo, w_hi)
+            entry_wave: int | None = wave_idx
+        else:
+            entry_offset = rng_a.randint(0, 18) * 60 + rng_a.randint(0, 59)
+            entry_wave = None
+
+        entry_time_s = start_s + entry_offset
         decision_phase = rng_a.randint(0, decision_interval_s - 1)
         ask_offset = 0
         lots: list[InitialLotSpec] = []
 
         if r_cfg["side"] == "SELLER":
             exp_choices = [int(h) for h in r_cfg["expiry_hours_choices"]]
-            # Guarantee balanced mix of short/mid/long expiries across sellers using index + deterministic jitter
             exp_hours = exp_choices[(idx + rng_a.randint(0, len(exp_choices) - 1)) % len(exp_choices)]
             ask_choices = [int(x) for x in r_cfg["ask_offset_choices_fen"]]
             ask_offset = ask_choices[rng_a.randint(0, len(ask_choices) - 1)]
+            # In DYNAMIC, lot available_at = entry_time_s and absolute expiry = entry_time_s + sampled term!
+            # In LEGACY, available_at = start_s and absolute expiry = start_s + sampled term (unchanged!).
+            lot_avail_s = entry_time_s if is_dynamic else None
+            lot_exp_s = (entry_time_s if is_dynamic else start_s) + exp_hours * 3600
             lots.append(
                 InitialLotSpec(
                     lot_id=f"SIMLOT-{agent_id.upper()}",
@@ -108,9 +191,10 @@ def generate_world_blueprint(
                     contract_type=ctype,
                     seller_user_id=agent_id,
                     cycle_id=f"2026-W53-{agent_id.upper()}" if ctype == "WEEKLY" else f"API-202612-{agent_id.upper()}",
-                    quota_expires_at_s=start_s + exp_hours * 3600,
+                    quota_expires_at_s=lot_exp_s,
                     initial_units=int(plan_cfg["package_units"]),
                     rule_version=str(plan_cfg["rule_version"]),
+                    available_at_s=lot_avail_s,
                 )
             )
 
@@ -124,18 +208,22 @@ def generate_world_blueprint(
                 plan_id=str(plan_cfg["plan_id"]),
                 package_units=int(plan_cfg["package_units"]),
                 initial_cash_fen=init_cash,
-                entry_time_s=start_s + entry_offset,
+                entry_time_s=entry_time_s,
                 decision_phase_s=decision_phase,
                 prior_rate_per_hour=float(r_cfg["prior_rate_per_hour"]),
                 ask_offset_fen=ask_offset,
                 initial_lots=tuple(lots),
+                entry_wave=entry_wave,
             )
         )
+
+    agents_by_id = {a.agent_id: a for a in agents}
 
     # Determine exogenous shock targets & windows (independent of strategy!)
     shocks: list[ShockEventSpec] = []
     rush_affected: set[str] = set()
-    rush_start_s = end_s
+    rush_start_s = trade_end_s
+    rush_end_s = trade_end_s
     seller_return_windows: dict[str, tuple[int, int]] = {}
 
     if shock_name == "DEADLINE_RUSH":
@@ -144,15 +232,21 @@ def generate_world_blueprint(
         k = max(1, int(round(len(buyers) * float(shock_cfg["affected_buyer_fraction"]))))
         chosen = sorted(rng_sh.sample(buyers, k))
         rush_affected = set(chosen)
-        rush_start_s = end_s - int(shock_cfg["window_last_seconds"])
+        # Last 2 hours of the 9h trading window (both LEGACY and DYNAMIC!)
+        rush_start_s = trade_end_s - int(shock_cfg["window_last_seconds"])
+        rush_end_s = trade_end_s
         shocks.append(
             ShockEventSpec(
                 shock_id="SHK-DEADLINE-RUSH",
                 shock_name="DEADLINE_RUSH",
                 trigger_at_s=rush_start_s,
-                end_at_s=end_s,
+                end_at_s=rush_end_s,
                 affected_agents=tuple(chosen),
-                summary=f"尾盘赶工冲击：{len(chosen)} 名买家最后 2 小时任务到达率骤升",
+                summary=(
+                    f"尾盘赶工冲击：{len(chosen)} 名买家在交易窗口最后 2 小时任务到达率骤升"
+                    if is_dynamic
+                    else f"尾盘赶工冲击：{len(chosen)} 名买家最后 2 小时任务到达率骤升"
+                ),
             )
         )
     elif shock_name == "SELLER_RETURN":
@@ -163,9 +257,15 @@ def generate_world_blueprint(
         dur_s = int(shock_cfg["duration_seconds"])
         for sid in chosen:
             rng_w = substream(master_seed, version, preset, "seller_return_win", sid)
-            # Trigger randomly between +1h and +5h from market start
-            w_start = start_s + rng_w.randint(3600, 5 * 3600)
-            w_end = min(end_s, w_start + dur_s)
+            if is_dynamic:
+                # Exogenously generated AFTER each affected seller's entry_time_s (never ex-post selected!)
+                d_lo = int(shock_cfg.get("post_entry_min_delay_seconds", 1800))
+                d_hi = int(shock_cfg.get("post_entry_max_delay_seconds", 9000))
+                w_start = agents_by_id[sid].entry_time_s + rng_w.randint(d_lo, d_hi)
+                w_end = min(end_s, w_start + dur_s)
+            else:
+                w_start = start_s + rng_w.randint(3600, 5 * 3600)
+                w_end = min(end_s, w_start + dur_s)
             seller_return_windows[sid] = (w_start, w_end)
             shocks.append(
                 ShockEventSpec(
@@ -212,7 +312,6 @@ def generate_world_blueprint(
         r_cfg = cfg["roles"][agent.role]
         plan_cfg = cfg["plans"][agent.contract_type]
         base_rate = float(r_cfg["base_rate_per_hour"])
-        # Bounded personal base-rate & value perturbation (fixed across shocks!)
         rng_p = substream(master_seed, version, preset, "agent_demand_perturb", agent.agent_id)
         rate_mult = rng_p.uniform(0.90, 1.12)
         val_jit = r_cfg.get("value_jitter_fen", [0, 0])
@@ -234,7 +333,11 @@ def generate_world_blueprint(
 
             eff_rate = base_rate * rate_mult
             from_shock = False
-            if shock_name == "DEADLINE_RUSH" and agent.agent_id in rush_affected and use_at >= rush_start_s:
+            if (
+                shock_name == "DEADLINE_RUSH"
+                and agent.agent_id in rush_affected
+                and rush_start_s <= use_at < rush_end_s
+            ):
                 eff_rate = float(
                     shock_cfg["weekly_rush_rate"] if agent.contract_type == "WEEKLY" else shock_cfg["fixed_rush_rate"]
                 )
@@ -253,13 +356,16 @@ def generate_world_blueprint(
             if u_arrive >= prob_slot:
                 continue
 
-            # For buyers, skip tasks before their earliest possible entry + 15m so initial tasks remain realistic
+            # Buyers have tasks only after entry + 10m; in DYNAMIC sellers only have tasks after entry_time_s
             if agent.side == "BUYER" and use_at < agent.entry_time_s + 600:
+                continue
+            if is_dynamic and agent.side == "SELLER" and use_at < agent.entry_time_s:
                 continue
 
             outcome = _pick_weighted(u_consume, outcomes)
             has_advance_notice = u_notice < notice_prob
-            notice_at = max(start_s, use_at - notice_lead) if has_advance_notice else use_at
+            min_notice_s = agent.entry_time_s if is_dynamic else start_s
+            notice_at = max(min_notice_s, use_at - notice_lead) if has_advance_notice else use_at
             tasks.append(
                 TaskOpportunity(
                     task_id=f"TSK-{agent.agent_id.upper()}-{slot_idx:03d}",
@@ -284,20 +390,39 @@ def generate_world_blueprint(
         delivery_cfg["shortage_prob"] = float(shock_cfg["shortage_prob"])
         delivery_cfg["wrong_cycle_prob"] = float(shock_cfg["wrong_cycle_prob"])
 
-    digest_payload = {
-        "scenario_version": version,
-        "preset": preset,
-        "shock_name": shock_name,
-        "master_seed": master_seed,
-        "start_time_s": start_s,
-        "end_time_s": end_s,
-        "buyer_friction_fen": buyer_friction_fen,
-        "seller_friction_fen": seller_friction_fen,
-        "agents": [asdict(a) for a in agents],
-        "tasks": [asdict(t) for t in tasks],
-        "shocks": [asdict(s) for s in shocks],
-        "delivery_config": delivery_cfg,
-    }
+    if is_dynamic:
+        digest_payload = {
+            "market_mode": "DYNAMIC",
+            "scenario_version": version,
+            "preset": preset,
+            "shock_name": shock_name,
+            "master_seed": master_seed,
+            "start_time_s": start_s,
+            "trade_end_s": trade_end_s,
+            "end_time_s": end_s,
+            "buyer_friction_fen": buyer_friction_fen,
+            "seller_friction_fen": seller_friction_fen,
+            "agents": [asdict(a) for a in agents],
+            "tasks": [asdict(t) for t in tasks],
+            "shocks": [asdict(s) for s in shocks],
+            "delivery_config": delivery_cfg,
+        }
+    else:
+        # EXACT v0.3.2 LEGACY digest schema -> 100% bit-for-bit identical input_digest!
+        digest_payload = {
+            "scenario_version": version,
+            "preset": preset,
+            "shock_name": shock_name,
+            "master_seed": master_seed,
+            "start_time_s": start_s,
+            "end_time_s": end_s,
+            "buyer_friction_fen": buyer_friction_fen,
+            "seller_friction_fen": seller_friction_fen,
+            "agents": [_legacy_agent_digest_dict(a) for a in agents],
+            "tasks": [asdict(t) for t in tasks],
+            "shocks": [asdict(s) for s in shocks],
+            "delivery_config": delivery_cfg,
+        }
     input_digest = canonical_sha256(digest_payload)
 
     return WorldBlueprint(
@@ -320,6 +445,8 @@ def generate_world_blueprint(
             "shock_label": shock_cfg["label"],
             "shock_description": shock_cfg["description"],
         },
+        market_mode=eff_mode,
+        trade_end_s=trade_end_s if is_dynamic else None,
     )
 
 
@@ -499,7 +626,7 @@ def build_blueprint_seeder(blueprint: WorldBlueprint):
             VALUES ('SIM_WORLD_INITIALIZED', ?, ?, ?)
             """,
             (
-                f"多主体仿真世界初始化完成（preset={blueprint.preset}, shock={blueprint.shock_name}, seed={blueprint.master_seed}）",
+                f"多主体仿真世界初始化完成（mode={blueprint.market_mode}, preset={blueprint.preset}, shock={blueprint.shock_name}, seed={blueprint.master_seed}）",
                 json.dumps(blueprint.to_manifest_summary(), ensure_ascii=False),
                 now_s,
             ),

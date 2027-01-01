@@ -320,6 +320,11 @@ class TestV031FixesCDEF(unittest.TestCase):
                 ptr_d["checkpoint_integrity_digest"] = ckpt_ok["checkpoint_integrity_digest"]
                 ptr_d["checkpoint_sha256"] = _sha256_text(ckpt_ok_text)
                 ptr_d["meta_sha256"] = _sha256_text(meta_text)
+                if isinstance(ptr_d.get("files"), dict):
+                    if "checkpoint.json" in ptr_d["files"]:
+                        ptr_d["files"]["checkpoint.json"]["sha256"] = ptr_d["checkpoint_sha256"]
+                    if "meta.json" in ptr_d["files"]:
+                        ptr_d["files"]["meta.json"]["sha256"] = ptr_d["meta_sha256"]
                 ptr_file.write_text(json.dumps(ptr_d), encoding="utf-8")
             mgr5 = SimManager(sim_runs_dir=root / "runs3", backtests_dir=root / "bt3")
             st_rec = mgr5.get_run_state(tid)

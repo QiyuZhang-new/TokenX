@@ -5,7 +5,9 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import os
+import random
 import tempfile
 import time
 from collections import Counter
@@ -37,6 +39,51 @@ MARKET_WIDE_ARMS: tuple[tuple[str, str, str], ...] = (
     ("MW_B3_S2", "B3", "S2"),
     ("MW_B3_S3", "B3", "S3"),
 )
+DYNAMIC_MARKET_WIDE_ARMS: tuple[tuple[str, str, str], ...] = (
+    ("MW_B0_S0", "B0", "S0"),
+    ("MW_B1_S1", "B1", "S1"),
+    ("MW_B2_S2", "B2", "S2"),
+    ("MW_B3_S3", "B3", "S3"),
+    ("MW_B4_S2", "B4", "S2"),
+    ("MW_B2_S4", "B2", "S4"),
+    ("MW_B4_S4", "B4", "S4"),
+)
+DYNAMIC_SINGLE_BUYER_CODES: tuple[str, ...] = ("B1_4H", "B3", "B3_SHORT", "B4", "B4_STATIC", "B4_2H")
+DYNAMIC_SINGLE_SELLER_CODES: tuple[str, ...] = ("S2_D60", "S3", "S4", "S4_NOBOOK")
+
+# Per-process exogenous world cache keyed by (market_mode, scenario_version, preset, shock_name, master_seed)
+_WORLD_CACHE: dict[tuple[str, str, str, str, int], Any] = {}
+
+
+def _get_cached_world(
+    *,
+    preset: str,
+    shock_name: str,
+    master_seed: int,
+    scenarios_cfg: dict[str, Any],
+    market_mode: str = "LEGACY",
+) -> Any:
+    key = (
+        str(market_mode).upper(),
+        str(scenarios_cfg.get("config_version", "")),
+        str(preset),
+        str(shock_name),
+        int(master_seed),
+    )
+    bp = _WORLD_CACHE.get(key)
+    if bp is None:
+        bp = generate_world_blueprint(
+            preset=preset,
+            shock_name=shock_name,
+            master_seed=int(master_seed),
+            config=scenarios_cfg,
+            market_mode=market_mode,
+        )
+        # Keep worker cache bounded
+        if len(_WORLD_CACHE) > 512:
+            _WORLD_CACHE.clear()
+        _WORLD_CACHE[key] = bp
+    return bp
 
 
 def _safe_ratio(num: int | float, den: int | float, zero_reason: str) -> dict[str, Any]:
@@ -61,19 +108,29 @@ class RunJob:
     target_seller_strategy: str | None = None
     keep_artifacts: bool = False
     artifact_dir: str | None = None
+    market_mode: str = "LEGACY"
 
 
 def get_code_version() -> str:
     return str(get_git_status_info()["git_head"])
 
 
-def select_target_agents(preset: str, master_seed: int, scenarios_cfg: dict[str, Any] | None = None) -> tuple[str, str]:
+def select_target_agents(
+    preset: str,
+    master_seed: int,
+    scenarios_cfg: dict[str, Any] | None = None,
+    *,
+    market_mode: str = "LEGACY",
+) -> tuple[str, str]:
     """Deterministically assign 1 target WEEKLY buyer & 1 target WEEKLY seller by seed rotation BEFORE running."""
-    bp = generate_world_blueprint(preset=preset, shock_name="BASE", master_seed=master_seed, config=scenarios_cfg)
-    w_buyers = sorted(a.agent_id for a in bp.agents if a.side == "BUYER" and a.contract_type == "WEEKLY")
-    w_sellers = sorted(a.agent_id for a in bp.agents if a.side == "SELLER" and a.contract_type == "WEEKLY")
-    if not w_buyers or not w_sellers:
+    cfg = scenarios_cfg or load_scenarios_config(market_mode)
+    p_cfg = cfg["presets"][preset]
+    wb = int(p_cfg["weekly_buyers"])
+    ws = int(p_cfg["weekly_sellers"])
+    if wb <= 0 or ws <= 0:
         raise ValueError(f"Preset {preset} must have at least 1 WEEKLY buyer and 1 WEEKLY seller")
+    w_buyers = [f"wb_{i + 1:02d}" for i in range(wb)]
+    w_sellers = [f"ws_{i + 1:02d}" for i in range(ws)]
     tb = w_buyers[int(master_seed) % len(w_buyers)]
     ts = w_sellers[int(master_seed) % len(w_sellers)]
     return tb, ts
@@ -98,10 +155,14 @@ def _compute_canonical_economic_digest(rec: dict[str, Any]) -> str:
     payload = {
         "engine_version": rec["engine_version"],
         "synthetic_data": True,
+        "market_mode": rec.get("market_mode", "LEGACY"),
         "scenario_version": rec["scenario_version"],
         "preset": rec["preset"],
         "shock_name": rec["shock_name"],
         "master_seed": int(rec["master_seed"]),
+        "start_time_s": int(rec["start_time_s"]),
+        "trade_end_s": int(rec["trade_end_s"]),
+        "consumption_end_s": int(rec["consumption_end_s"]),
         "input_digest": rec["input_digest"],
         "strategy_map": dict(sorted(rec["strategy_map"].items())),
         "welfare_fen": int(rec["welfare_fen"]),
@@ -113,6 +174,9 @@ def _compute_canonical_economic_digest(rec: dict[str, Any]) -> str:
         "terminal_drain": rec["terminal_drain"],
         "by_side": rec["by_side"],
         "by_contract": rec["by_contract"],
+        "consumption_window_split": rec["consumption_window_split"],
+        "delivery_rates_4way": rec["delivery_rates_4way"],
+        "retry_lot_outcomes": rec["retry_lot_outcomes"],
         "agents": rec["agents"],
         "lots": rec["lots"],
         "trades": rec["trades"],
@@ -124,6 +188,7 @@ def _compute_record_integrity_digest(rec: dict[str, Any]) -> str:
     """Compute canonical integrity digest over all reusable economic & audit fields (excludes elapsed_s/has_saved_artifacts)."""
     payload = {
         "engine_version": rec["engine_version"],
+        "market_mode": rec.get("market_mode", "LEGACY"),
         "scenario_version": rec["scenario_version"],
         "run_key": rec["run_key"],
         "experiment": rec["experiment"],
@@ -148,6 +213,9 @@ def _compute_record_integrity_digest(rec: dict[str, Any]) -> str:
         "by_side": rec["by_side"],
         "market_metrics": rec["market_metrics"],
         "by_contract": rec["by_contract"],
+        "consumption_window_split": rec["consumption_window_split"],
+        "delivery_rates_4way": rec["delivery_rates_4way"],
+        "retry_lot_outcomes": rec["retry_lot_outcomes"],
         "agents": rec["agents"],
         "lots": rec["lots"],
         "trades": rec["trades"],
@@ -185,13 +253,15 @@ def _validate_resumed_run_record(
         _fail("<record>", "dict", type(rec).__name__)
 
     required_fields = (
-        "engine_version", "scenario_version", "run_key", "experiment", "shock_name",
+        "engine_version", "market_mode", "scenario_version", "start_time_s", "trade_end_s", "consumption_end_s",
+        "run_key", "experiment", "shock_name",
         "master_seed", "preset", "arm_id", "bg_buyer", "bg_seller",
         "target_buyer_id", "target_buyer_strategy", "target_seller_id", "target_seller_strategy",
         "strategy_map", "input_digest", "result_digest", "record_integrity_digest",
         "welfare_fen", "completed_task_value_fen", "friction_fen",
         "welfare_identity_ok", "conservation_ok", "early_entry_violation_count",
         "terminal_drain", "by_side", "market_metrics", "by_contract",
+        "consumption_window_split", "delivery_rates_4way", "retry_lot_outcomes",
         "agents", "lots", "trades", "markdown_events",
     )
     for fld in required_fields:
@@ -401,11 +471,12 @@ def _validate_resumed_run_record(
 def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_params: dict[str, Any]) -> dict[str, Any]:
     """Execute one completely isolated simulation world on its own SQLite file (single writer)."""
     t0 = time.perf_counter()
-    bp = generate_world_blueprint(
+    bp = _get_cached_world(
         preset=job.preset,
         shock_name=job.shock_name,
         master_seed=job.master_seed,
-        config=scenarios_cfg,
+        scenarios_cfg=scenarios_cfg,
+        market_mode=job.market_mode,
     )
     strategies: dict[str, Any] = {}
     for a in bp.agents:
@@ -438,6 +509,7 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
                 json.dumps(
                     {
                         "engine_version": ENGINE_VERSION,
+                        "market_mode": bp.market_mode,
                         "run_key": job.run_key,
                         "preset": bp.preset,
                         "shock_name": bp.shock_name,
@@ -448,7 +520,7 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
                         "agent_count": len(bp.agents),
                         "task_count": len(bp.tasks),
                         "shocks": [
-                            {"shock_id": s.shock_id, "shock_name": s.shock_name, "trigger_at_s": s.trigger_at_s, "summary": s.summary}
+                            {"shock_id": s.shock_id, "shock_name": s.shock_name, "trigger_at_s": s.trigger_at_s, "end_at_s": s.end_at_s, "summary": s.summary}
                             for s in bp.shocks
                         ],
                     },
@@ -475,7 +547,11 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
     elapsed_s = round(time.perf_counter() - t0, 4)
     rec = {
         "engine_version": ENGINE_VERSION,
+        "market_mode": summary["market_mode"],
         "scenario_version": summary["scenario_version"],
+        "start_time_s": summary["start_time_s"],
+        "trade_end_s": summary["trade_end_s"],
+        "consumption_end_s": summary["consumption_end_s"],
         "run_key": job.run_key,
         "experiment": job.experiment,
         "shock_name": job.shock_name,
@@ -501,11 +577,16 @@ def execute_single_job(job: RunJob, scenarios_cfg: dict[str, Any], strategy_para
         "by_side": summary["by_side"],
         "market_metrics": summary["market_metrics"],
         "by_contract": summary["by_contract"],
+        "consumption_window_split": summary["consumption_window_split"],
+        "delivery_rates_4way": summary["delivery_rates_4way"],
+        "retry_lot_outcomes": summary["retry_lot_outcomes"],
         "agents": summary["agents"],
         "lots": summary["lots"],
         "trades": summary["trades"],
         "trades_count": len(summary["trades"]),
         "markdown_events": summary["markdown_events"],
+        "intraday_15m_bins": summary.get("intraday_15m_bins", []) if job.market_mode == "DYNAMIC" else [],
+        "shock_window_activity": summary.get("shock_window_activity", {}) if job.market_mode == "DYNAMIC" else {},
         "timeline": summary["timeline"] if job.keep_artifacts else [],
         "elapsed_s": elapsed_s,
         "has_saved_artifacts": bool(job.keep_artifacts and job.artifact_dir),
@@ -526,8 +607,14 @@ def paired_bootstrap_summary(
     n_resamples: int = 2000,
     bootstrap_seed: int = 20261231,
     rate_label: str = "相对跑输率 (ΔU<0)",
+    unified_v04_rule: bool = False,
 ) -> dict[str, Any]:
-    """Fixed-seed paired bootstrap resampling over independent `seed` units (NEVER orders/agents!)."""
+    """Fixed-seed paired bootstrap resampling over independent `seed` units (NEVER orders/agents!).
+
+    Supports two exact deterministic rules:
+      - legacy_v032_rule (unified_v04_rule=False): n_resamples=2000, substream(bootstrap_seed, ...), floor(0.025*(B-1)) / floor(0.975*(B-1)).
+      - v04_unified_rule (unified_v04_rule=True):  sorted ascending by master_seed, random.Random(20261231), n_resamples=10000, 0-based [249]/[9749].
+    """
     n = len(pairs)
     if n == 0:
         return {
@@ -549,35 +636,41 @@ def paired_bootstrap_summary(
             "ci95_high": None,
             "ci_crosses_zero": None,
             "n_resamples": n_resamples,
+            "bootstrap_rule": "v04_unified_rule" if unified_v04_rule else "legacy_v032_rule",
             "small_sample_warning": True,
             "evidence_note": "无有效样本",
         }
 
-    vals = [int(p[metric_key]) for p in pairs]
+    ordered_pairs = sorted(pairs, key=lambda r: int(r["master_seed"])) if unified_v04_rule else list(pairs)
+    vals = [int(p[metric_key]) for p in ordered_pairs]
     sorted_vals = sorted(vals)
     mean_v = sum(vals) / n
     mid = n // 2
     med_v = float(sorted_vals[mid]) if n % 2 == 1 else (sorted_vals[mid - 1] + sorted_vals[mid]) / 2.0
-    p10_idx = max(0, min(n - 1, int(0.10 * (n - 1))))
+    p10_idx = max(0, min(n - 1, int(math.floor(0.10 * (n - 1)))))
     p10_v = sorted_vals[p10_idx]
 
     wins = sum(1 for v in vals if v > 0)
     ties = sum(1 for v in vals if v == 0)
     losses = sum(1 for v in vals if v < 0)
 
-    worst_row = min(pairs, key=lambda r: (int(r[metric_key]), int(r["master_seed"])))
-    best_row = max(pairs, key=lambda r: (int(r[metric_key]), -int(r["master_seed"])))
+    worst_row = min(ordered_pairs, key=lambda r: (int(r[metric_key]), int(r["master_seed"])))
+    best_row = max(ordered_pairs, key=lambda r: (int(r[metric_key]), -int(r["master_seed"])))
 
-    rng = substream(bootstrap_seed, "paired_bootstrap", metric_key, n)
+    eff_resamples = 10000 if unified_v04_rule else int(n_resamples)
+    rng = random.Random(20261231) if unified_v04_rule else substream(bootstrap_seed, "paired_bootstrap", metric_key, n)
     boot_means: list[float] = []
-    for _ in range(n_resamples):
+    for _ in range(eff_resamples):
         s = 0
         for _ in range(n):
             s += vals[rng.randrange(n)]
         boot_means.append(s / n)
     boot_means.sort()
-    lo_idx = int(0.025 * (n_resamples - 1))
-    hi_idx = int(0.975 * (n_resamples - 1))
+    if unified_v04_rule and eff_resamples == 10000:
+        lo_idx, hi_idx = 249, 9749
+    else:
+        lo_idx = int(0.025 * (eff_resamples - 1))
+        hi_idx = int(0.975 * (eff_resamples - 1))
     ci_lo = round(boot_means[lo_idx], 2)
     ci_hi = round(boot_means[hi_idx], 2)
     crosses_zero = (ci_lo <= 0.0 <= ci_hi)
@@ -623,9 +716,54 @@ def paired_bootstrap_summary(
         "ci95_low": ci_lo,
         "ci95_high": ci_hi,
         "ci_crosses_zero": crosses_zero,
-        "n_resamples": n_resamples,
+        "n_resamples": eff_resamples,
+        "ci_indices_0_based": [lo_idx, hi_idx],
+        "bootstrap_rule": "v04_unified_rule" if unified_v04_rule else "legacy_v032_rule",
         "small_sample_warning": small_sample,
         "evidence_note": note,
+    }
+
+
+def independent_group_diff_bootstrap(
+    group_a_rows: list[dict[str, Any]],
+    group_b_rows: list[dict[str, Any]],
+    *,
+    metric_key: str = "diff_fen",
+    n_resamples: int = 10000,
+) -> dict[str, Any]:
+    """Direct two-group difference bootstrap (mean(A) - mean(B)), resampling independently by world inside each group."""
+    a_sorted = sorted(group_a_rows, key=lambda r: int(r["master_seed"]))
+    b_sorted = sorted(group_b_rows, key=lambda r: int(r["master_seed"]))
+    vals_a = [int(r[metric_key]) for r in a_sorted]
+    vals_b = [int(r[metric_key]) for r in b_sorted]
+    na, nb = len(vals_a), len(vals_b)
+    if na == 0 or nb == 0:
+        return {"available": False, "n_a": na, "n_b": nb}
+    mean_a = sum(vals_a) / na
+    mean_b = sum(vals_b) / nb
+    obs_diff = mean_a - mean_b
+    rng = random.Random(20261231)
+    boot_diffs: list[float] = []
+    for _ in range(n_resamples):
+        sa = sum(vals_a[rng.randrange(na)] for _ in range(na)) / na
+        sb = sum(vals_b[rng.randrange(nb)] for _ in range(nb)) / nb
+        boot_diffs.append(sa - sb)
+    boot_diffs.sort()
+    lo_idx, hi_idx = (249, 9749) if n_resamples == 10000 else (int(0.025 * (n_resamples - 1)), int(0.975 * (n_resamples - 1)))
+    ci_lo = round(boot_diffs[lo_idx], 2)
+    ci_hi = round(boot_diffs[hi_idx], 2)
+    return {
+        "available": True,
+        "n_a": na,
+        "n_b": nb,
+        "mean_a_fen": round(mean_a, 2),
+        "mean_b_fen": round(mean_b, 2),
+        "group_diff_fen": round(obs_diff, 2),
+        "ci95_low": ci_lo,
+        "ci95_high": ci_hi,
+        "ci_crosses_zero": (ci_lo <= 0.0 <= ci_hi),
+        "n_resamples": n_resamples,
+        "ci_indices_0_based": [lo_idx, hi_idx],
     }
 
 
@@ -646,17 +784,19 @@ def build_experiment_jobs(
     include_ablations: bool,
     out_dir: Path,
     scenarios_cfg: dict[str, Any],
+    market_mode: str = "LEGACY",
 ) -> tuple[list[RunJob], dict[tuple[str, int], tuple[str, str]]]:
-    """Plan deduplicated RunJobs sharing reference B2+S2 worlds across Exp 1 and Exp 2."""
+    """Plan deduplicated RunJobs sharing reference B2+S2 worlds across single-agent and market-wide arms."""
     jobs_by_key: dict[str, RunJob] = {}
     targets_by_shock_seed: dict[tuple[str, int], tuple[str, str]] = {}
+    mm = str(market_mode or "LEGACY").strip().upper()
 
     sample_seed = seeds[0] if seeds else None
     sample_shock = shocks[0] if shocks else None
 
     for shock in shocks:
         for seed in seeds:
-            tb, ts = select_target_agents(preset, seed, scenarios_cfg)
+            tb, ts = select_target_agents(preset, seed, scenarios_cfg, market_mode=mm)
             targets_by_shock_seed[(shock, seed)] = (tb, ts)
 
             def add_job(
@@ -689,11 +829,38 @@ def build_experiment_jobs(
                     target_seller_strategy=ts_st,
                     keep_artifacts=rep_sample,
                     artifact_dir=art_dir,
+                    market_mode=mm,
                 )
 
             is_rep = (seed == sample_seed and shock == sample_shock)
 
-            # Reference world B2+S2 (shared across single_buyer, single_seller, market_wide, primary)
+            # Standalone B1_4H 30-run batch (strictly 1 arm per seed!)
+            if "b1_4h_only" in experiments:
+                add_job("SB_B1_4H", "single_buyer", "B2", "S2", tb_id=tb, tb_st="B1_4H", rep_sample=is_rep)
+                continue
+
+            # LEGACY 4-arm 2001..2120 batch (REF_B2_S2, SB_B1, SB_B1_4H, SB_B3)
+            if "legacy_4arm" in experiments:
+                add_job("REF_B2_S2", "reference", "B2", "S2", rep_sample=is_rep)
+                add_job("SB_B1", "single_buyer", "B2", "S2", tb_id=tb, tb_st="B1", rep_sample=is_rep)
+                add_job("SB_B1_4H", "single_buyer", "B2", "S2", tb_id=tb, tb_st="B1_4H", rep_sample=is_rep)
+                add_job("SB_B3", "single_buyer", "B2", "S2", tb_id=tb, tb_st="B3", rep_sample=is_rep)
+                continue
+
+            # DYNAMIC 17-arm complete matrix (7 market-wide incl. shared R + 6 single-buyer + 4 single-seller)
+            if "dynamic_17" in experiments:
+                add_job("REF_B2_S2", "reference", "B2", "S2", rep_sample=is_rep)
+                for mw_arm, mb, ms in DYNAMIC_MARKET_WIDE_ARMS:
+                    if mw_arm == "MW_B2_S2":
+                        continue  # Shared with REF_B2_S2!
+                    add_job(mw_arm, "market_wide", mb, ms, rep_sample=(is_rep and mw_arm in ("MW_B0_S0", "MW_B4_S4")))
+                for bcode in DYNAMIC_SINGLE_BUYER_CODES:
+                    add_job(f"SB_{bcode}", "single_buyer", "B2", "S2", tb_id=tb, tb_st=bcode, rep_sample=(is_rep and bcode in ("B4", "B4_STATIC")))
+                for scode in DYNAMIC_SINGLE_SELLER_CODES:
+                    add_job(f"SS_{scode}", "single_seller", "B2", "S2", ts_id=ts, ts_st=scode, rep_sample=(is_rep and scode in ("S4", "S4_NOBOOK")))
+                continue
+
+            # Reference world B2+S2 (shared across LEGACY single_buyer, single_seller, market_wide, primary)
             add_job("REF_B2_S2", "reference", "B2", "S2", rep_sample=is_rep)
 
             if "primary" in experiments:
@@ -733,22 +900,41 @@ def run_backtest_batch(
     include_ablations: bool = False,
     max_workers: int = 4,
     resume: bool = False,
-    bootstrap_resamples: int = 2000,
+    bootstrap_resamples: int | None = None,
     scenarios_cfg: dict[str, Any] | None = None,
     strategy_params: dict[str, Any] | None = None,
+    market_mode: str | None = None,
 ) -> dict[str, Any]:
     """Run a code-fingerprinted, atomically checkpointed paired backtest batch with strict integrity guards."""
     from tokenx.c2c.sim.report import render_backtest_markdown
 
     t_start = time.perf_counter()
-    scenarios_cfg = scenarios_cfg or load_scenarios_config()
-    strategy_params = strategy_params or load_strategy_params()
+    if market_mode is None:
+        eff_market_mode = "DYNAMIC" if mode.startswith("dynamic") else "LEGACY"
+    else:
+        eff_market_mode = str(market_mode).strip().upper()
+
+    scenarios_cfg = scenarios_cfg or load_scenarios_config(eff_market_mode)
+    strategy_params = strategy_params or load_strategy_params(eff_market_mode)
+    use_v04_bootstrap = eff_market_mode == "DYNAMIC" or mode in ("legacy_base_2001_2120",)
+    eff_bootstrap = int(bootstrap_resamples) if bootstrap_resamples is not None else (10000 if use_v04_bootstrap else 2000)
 
     if shocks is None:
-        shocks = ["BASE"] if mode == "primary" else (["BASE", "SELLER_RETURN"] if mode == "quick" else list(ALL_SHOCKS))
+        if mode in ("primary", "legacy_b1_4h", "legacy_base_2001_2120", "dynamic_val"):
+            shocks = ["BASE"]
+        elif mode in ("quick", "dynamic_quick"):
+            shocks = ["BASE", "SELLER_RETURN"]
+        else:
+            shocks = list(ALL_SHOCKS)
     if seeds is None:
-        if mode == "quick":
+        if mode in ("quick", "dynamic_quick"):
             seeds = list(strategy_params.get("dev_seeds", [7, 11, 23]))
+        elif mode == "legacy_base_2001_2120":
+            seeds = list(range(2001, 2121))
+        elif mode == "dynamic_val":
+            s0 = int(strategy_params.get("validation_seeds_start", 3001))
+            cnt = int(strategy_params.get("validation_seeds_count", 120))
+            seeds = list(range(s0, s0 + cnt))
         else:
             s0 = int(strategy_params.get("eval_seeds_start", 1001))
             cnt = int(strategy_params.get("eval_seeds_count", 30))
@@ -756,6 +942,12 @@ def run_backtest_batch(
     if experiments is None:
         if mode == "primary":
             experiments = ["primary"]
+        elif mode == "legacy_b1_4h":
+            experiments = ["b1_4h_only"]
+        elif mode == "legacy_base_2001_2120":
+            experiments = ["legacy_4arm"]
+        elif mode in ("dynamic_quick", "dynamic_full", "dynamic_val") or eff_market_mode == "DYNAMIC":
+            experiments = ["dynamic_17"]
         else:
             experiments = ["single_buyer", "single_seller", "market_wide"]
 
@@ -783,13 +975,15 @@ def run_backtest_batch(
     # Pure economic config snapshot (excludes batch_id, output path, wall-clock, worker count!)
     economic_config_payload = {
         "engine_version": ENGINE_VERSION,
+        "market_mode": eff_market_mode,
         "mode": mode,
         "preset": preset,
         "shocks": list(shocks),
         "seeds": list(seeds),
         "experiments": list(experiments),
         "include_ablations": bool(include_ablations),
-        "bootstrap_resamples": int(bootstrap_resamples),
+        "bootstrap_resamples": eff_bootstrap,
+        "bootstrap_rule": "v04_unified_rule" if use_v04_bootstrap else "legacy_v032_rule",
         "scenario_version": scenarios_cfg.get("config_version", "sim-scenarios-v1.0"),
         "strategy_params_version": strategy_params.get("params_version", "strategy-params-v1.0-frozen"),
         "scenarios_config": scenarios_cfg,
@@ -807,6 +1001,7 @@ def run_backtest_batch(
         include_ablations=include_ablations,
         out_dir=out_path,
         scenarios_cfg=scenarios_cfg,
+        market_mode=eff_market_mode,
     )
     planned_keys = sorted(j.run_key for j in jobs)
 
@@ -868,6 +1063,7 @@ def run_backtest_batch(
                     shock_name=job_obj.shock_name,
                     master_seed=int(job_obj.master_seed),
                     config=scenarios_cfg,
+                    market_mode=eff_market_mode,
                 )
             _validate_resumed_run_record(rk, rec, job_obj, world_cache[wkey])
 
@@ -954,6 +1150,7 @@ def run_backtest_batch(
     summary = _aggregate_batch_results(
         batch_id=batch_id,
         mode=mode,
+        market_mode=eff_market_mode,
         preset=preset,
         shocks=shocks,
         seeds=seeds,
@@ -966,7 +1163,8 @@ def run_backtest_batch(
         early_entry_violation_total=early_entry_total,
         validation_ok=validation_ok,
         validation_errors=validation_errors,
-        bootstrap_resamples=bootstrap_resamples,
+        bootstrap_resamples=eff_bootstrap,
+        unified_v04_bootstrap=use_v04_bootstrap,
         config_digest=config_digest,
         code_fingerprint=code_fingerprint,
         git_info=git_info,
@@ -986,12 +1184,31 @@ def run_backtest_batch(
     _write_markdown_events_csv(out_path / "markdown_events.csv", jobs, results_by_key)
     _write_paired_diffs_csv(out_path / "paired_diffs.csv", summary["paired_rows"])
 
+    manifest_files = [
+        "manifest.json",
+        "config_snapshot.json",
+        "progress.json",
+        "runs.csv",
+        "agents.csv",
+        "lots.csv",
+        "trades.csv",
+        "markdown_events.csv",
+        "paired_diffs.csv",
+        "summary.json",
+        "report.md",
+    ]
+    if eff_market_mode == "DYNAMIC":
+        _write_intraday_15m_csv(out_path / "intraday_15m.csv", jobs, results_by_key)
+        _write_shock_windows_csv(out_path / "shock_windows.csv", jobs, results_by_key)
+        manifest_files.extend(["intraday_15m.csv", "shock_windows.csv"])
+
     report_md = render_backtest_markdown(summary)
     atomic_write_text(out_path / "report.md", report_md)
 
     manifest = {
         "synthetic_data": True,
         "engine_version": ENGINE_VERSION,
+        "market_mode": eff_market_mode,
         "batch_id": batch_id,
         "mode": mode,
         "code_version": git_info["git_head"],
@@ -1005,6 +1222,8 @@ def run_backtest_batch(
         "seeds": list(seeds),
         "experiments": list(experiments),
         "include_ablations": bool(include_ablations),
+        "bootstrap_rule": "v04_unified_rule" if use_v04_bootstrap else "legacy_v032_rule",
+        "bootstrap_resamples": eff_bootstrap,
         "total_jobs": len(jobs),
         "completed_jobs": len(results_by_key),
         "failed_jobs": len(failed_runs),
@@ -1013,19 +1232,7 @@ def run_backtest_batch(
         "validation_ok": validation_ok,
         "validation_errors": validation_errors,
         "elapsed_total_s": summary["elapsed_total_s"],
-        "files": [
-            "manifest.json",
-            "config_snapshot.json",
-            "progress.json",
-            "runs.csv",
-            "agents.csv",
-            "lots.csv",
-            "trades.csv",
-            "markdown_events.csv",
-            "paired_diffs.csv",
-            "summary.json",
-            "report.md",
-        ],
+        "files": manifest_files,
         "sample_runs": sorted(j.run_key for j in jobs if j.keep_artifacts and j.run_key in results_by_key),
     }
     atomic_write_text(out_path / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
@@ -1041,6 +1248,7 @@ def _aggregate_batch_results(
     *,
     batch_id: str,
     mode: str,
+    market_mode: str = "LEGACY",
     preset: str,
     shocks: list[str],
     seeds: list[int],
@@ -1054,6 +1262,7 @@ def _aggregate_batch_results(
     validation_ok: bool,
     validation_errors: list[str],
     bootstrap_resamples: int,
+    unified_v04_bootstrap: bool = False,
     config_digest: str,
     code_fingerprint: str,
     git_info: dict[str, Any],
@@ -1066,14 +1275,51 @@ def _aggregate_batch_results(
     single_seller_summary: dict[str, dict[str, Any]] = {}
     market_wide_summary: dict[str, dict[str, Any]] = {}
     comparisons_by_shock: dict[str, dict[str, Any]] = {}
+    externalities_by_shock: dict[str, dict[str, Any]] = {}
     markdown_diagnostics_by_shock: dict[str, dict[str, Any]] = {}
     primary_decomp_rows: list[dict[str, Any]] = []
+    primary_b4_decomp_rows: list[dict[str, Any]] = []
+
+    is_dynamic_17 = "dynamic_17" in experiments
+    is_legacy_4arm = "legacy_4arm" in experiments
+    is_b1_4h_only = "b1_4h_only" in experiments
 
     def get_run(shock: str, seed: int, arm_id: str) -> dict[str, Any] | None:
         return results_by_key.get(f"{shock}__s{seed}__{arm_id}")
 
+    def _compute_externality_row(
+        ra: dict[str, Any],
+        rb: dict[str, Any],
+        *,
+        target_id: str,
+        target_side: str,
+        seed: int,
+    ) -> dict[str, Any]:
+        aa = _agent_row(ra, target_id)
+        ab = _agent_row(rb, target_id)
+        du_target = int(aa["net_utility_fen"]) - int(ab["net_utility_fen"])
+        opp_side = "SELLER" if target_side == "BUYER" else "BUYER"
+        du_same_side_total = int(ra["by_side"][target_side]["utility_sum_fen"]) - int(rb["by_side"][target_side]["utility_sum_fen"])
+        du_other_same = du_same_side_total - du_target
+        du_opp = int(ra["by_side"][opp_side]["utility_sum_fen"]) - int(rb["by_side"][opp_side]["utility_sum_fen"])
+        dw = int(ra["welfare_fen"]) - int(rb["welfare_fen"])
+        if du_target + du_other_same + du_opp != dw:
+            raise AssertionError(
+                f"Externality identity violated on seed={seed} target={target_id}: "
+                f"{du_target} + {du_other_same} + {du_opp} != {dw}"
+            )
+        return {
+            "master_seed": seed,
+            "agent_id": target_id,
+            "du_target_fen": du_target,
+            "du_other_same_side_fen": du_other_same,
+            "du_opposite_side_fen": du_opp,
+            "dw_fen": dw,
+        }
+
     for shock in shocks:
         comp_map: dict[str, list[dict[str, Any]]] = {}
+        ext_map: dict[str, list[dict[str, Any]]] = {}
 
         def add_pair(
             comp_id: str,
@@ -1104,12 +1350,27 @@ def _aggregate_batch_results(
             comp_map.setdefault(comp_id, []).append(row)
 
         # ---- Exp 1a: Single-Buyer Replacement ----
-        if "primary" in experiments or "single_buyer" in experiments:
-            b_arms = [("B0", "SB_B0"), ("B1", "SB_B1"), ("B2", "REF_B2_S2")]
-            if "single_buyer" in experiments:
-                b_arms.append(("B3", "SB_B3"))
-                if include_ablations:
-                    b_arms.append(("B3_L0", "SB_B3_L0"))
+        if "primary" in experiments or "single_buyer" in experiments or is_dynamic_17 or is_legacy_4arm or is_b1_4h_only:
+            if is_b1_4h_only:
+                b_arms = [("B1_4H", "SB_B1_4H")]
+            elif is_legacy_4arm:
+                b_arms = [("B1", "SB_B1"), ("B1_4H", "SB_B1_4H"), ("B2", "REF_B2_S2"), ("B3", "SB_B3")]
+            elif is_dynamic_17:
+                b_arms = [
+                    ("B1_4H", "SB_B1_4H"),
+                    ("B2", "REF_B2_S2"),
+                    ("B3", "SB_B3"),
+                    ("B3_SHORT", "SB_B3_SHORT"),
+                    ("B4", "SB_B4"),
+                    ("B4_STATIC", "SB_B4_STATIC"),
+                    ("B4_2H", "SB_B4_2H"),
+                ]
+            else:
+                b_arms = [("B0", "SB_B0"), ("B1", "SB_B1"), ("B2", "REF_B2_S2")]
+                if "single_buyer" in experiments:
+                    b_arms.append(("B3", "SB_B3"))
+                    if include_ablations:
+                        b_arms.append(("B3_L0", "SB_B3_L0"))
 
             sb_stats: dict[str, dict[str, Any]] = {}
             for bcode, arm_id in b_arms:
@@ -1132,7 +1393,8 @@ def _aggregate_batch_results(
                     neg_settled = sum(1 for a in settled_agents if a["net_utility_fen"] < 0)
                     tot_purch_units = sum(int(a["purchased_units"]) for _, a, _ in rows_a)
                     tot_purch_exp = sum(int(a.get("purchased_expired_units", a["expired_units"])) for _, a, _ in rows_a)
-                    term_counts = Counter(_term_label(t["initial_term_hours"]) for t in all_settled_trades)
+                    term_key = "entry_term_hours" if market_mode == "DYNAMIC" else "initial_term_hours"
+                    term_counts = Counter(_term_label(t.get(term_key, t["initial_term_hours"])) for t in all_settled_trades)
                     short_cnt = int(term_counts.get("3h", 0))
                     r_vals = [int(t["effective_remaining_s"]) for t in all_settled_trades]
 
@@ -1144,7 +1406,6 @@ def _aggregate_batch_results(
                         "mean_friction_fen": round(sum(a["friction_fen"] for _, a, _ in rows_a) / n_s, 2),
                         "mean_tasks_completed": round(sum(a["tasks_completed"] for _, a, _ in rows_a) / n_s, 2),
                         "mean_tasks_total": round(sum(a["tasks_total"] for _, a, _ in rows_a) / n_s, 2),
-                        # Explicitly separate all-sample mean expiry vs purchased expiry ratio!
                         "mean_expired_units": round(sum(a["expired_units"] for _, a, _ in rows_a) / n_s, 2),
                         "purchased_expiry_rate": _safe_ratio(tot_purch_exp, tot_purch_units, "无实际买入量"),
                         "mean_time_weighted_frozen_fen": round(sum(a["time_weighted_frozen_fen"] for _, a, _ in rows_a) / n_s, 2),
@@ -1154,7 +1415,6 @@ def _aggregate_batch_results(
                         "initial_term_counts": {k: int(term_counts.get(k, 0)) for k in ("3h", "5h", "9h")},
                         "short_package_buy_rate": _safe_ratio(short_cnt, len(all_settled_trades), "无成功买入成交"),
                         "mean_effective_r_s": round(sum(r_vals) / len(r_vals), 1) if r_vals else None,
-                        # Explicit 2 denominators for negative utility: all samples vs settled-only!
                         "abs_negative_utility_rate": _safe_ratio(neg_all, n_s, "无有效样本"),
                         "settled_negative_utility_rate": _safe_ratio(neg_settled, len(settled_agents), "无成功成交样本"),
                     }
@@ -1164,9 +1424,15 @@ def _aggregate_batch_results(
                 tb, _ = targets_by_shock_seed[(shock, seed)]
                 r_b0 = get_run(shock, seed, "SB_B0")
                 r_b1 = get_run(shock, seed, "SB_B1")
+                r_b14 = get_run(shock, seed, "SB_B1_4H")
                 r_b2 = get_run(shock, seed, "REF_B2_S2")
                 r_b3 = get_run(shock, seed, "SB_B3")
                 r_b3l0 = get_run(shock, seed, "SB_B3_L0")
+                r_b3s = get_run(shock, seed, "SB_B3_SHORT")
+                r_b4 = get_run(shock, seed, "SB_B4")
+                r_b4st = get_run(shock, seed, "SB_B4_STATIC")
+                r_b42h = get_run(shock, seed, "SB_B4_2H")
+
                 if r_b2 and r_b1:
                     a2, a1 = _agent_row(r_b2, tb), _agent_row(r_b1, tb)
                     cash_saving = int(a2["cash_delta_fen"]) - int(a1["cash_delta_fen"])
@@ -1175,7 +1441,7 @@ def _aggregate_batch_results(
                     diff_u = int(a2["net_utility_fen"]) - int(a1["net_utility_fen"])
                     if cash_saving + fric_saving + task_val_delta != diff_u:
                         raise AssertionError(f"Primary B2-B1 decomposition mismatch on {shock} seed={seed}")
-
+                    ext_map.setdefault("SB_B2_minus_B1", []).append(_compute_externality_row(r_b2, r_b1, target_id=tb, target_side="BUYER", seed=seed))
                     add_pair(
                         "SB_B2_minus_B1",
                         "single_buyer",
@@ -1222,37 +1488,118 @@ def _aggregate_batch_results(
                                 "b1_terms_h": [t["initial_term_hours"] for t in t1s],
                             }
                         )
-                if r_b2 and r_b0:
-                    a2, a0 = _agent_row(r_b2, tb), _agent_row(r_b0, tb)
-                    add_pair("SB_B2_minus_B0", "single_buyer", seed, tb, "B2", "B0", a2["net_utility_fen"], a0["net_utility_fen"])
-                if r_b1 and r_b0:
-                    a1, a0 = _agent_row(r_b1, tb), _agent_row(r_b0, tb)
-                    add_pair("SB_B1_minus_B0", "single_buyer", seed, tb, "B1", "B0", a1["net_utility_fen"], a0["net_utility_fen"])
-                if r_b3 and r_b2:
-                    a3, a2 = _agent_row(r_b3, tb), _agent_row(r_b2, tb)
+
+                # v0.4 DYNAMIC primary comparison B4 - B2 (plus full decomposition & externalities!)
+                if r_b4 and r_b2:
+                    a4, a2 = _agent_row(r_b4, tb), _agent_row(r_b2, tb)
+                    cash_saving = int(a4["cash_delta_fen"]) - int(a2["cash_delta_fen"])
+                    fric_saving = -(int(a4["friction_fen"]) - int(a2["friction_fen"]))
+                    task_val_delta = int(a4["completed_task_value_fen"]) - int(a2["completed_task_value_fen"])
+                    diff_u = int(a4["net_utility_fen"]) - int(a2["net_utility_fen"])
+                    if cash_saving + fric_saving + task_val_delta != diff_u:
+                        raise AssertionError(f"Primary B4-B2 decomposition mismatch on {shock} seed={seed}")
+                    ext_map.setdefault("SB_B4_minus_B2", []).append(_compute_externality_row(r_b4, r_b2, target_id=tb, target_side="BUYER", seed=seed))
                     add_pair(
-                        "SB_B3_minus_B2",
+                        "SB_B4_minus_B2",
                         "single_buyer",
                         seed,
                         tb,
-                        "B3",
+                        "B4",
                         "B2",
-                        a3["net_utility_fen"],
+                        a4["net_utility_fen"],
                         a2["net_utility_fen"],
-                        {"a_tasks": a3["tasks_completed"], "b_tasks": a2["tasks_completed"], "a_settled": a3["settled_buys"], "b_settled": a2["settled_buys"]},
+                        {
+                            "target_role": a4["role"],
+                            "a_tasks": a4["tasks_completed"],
+                            "b_tasks": a2["tasks_completed"],
+                            "extra_tasks": int(a4["tasks_completed"]) - int(a2["tasks_completed"]),
+                            "a_cash_delta_fen": a4["cash_delta_fen"],
+                            "b_cash_delta_fen": a2["cash_delta_fen"],
+                            "cash_payment_saving_fen": cash_saving,
+                            "friction_saving_fen": fric_saving,
+                            "task_value_delta_fen": task_val_delta,
+                            "a_expired_units": a4["expired_units"],
+                            "b_expired_units": a2["expired_units"],
+                            "a_settled": a4["settled_buys"],
+                            "b_settled": a2["settled_buys"],
+                        },
                     )
-                if r_b3 and r_b1:
-                    a3, a1 = _agent_row(r_b3, tb), _agent_row(r_b1, tb)
-                    add_pair("SB_B3_minus_B1", "single_buyer", seed, tb, "B3", "B1", a3["net_utility_fen"], a1["net_utility_fen"])
-                if r_b3 and r_b3l0:
-                    a3, al0 = _agent_row(r_b3, tb), _agent_row(r_b3l0, tb)
-                    add_pair("SB_B3_minus_B3_L0", "single_buyer", seed, tb, "B3", "B3_L0", a3["net_utility_fen"], al0["net_utility_fen"])
+                    if shock == "BASE":
+                        t4s = [t for t in r_b4.get("trades", []) if t["buyer_user_id"] == tb and t["status"] == "SETTLED"]
+                        t2s = [t for t in r_b2.get("trades", []) if t["buyer_user_id"] == tb and t["status"] == "SETTLED"]
+                        primary_b4_decomp_rows.append(
+                            {
+                                "master_seed": seed,
+                                "agent_id": tb,
+                                "role": a4["role"],
+                                "a_utility_fen": int(a4["net_utility_fen"]),
+                                "b_utility_fen": int(a2["net_utility_fen"]),
+                                "diff_fen": diff_u,
+                                "cash_payment_saving_fen": cash_saving,
+                                "friction_saving_fen": fric_saving,
+                                "task_value_delta_fen": task_val_delta,
+                                "extra_tasks": int(a4["tasks_completed"]) - int(a2["tasks_completed"]),
+                                "a_settled_buys": len(t4s),
+                                "b_settled_buys": len(t2s),
+                                "a_terms_h": [t.get("entry_term_hours", t["initial_term_hours"]) for t in t4s],
+                                "b_terms_h": [t.get("entry_term_hours", t["initial_term_hours"]) for t in t2s],
+                            }
+                        )
+
+                # Secondary single-buyer pairs + exact externality check
+                for cid, ra, sa, rb, sb in (
+                    ("SB_B2_minus_B0", r_b2, "B2", r_b0, "B0"),
+                    ("SB_B1_minus_B0", r_b1, "B1", r_b0, "B0"),
+                    ("SB_B2_minus_B1_4H", r_b2, "B2", r_b14, "B1_4H"),
+                    ("SB_B3_minus_B2", r_b3, "B3", r_b2, "B2"),
+                    ("SB_B3_minus_B1", r_b3, "B3", r_b1, "B1"),
+                    ("SB_B3_minus_B3_L0", r_b3, "B3", r_b3l0, "B3_L0"),
+                    ("SB_B3_SHORT_minus_B2", r_b3s, "B3_SHORT", r_b2, "B2"),
+                    ("SB_B4_minus_B1_4H", r_b4, "B4", r_b14, "B1_4H"),
+                    ("SB_B4_minus_B3", r_b4, "B4", r_b3, "B3"),
+                    ("SB_B4_minus_B3_SHORT", r_b4, "B4", r_b3s, "B3_SHORT"),
+                    ("SB_B4_minus_B4_STATIC", r_b4, "B4", r_b4st, "B4_STATIC"),
+                    ("SB_B4_minus_B4_2H", r_b4, "B4", r_b42h, "B4_2H"),
+                ):
+                    if ra and rb:
+                        aa, ab = _agent_row(ra, tb), _agent_row(rb, tb)
+                        ext_map.setdefault(cid, []).append(_compute_externality_row(ra, rb, target_id=tb, target_side="BUYER", seed=seed))
+                        add_pair(
+                            cid,
+                            "single_buyer",
+                            seed,
+                            tb,
+                            sa,
+                            sb,
+                            aa["net_utility_fen"],
+                            ab["net_utility_fen"],
+                            {
+                                "target_role": aa["role"],
+                                "a_tasks": aa["tasks_completed"],
+                                "b_tasks": ab["tasks_completed"],
+                                "extra_tasks": int(aa["tasks_completed"]) - int(ab["tasks_completed"]),
+                                "cash_payment_saving_fen": int(aa["cash_delta_fen"]) - int(ab["cash_delta_fen"]),
+                                "friction_saving_fen": -(int(aa["friction_fen"]) - int(ab["friction_fen"])),
+                                "task_value_delta_fen": int(aa["completed_task_value_fen"]) - int(ab["completed_task_value_fen"]),
+                                "a_settled": aa["settled_buys"],
+                                "b_settled": ab["settled_buys"],
+                            },
+                        )
 
         # ---- Exp 1b: Single-Seller Replacement ----
-        if "single_seller" in experiments:
-            s_arms = [("S0", "SS_S0"), ("S1", "SS_S1"), ("S2", "REF_B2_S2"), ("S3", "SS_S3")]
-            if include_ablations:
-                s_arms.append(("S2_D60", "SS_S2_D60"))
+        if "single_seller" in experiments or is_dynamic_17:
+            if is_dynamic_17:
+                s_arms = [
+                    ("S2", "REF_B2_S2"),
+                    ("S2_D60", "SS_S2_D60"),
+                    ("S3", "SS_S3"),
+                    ("S4", "SS_S4"),
+                    ("S4_NOBOOK", "SS_S4_NOBOOK"),
+                ]
+            else:
+                s_arms = [("S0", "SS_S0"), ("S1", "SS_S1"), ("S2", "REF_B2_S2"), ("S3", "SS_S3")]
+                if include_ablations:
+                    s_arms.append(("S2_D60", "SS_S2_D60"))
             ss_stats: dict[str, dict[str, Any]] = {}
             md_diag: dict[str, Any] = {}
             for scode, arm_id in s_arms:
@@ -1281,7 +1628,7 @@ def _aggregate_batch_results(
                         "abs_negative_utility_rate": _safe_ratio(neg_all, n_s, "无有效样本"),
                         "settled_negative_utility_rate": _safe_ratio(neg_settled, len(settled_s), "无成功卖出样本"),
                     }
-                    if scode in ("S2", "S2_D60"):
+                    if scode in ("S2", "S2_D60", "S4", "S4_NOBOOK"):
                         all_md = [m for _, _, mds in rows_a_s for m in mds]
                         md_diag[scode] = {
                             "target_markdown_triggered_count": len(all_md),
@@ -1302,6 +1649,8 @@ def _aggregate_batch_results(
                 r_s2 = get_run(shock, seed, "REF_B2_S2")
                 r_s3 = get_run(shock, seed, "SS_S3")
                 r_s2d60 = get_run(shock, seed, "SS_S2_D60")
+                r_s4 = get_run(shock, seed, "SS_S4")
+                r_s4nb = get_run(shock, seed, "SS_S4_NOBOOK")
                 for cid, ra, sa, rb, sb in (
                     ("SS_S2_minus_S1", r_s2, "S2", r_s1, "S1"),
                     ("SS_S2_minus_S0", r_s2, "S2", r_s0, "S0"),
@@ -1309,9 +1658,14 @@ def _aggregate_batch_results(
                     ("SS_S3_minus_S2", r_s3, "S3", r_s2, "S2"),
                     ("SS_S3_minus_S0", r_s3, "S3", r_s0, "S0"),
                     ("SS_S2_D60_minus_S2", r_s2d60, "S2_D60", r_s2, "S2"),
+                    ("SS_S4_minus_S2", r_s4, "S4", r_s2, "S2"),
+                    ("SS_S4_minus_S2_D60", r_s4, "S4", r_s2d60, "S2_D60"),
+                    ("SS_S4_minus_S3", r_s4, "S4", r_s3, "S3"),
+                    ("SS_S4_minus_S4_NOBOOK", r_s4, "S4", r_s4nb, "S4_NOBOOK"),
                 ):
                     if ra and rb:
                         aa, ab = _agent_row(ra, ts), _agent_row(rb, ts)
+                        ext_map.setdefault(cid, []).append(_compute_externality_row(ra, rb, target_id=ts, target_side="SELLER", seed=seed))
                         add_pair(
                             cid,
                             "single_seller",
@@ -1325,11 +1679,12 @@ def _aggregate_batch_results(
                         )
 
         # ---- Exp 2: Market-Wide Replacement (Strict per-run integer buyer+seller==W aggregation!) ----
-        if "market_wide" in experiments:
+        if "market_wide" in experiments or is_dynamic_17:
+            mw_arms_list = DYNAMIC_MARKET_WIDE_ARMS if is_dynamic_17 else MARKET_WIDE_ARMS
             mw_stats: dict[str, dict[str, Any]] = {}
             no_trade_by_seed = {seed: get_run(shock, seed, "MW_B0_S0") for seed in seeds}
 
-            for mw_arm, mb, ms in MARKET_WIDE_ARMS:
+            for mw_arm, mb, ms in mw_arms_list:
                 lookup_arm = "REF_B2_S2" if mw_arm == "MW_B2_S2" else mw_arm
                 runs = [(seed, get_run(shock, seed, lookup_arm)) for seed in seeds]
                 runs = [(seed, r) for seed, r in runs if r is not None]
@@ -1337,7 +1692,6 @@ def _aggregate_batch_results(
                     continue
                 n = len(runs)
 
-                # Sum in exact integers per run first, verify buyer_sum + seller_sum == W!
                 buyer_sum_all = 0
                 seller_sum_all = 0
                 buyer_person_runs = 0
@@ -1350,12 +1704,18 @@ def _aggregate_batch_results(
                 seller_settled_neg_runs = 0
                 buyer_worse_nt = 0
                 seller_worse_nt = 0
+                seller_worse_nt_diff_sum = 0
 
                 w_term_counts: Counter[str] = Counter()
                 w_delivered_total = 0
                 w_purch_exp_total = 0
                 f_delivered_total = 0
                 f_purch_exp_total = 0
+                uniq_locked_lots_tot = 0
+                uniq_settled_lots_tot = 0
+                uniq_locked_buyers_tot = 0
+                uniq_settled_buyers_tot = 0
+                retry_agg: Counter[str] = Counter()
 
                 for seed, r in runs:
                     b_sum_r = int(r["by_side"]["BUYER"]["utility_sum_fen"])
@@ -1373,24 +1733,46 @@ def _aggregate_batch_results(
                     seller_settled_person_runs += int(r["by_side"]["SELLER"]["settled_agent_count"])
                     seller_settled_neg_runs += int(r["by_side"]["SELLER"]["settled_negative_utility_count"])
 
-                    # Compare exact same agent against no-trade baseline B0+S0 in same seed!
                     r_nt = no_trade_by_seed.get(seed)
                     if r_nt is not None:
                         nt_u = {a["agent_id"]: int(a["net_utility_fen"]) for a in r_nt["agents"]}
                         for a in r["agents"]:
-                            if int(a["net_utility_fen"]) < nt_u.get(a["agent_id"], 0):
+                            du_nt = int(a["net_utility_fen"]) - nt_u.get(a["agent_id"], 0)
+                            if du_nt < 0:
                                 if a["side"] == "BUYER":
                                     buyer_worse_nt += 1
                                 else:
                                     seller_worse_nt += 1
+                                    seller_worse_nt_diff_sum += du_nt
+
+                    d4 = r.get("delivery_rates_4way") or {}
+                    uniq_locked_lots_tot += int(d4.get("unique_locked_lots_count", 0))
+                    uniq_settled_lots_tot += int(d4.get("unique_settled_lots_count", 0))
+                    uniq_locked_buyers_tot += int(d4.get("unique_locked_buyers_count", 0))
+                    uniq_settled_buyers_tot += int(d4.get("unique_settled_buyers_count", 0))
+                    ro = r.get("retry_lot_outcomes") or {}
+                    for rk_f in (
+                        "lots_with_first_failure",
+                        "lots_retried_count",
+                        "retried_succeeded_count",
+                        "original_buyer_succeeded",
+                        "replaced_buyer_succeeded",
+                        "replaced_orig_buyer_got_other_lot",
+                        "never_delivered",
+                        "retried_but_never_delivered",
+                        "never_retried_never_delivered",
+                        "all_unfulfilled_orig_buyer_got_other_lot",
+                    ):
+                        retry_agg[rk_f] += int(ro.get(rk_f, 0))
 
                     w_delivered_total += int(r["by_contract"]["WEEKLY"]["delivered_units"])
                     w_purch_exp_total += int(r["by_contract"]["WEEKLY"].get("purchased_expired_units", 0))
                     f_delivered_total += int(r["by_contract"]["FIXED"]["delivered_units"])
                     f_purch_exp_total += int(r["by_contract"]["FIXED"].get("purchased_expired_units", 0))
+                    term_key = "entry_term_hours" if market_mode == "DYNAMIC" else "initial_term_hours"
                     for t in r.get("trades", []):
                         if t["status"] == "SETTLED" and t["contract_type"] == "WEEKLY":
-                            w_term_counts[_term_label(t["initial_term_hours"])] += 1
+                            w_term_counts[_term_label(t.get(term_key, t["initial_term_hours"]))] += 1
 
                 w_util_vals = [r["by_contract"]["WEEKLY"]["purchased_utilization"]["value"] for _, r in runs if r["by_contract"]["WEEKLY"]["purchased_utilization"]["value"] is not None]
                 f_util_vals = [r["by_contract"]["FIXED"]["purchased_utilization"]["value"] for _, r in runs if r["by_contract"]["FIXED"]["purchased_utilization"]["value"] is not None]
@@ -1406,7 +1788,6 @@ def _aggregate_batch_results(
                     "mean_friction_fen": round(sum(r["friction_fen"] for _, r in runs) / n, 2),
                     "mean_weekly_welfare_fen": round(sum(r["by_contract"]["WEEKLY"]["welfare_fen"] for _, r in runs) / n, 2),
                     "mean_fixed_welfare_fen": round(sum(r["by_contract"]["FIXED"]["welfare_fen"] for _, r in runs) / n, 2),
-                    # Two-sided per-capita & distributional counts strictly from THIS combo's own runs!
                     "mean_buyer_total_utility_fen": round(buyer_sum_all / n, 2),
                     "mean_seller_total_utility_fen": round(seller_sum_all / n, 2),
                     "mean_buyer_utility_fen": round(buyer_sum_all / max(1, buyer_person_runs), 2),
@@ -1422,14 +1803,31 @@ def _aggregate_batch_results(
                     "buyer_worse_than_no_trade_rate": _safe_ratio(buyer_worse_nt, buyer_person_runs, "无买方样本"),
                     "seller_worse_than_no_trade_count": seller_worse_nt,
                     "seller_worse_than_no_trade_rate": _safe_ratio(seller_worse_nt, seller_person_runs, "无卖方样本"),
+                    "seller_worse_than_no_trade_mean_diff_fen": (
+                        round(seller_worse_nt_diff_sum / seller_worse_nt, 2) if seller_worse_nt > 0 else None
+                    ),
                     "mean_tasks_completed": round(sum(r["market_metrics"]["tasks_completed"] for _, r in runs) / n, 2),
                     "mean_tasks_total": round(sum(r["market_metrics"]["tasks_total"] for _, r in runs) / n, 2),
+                    "mean_in_trading_tasks_completed": round(sum(int(r["market_metrics"].get("in_trading_tasks_completed", 0)) for _, r in runs) / n, 2),
+                    "mean_post_close_tasks_completed": round(sum(int(r["market_metrics"].get("post_close_tasks_completed", 0)) for _, r in runs) / n, 2),
                     "total_settled_count": tot_settled_mw,
                     "total_locked_count": tot_locked_mw,
                     "mean_settled_count": round(tot_settled_mw / n, 2),
                     "mean_locked_count": round(tot_locked_mw / n, 2),
                     "mean_delivery_success_rate": round(sum(dsr_vals) / len(dsr_vals), 4) if dsr_vals else None,
                     "pooled_delivery_success_rate": _safe_ratio(tot_settled_mw, tot_locked_mw, "无锁定交割单"),
+                    "delivery_rates_4way_pooled": {
+                        "by_attempt": _safe_ratio(tot_settled_mw, tot_locked_mw, "无锁定交割尝试"),
+                        "by_world_equal_weight": {
+                            "value": round(sum(dsr_vals) / len(dsr_vals), 6) if dsr_vals else None,
+                            "numerator": round(sum(dsr_vals), 6),
+                            "denominator": len(dsr_vals),
+                            "null_reason": None if dsr_vals else "无存在锁定成交的世界",
+                        },
+                        "by_unique_lot": _safe_ratio(uniq_settled_lots_tot, uniq_locked_lots_tot, "无曾锁定批次"),
+                        "by_unique_buyer": _safe_ratio(uniq_settled_buyers_tot, uniq_locked_buyers_tot, "无曾锁单买家"),
+                    },
+                    "retry_lot_outcomes_pooled": dict(retry_agg),
                     "max_latest_lock_offset_s": max(lock_offsets) if lock_offsets else None,
                     "mean_weekly_expired_bp": round(sum(r["by_contract"]["WEEKLY"]["expired_units"] for _, r in runs) / n, 2),
                     "mean_weekly_expiry_rate": round(sum(r["by_contract"]["WEEKLY"]["overall_expiry_rate"]["value"] or 0.0 for _, r in runs) / n, 4),
@@ -1459,6 +1857,9 @@ def _aggregate_batch_results(
                 r22 = get_run(shock, seed, "REF_B2_S2")
                 r32 = get_run(shock, seed, "MW_B3_S2")
                 r33 = get_run(shock, seed, "MW_B3_S3")
+                r42 = get_run(shock, seed, "MW_B4_S2")
+                r24 = get_run(shock, seed, "MW_B2_S4")
+                r44 = get_run(shock, seed, "MW_B4_S4")
                 for cid, ra, sa, rb, sb in (
                     ("MW_B2S2_minus_B0S0", r22, "B2+S2", r00, "B0+S0"),
                     ("MW_B3S3_minus_B0S0", r33, "B3+S3", r00, "B0+S0"),
@@ -1466,9 +1867,20 @@ def _aggregate_batch_results(
                     ("MW_B2S2_minus_B2S1", r22, "B2+S2", r21, "B2+S1"),
                     ("MW_B3S2_minus_B2S2", r32, "B3+S2", r22, "B2+S2"),
                     ("MW_B3S3_minus_B3S2", r33, "B3+S3", r32, "B3+S2"),
+                    ("MW_B4S4_minus_B0S0", r44, "B4+S4", r00, "B0+S0"),
+                    ("MW_B4S4_minus_B1S1", r44, "B4+S4", r11, "B1+S1"),
+                    ("MW_B4S4_minus_B2S2", r44, "B4+S4", r22, "B2+S2"),
+                    ("MW_B4S4_minus_B3S3", r44, "B4+S4", r33, "B3+S3"),
+                    ("MW_B4S2_minus_B2S2", r42, "B4+S2", r22, "B2+S2"),
+                    ("MW_B2S4_minus_B2S2", r24, "B2+S4", r22, "B2+S2"),
                 ):
                     if ra and rb:
                         add_pair(cid, "market_wide", seed, "MARKET", sa, sb, ra["welfare_fen"], rb["welfare_fen"])
+                # Two-sided interaction term: W44 - W42 - W24 + W22 = (W44 - W42) - (W24 - W22)
+                if r44 and r42 and r24 and r22:
+                    inter_a = int(r44["welfare_fen"]) - int(r42["welfare_fen"])
+                    inter_b = int(r24["welfare_fen"]) - int(r22["welfare_fen"])
+                    add_pair("MW_B4S4_interaction", "market_wide", seed, "MARKET", "W44-W42", "W24-W22", inter_a, inter_b)
 
         comparisons_by_shock[shock] = {
             cid: paired_bootstrap_summary(
@@ -1476,25 +1888,44 @@ def _aggregate_batch_results(
                 n_resamples=bootstrap_resamples,
                 bootstrap_seed=derive_seed(20261231, shock, cid),
                 rate_label=("总福利低于对照比例" if cid.startswith("MW_") else "相对跑输率 (ΔU<0)"),
+                unified_v04_rule=unified_v04_bootstrap,
             )
             for cid, rows in comp_map.items()
         }
+        externalities_by_shock[shock] = {
+            cid: {
+                "n_seeds": len(erows),
+                "identity_verified": True,
+                "du_target": paired_bootstrap_summary(erows, metric_key="du_target_fen", n_resamples=bootstrap_resamples, bootstrap_seed=derive_seed(20261231, "ext_t", shock, cid), unified_v04_rule=unified_v04_bootstrap),
+                "du_other_same_side": paired_bootstrap_summary(erows, metric_key="du_other_same_side_fen", n_resamples=bootstrap_resamples, bootstrap_seed=derive_seed(20261231, "ext_s", shock, cid), unified_v04_rule=unified_v04_bootstrap),
+                "du_opposite_side": paired_bootstrap_summary(erows, metric_key="du_opposite_side_fen", n_resamples=bootstrap_resamples, bootstrap_seed=derive_seed(20261231, "ext_o", shock, cid), unified_v04_rule=unified_v04_bootstrap),
+                "dw_total": paired_bootstrap_summary(erows, metric_key="dw_fen", n_resamples=bootstrap_resamples, bootstrap_seed=derive_seed(20261231, "ext_w", shock, cid), unified_v04_rule=unified_v04_bootstrap),
+            }
+            for cid, erows in ext_map.items()
+        }
 
-    # Primary test decomposition & exploratory Regular vs Rush subgroups
-    primary_decomposition = _summarize_primary_decomposition(primary_decomp_rows, bootstrap_resamples)
+    primary_decomposition = _summarize_primary_decomposition(primary_decomp_rows, bootstrap_resamples, unified_v04_bootstrap=unified_v04_bootstrap)
+    primary_b4_decomposition = _summarize_primary_decomposition(primary_b4_decomp_rows, bootstrap_resamples, unified_v04_bootstrap=unified_v04_bootstrap)
 
-    # Direct same-seed Shock minus BASE Paired Difference-in-Differences (Section 四.6!)
-    shock_vs_base_did = _build_shock_vs_base_did(shocks, paired_rows, bootstrap_resamples)
+    shock_vs_base_did = _build_shock_vs_base_did(
+        shocks,
+        paired_rows,
+        bootstrap_resamples,
+        unified_v04_bootstrap=unified_v04_bootstrap,
+        results_by_key=results_by_key,
+        seeds=seeds,
+    )
 
     primary_test = comparisons_by_shock.get("BASE", {}).get("SB_B2_minus_B1")
+    primary_test_b4 = comparisons_by_shock.get("BASE", {}).get("SB_B4_minus_B2")
     primary_pairs = [
-        r for r in paired_rows if r["shock_name"] == "BASE" and r["comparison"] == "SB_B2_minus_B1"
+        r for r in paired_rows if r["shock_name"] == "BASE" and r["comparison"] == ("SB_B4_minus_B2" if market_mode == "DYNAMIC" else "SB_B2_minus_B1")
     ]
     worst_case_detail = None
     if primary_pairs:
         worst_p = min(primary_pairs, key=lambda r: (r["diff_fen"], r["master_seed"]))
         worst_case_detail = {
-            "scope": "BASE 主检验 SB_B2_minus_B1",
+            "scope": ("BASE 主检验 SB_B4_minus_B2" if market_mode == "DYNAMIC" else "BASE 主检验 SB_B2_minus_B1"),
             **worst_p,
             "is_negative": worst_p["diff_fen"] < 0,
         }
@@ -1504,15 +1935,18 @@ def _aggregate_batch_results(
     return {
         "synthetic_data": True,
         "engine_version": ENGINE_VERSION,
+        "market_mode": market_mode,
         "code_version": git_info["git_head"],
         "git_dirty": git_info["git_dirty"],
         "code_fingerprint": code_fingerprint,
         "batch_id": batch_id,
         "mode": mode,
-        "is_quick_mode": (mode == "quick"),
+        "is_quick_mode": (mode in ("quick", "dynamic_quick")),
         "preset": preset,
         "scenario_version": scenarios_cfg.get("config_version", "sim-scenarios-v1.0"),
         "strategy_params_version": strategy_params.get("params_version", "strategy-params-v1.0-frozen"),
+        "bootstrap_rule": "v04_unified_rule" if unified_v04_bootstrap else "legacy_v032_rule",
+        "bootstrap_resamples": bootstrap_resamples,
         "config_digest": config_digest,
         "shocks": list(shocks),
         "seeds": list(seeds),
@@ -1527,13 +1961,17 @@ def _aggregate_batch_results(
         "validation_errors": validation_errors,
         "elapsed_total_s": elapsed_total_s,
         "primary_test_b2_vs_b1_base": primary_test,
+        "primary_test_b4_vs_b2_base": primary_test_b4,
         "primary_pairs": primary_pairs,
-        "primary_decomposition": primary_decomposition,
+        "primary_decomposition": primary_b4_decomposition if market_mode == "DYNAMIC" else primary_decomposition,
+        "primary_decomposition_b2_vs_b1": primary_decomposition,
+        "primary_decomposition_b4_vs_b2": primary_b4_decomposition,
         "worst_case_detail": worst_case_detail,
         "single_buyer_by_shock": single_buyer_summary,
         "single_seller_by_shock": single_seller_summary,
         "market_wide_by_shock": market_wide_summary,
         "paired_comparisons_by_shock": comparisons_by_shock,
+        "externalities_by_shock": externalities_by_shock,
         "markdown_diagnostics_by_shock": markdown_diagnostics_by_shock,
         "shock_vs_base_did": shock_vs_base_did,
         "stress_diagnosis": stress_diagnosis,
@@ -1541,7 +1979,12 @@ def _aggregate_batch_results(
     }
 
 
-def _summarize_primary_decomposition(rows: list[dict[str, Any]], bootstrap_resamples: int) -> dict[str, Any]:
+def _summarize_primary_decomposition(
+    rows: list[dict[str, Any]],
+    bootstrap_resamples: int,
+    *,
+    unified_v04_bootstrap: bool = False,
+) -> dict[str, Any]:
     if not rows:
         return {"available": False}
     n = len(rows)
@@ -1552,8 +1995,10 @@ def _summarize_primary_decomposition(rows: list[dict[str, Any]], bootstrap_resam
     mean_extra_tasks = round(sum(r["extra_tasks"] for r in rows) / n, 2)
 
     subgroups: dict[str, Any] = {}
+    sub_rows_by_role: dict[str, list[dict[str, Any]]] = {}
     for role in ("WEEKLY_REGULAR_BUYER", "WEEKLY_RUSH_BUYER"):
         sub = [r for r in rows if r["role"] == role]
+        sub_rows_by_role[role] = sub
         if sub:
             k = len(sub)
             bs = paired_bootstrap_summary(
@@ -1561,6 +2006,7 @@ def _summarize_primary_decomposition(rows: list[dict[str, Any]], bootstrap_resam
                 metric_key="diff_fen",
                 n_resamples=bootstrap_resamples,
                 bootstrap_seed=derive_seed(20261231, "subgroup", role),
+                unified_v04_rule=unified_v04_bootstrap,
             )
             subgroups[role] = {
                 "exploratory": True,
@@ -1569,12 +2015,20 @@ def _summarize_primary_decomposition(rows: list[dict[str, Any]], bootstrap_resam
                 "median_diff_fen": bs["median"],
                 "ci95_low": bs["ci95_low"],
                 "ci95_high": bs["ci95_high"],
+                "ci_crosses_zero": bs["ci_crosses_zero"],
                 "win_tie_loss": [bs["win_count"], bs["tie_count"], bs["loss_count"]],
                 "mean_cash_payment_saving_fen": round(sum(r["cash_payment_saving_fen"] for r in sub) / k, 2),
                 "mean_friction_saving_fen": round(sum(r["friction_saving_fen"] for r in sub) / k, 2),
                 "mean_task_value_delta_fen": round(sum(r["task_value_delta_fen"] for r in sub) / k, 2),
                 "mean_extra_tasks": round(sum(r["extra_tasks"] for r in sub) / k, 2),
             }
+
+    rush_vs_regular_diff = independent_group_diff_bootstrap(
+        sub_rows_by_role.get("WEEKLY_RUSH_BUYER", []),
+        sub_rows_by_role.get("WEEKLY_REGULAR_BUYER", []),
+        metric_key="diff_fen",
+        n_resamples=10000 if unified_v04_bootstrap else bootstrap_resamples,
+    )
 
     return {
         "available": True,
@@ -1585,12 +2039,19 @@ def _summarize_primary_decomposition(rows: list[dict[str, Any]], bootstrap_resam
         "mean_task_value_delta_fen": mean_tval,
         "mean_extra_tasks": mean_extra_tasks,
         "subgroups_exploratory": subgroups,
+        "rush_minus_regular_direct_test": rush_vs_regular_diff,
         "per_seed": rows,
     }
 
 
 def _build_shock_vs_base_did(
-    shocks: list[str], paired_rows: list[dict[str, Any]], bootstrap_resamples: int
+    shocks: list[str],
+    paired_rows: list[dict[str, Any]],
+    bootstrap_resamples: int,
+    *,
+    unified_v04_bootstrap: bool = False,
+    results_by_key: dict[str, dict[str, Any]] | None = None,
+    seeds: list[int] | None = None,
 ) -> dict[str, dict[str, Any]]:
     if "BASE" not in shocks or len(shocks) <= 1:
         return {}
@@ -1600,10 +2061,17 @@ def _build_shock_vs_base_did(
     target_comps = (
         "SB_B2_minus_B1",
         "SB_B3_minus_B2",
+        "SB_B4_minus_B2",
+        "SB_B4_minus_B1_4H",
+        "SB_B4_minus_B4_STATIC",
         "SS_S2_minus_S1",
         "SS_S3_minus_S2",
         "SS_S2_minus_S0",
+        "SS_S4_minus_S2",
+        "SS_S4_minus_S3",
         "MW_B2S2_minus_B0S0",
+        "MW_B4S4_minus_B0S0",
+        "MW_B4S4_minus_B2S2",
     )
     out: dict[str, dict[str, Any]] = {}
     for sh in shocks:
@@ -1634,7 +2102,33 @@ def _build_shock_vs_base_did(
                     n_resamples=bootstrap_resamples,
                     bootstrap_seed=derive_seed(20261231, "did", sh, cid),
                     rate_label="冲击下差值低于BASE比例",
+                    unified_v04_rule=unified_v04_bootstrap,
                 )
+        # Explicit W (absolute welfare) vs G = W - W0 (trading gain over self-use) DiD for REF_B2_S2 and MW_B4_S4!
+        if results_by_key and seeds:
+            for arm_label, arm_id in (("REF_B2_S2", "REF_B2_S2"), ("MW_B4_S4", "MW_B4_S4")):
+                dw_pairs = []
+                dw0_pairs = []
+                dg_pairs = []
+                for seed in sorted(seeds):
+                    r_sh = results_by_key.get(f"{sh}__s{seed}__{arm_id}")
+                    r_ba = results_by_key.get(f"BASE__s{seed}__{arm_id}")
+                    r0_sh = results_by_key.get(f"{sh}__s{seed}__MW_B0_S0")
+                    r0_ba = results_by_key.get(f"BASE__s{seed}__MW_B0_S0")
+                    if r_sh and r_ba:
+                        dw_pairs.append({"master_seed": seed, "agent_id": "MARKET", "a_utility_fen": int(r_sh["welfare_fen"]), "b_utility_fen": int(r_ba["welfare_fen"]), "diff_fen": int(r_sh["welfare_fen"]) - int(r_ba["welfare_fen"])})
+                    if r0_sh and r0_ba:
+                        dw0_pairs.append({"master_seed": seed, "agent_id": "MARKET", "a_utility_fen": int(r0_sh["welfare_fen"]), "b_utility_fen": int(r0_ba["welfare_fen"]), "diff_fen": int(r0_sh["welfare_fen"]) - int(r0_ba["welfare_fen"])})
+                    if r_sh and r_ba and r0_sh and r0_ba:
+                        g_sh = int(r_sh["welfare_fen"]) - int(r0_sh["welfare_fen"])
+                        g_ba = int(r_ba["welfare_fen"]) - int(r0_ba["welfare_fen"])
+                        dg_pairs.append({"master_seed": seed, "agent_id": "MARKET", "a_utility_fen": g_sh, "b_utility_fen": g_ba, "diff_fen": g_sh - g_ba})
+                if dw_pairs:
+                    sh_map[f"ABS_DELTA_W__{arm_label}"] = paired_bootstrap_summary(dw_pairs, metric_key="diff_fen", n_resamples=bootstrap_resamples, bootstrap_seed=derive_seed(20261231, "dw", sh, arm_label), rate_label="冲击下绝对W低于BASE比例", unified_v04_rule=unified_v04_bootstrap)
+                if dw0_pairs and arm_label == "REF_B2_S2":
+                    sh_map["ABS_DELTA_W0__NO_TRADE"] = paired_bootstrap_summary(dw0_pairs, metric_key="diff_fen", n_resamples=bootstrap_resamples, bootstrap_seed=derive_seed(20261231, "dw0", sh), rate_label="冲击下自持W0低于BASE比例", unified_v04_rule=unified_v04_bootstrap)
+                if dg_pairs:
+                    sh_map[f"GAIN_DELTA_G__{arm_label}"] = paired_bootstrap_summary(dg_pairs, metric_key="diff_fen", n_resamples=bootstrap_resamples, bootstrap_seed=derive_seed(20261231, "dg", sh, arm_label), rate_label="冲击下交易增益G低于BASE比例", unified_v04_rule=unified_v04_bootstrap)
         out[sh] = sh_map
     return out
 
@@ -1713,6 +2207,10 @@ def _write_runs_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, di
         "open_sell_orders_end", "open_buy_orders_end", "pending_settlements_end", "total_frozen_fen_end",
         "early_entry_violation_count",
         "conservation_ok", "welfare_identity_ok", "input_digest", "result_digest", "elapsed_s",
+        "market_mode", "in_trading_tasks_completed", "post_close_tasks_completed",
+        "in_trading_task_value_fen", "post_close_task_value_fen",
+        "unique_locked_lots_count", "unique_settled_lots_count",
+        "unique_locked_buyers_count", "unique_settled_buyers_count",
     ]
     out_rows = []
     for job in jobs:
@@ -1724,6 +2222,7 @@ def _write_runs_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, di
         bf = r["by_contract"]["FIXED"]
         bs = r["by_side"]
         td = r["terminal_drain"]
+        d4 = r.get("delivery_rates_4way") or {}
         out_rows.append(
             {
                 "run_key": r["run_key"],
@@ -1783,6 +2282,15 @@ def _write_runs_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, di
                 "input_digest": r["input_digest"],
                 "result_digest": r["result_digest"],
                 "elapsed_s": r["elapsed_s"],
+                "market_mode": r.get("market_mode", "LEGACY"),
+                "in_trading_tasks_completed": mm.get("in_trading_tasks_completed", mm["tasks_completed"]),
+                "post_close_tasks_completed": mm.get("post_close_tasks_completed", 0),
+                "in_trading_task_value_fen": mm.get("in_trading_task_value_fen", r["completed_task_value_fen"]),
+                "post_close_task_value_fen": mm.get("post_close_task_value_fen", 0),
+                "unique_locked_lots_count": d4.get("unique_locked_lots_count", 0),
+                "unique_settled_lots_count": d4.get("unique_settled_lots_count", 0),
+                "unique_locked_buyers_count": d4.get("unique_locked_buyers_count", 0),
+                "unique_settled_buyers_count": d4.get("unique_settled_buyers_count", 0),
             }
         )
     _atomic_write_csv(path, fields, out_rows)
@@ -1797,7 +2305,9 @@ def _write_agents_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, 
         "tasks_completed", "tasks_total", "task_consumed_units",
         "purchased_units", "purchased_consumed_units", "purchased_expired_units", "expired_units",
         "settled_buys", "settled_sells", "time_weighted_frozen_fen",
-        "entry_time_s", "first_decision_s", "first_trade_action_s", "early_action_violations",
+        "entry_time_s", "entry_wave", "first_decision_s", "first_trade_action_s", "early_action_violations",
+        "in_trading_tasks_completed", "post_close_tasks_completed",
+        "in_trading_task_value_fen", "post_close_task_value_fen",
     ]
     out_rows = []
     for job in jobs:
@@ -1822,9 +2332,10 @@ def _write_lots_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, di
     fields = [
         "run_key", "shock_name", "master_seed", "arm_id",
         "lot_id", "plan_id", "contract_type", "seller_user_id",
-        "initial_units", "market_start_s", "quota_expires_at_s", "initial_term_s", "initial_term_hours",
+        "initial_units", "market_start_s", "available_at_s", "quota_expires_at_s",
+        "initial_term_s", "initial_term_hours", "entry_term_s", "entry_term_hours",
         "seller_self_consumed_units", "seller_self_tasks_completed", "seller_self_task_value_fen",
-        "settled_trade_id", "settled_settlement_id", "buyer_user_id", "settled_at_s", "actual_paid_fen",
+        "settled_trade_id", "settled_settlement_id", "buyer_user_id", "settled_at_s", "post_settlement_usable_s", "actual_paid_fen",
         "buyer_task_consumed_units", "buyer_tasks_completed", "buyer_task_value_fen",
         "shortage_external_loss_units", "expired_units", "expired_owner", "conservation_ok",
     ]
@@ -1854,8 +2365,10 @@ def _write_trades_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, 
         "quantity_units", "price_fen", "actual_paid_fen", "actual_delivered_units",
         "seller_original_ask_fen", "markdown_triggered",
         "buyer_friction_fen", "matched_tier_index",
-        "market_start_s", "quota_expires_at_s", "initial_term_s", "initial_term_hours",
-        "effective_remaining_s", "match_mode", "locked_at_s", "delivery_deadline_at_s",
+        "market_start_s", "available_at_s", "quota_expires_at_s",
+        "initial_term_s", "initial_term_hours", "entry_term_s", "entry_term_hours",
+        "lock_remaining_s", "effective_remaining_s", "guaranteed_remaining_s", "post_settlement_usable_s",
+        "match_mode", "locked_at_s", "delivery_deadline_at_s",
         "executed_at_s", "status", "failure_code",
         "buyer_task_consumed_units", "buyer_tasks_completed", "buyer_task_value_fen",
         "buyer_expired_units", "expired_units",
@@ -1875,6 +2388,95 @@ def _write_trades_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, 
                     **t,
                 }
             )
+    _atomic_write_csv(path, fields, out_rows)
+
+
+def _write_intraday_15m_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, dict[str, Any]]) -> None:
+    fields = [
+        "run_key", "shock_name", "master_seed", "arm_id",
+        "bin_index", "bin_start_offset_s", "bin_end_offset_s",
+        "new_entries", "new_buyers", "new_sellers",
+        "active_buyers", "active_sellers", "sellable_lots",
+        "open_bids", "open_asks", "best_compatible_spread_fen", "uncrossed_compatible_spread_min_fen",
+        "opp_crossed_locked", "opp_price_not_crossing", "opp_term_incompatible",
+        "opp_one_sided_only", "opp_contract_mismatch", "opp_cancel_or_reprice",
+        "cancels_reprices", "locks", "settled", "delivery_failed", "failed_by_reason_json",
+    ]
+    out_rows = []
+    for job in jobs:
+        r = results_by_key.get(job.run_key)
+        if not r:
+            continue
+        for b in r.get("intraday_15m_bins", []):
+            cats = b.get("opportunities_by_category") or {}
+            out_rows.append(
+                {
+                    "run_key": r["run_key"],
+                    "shock_name": r["shock_name"],
+                    "master_seed": r["master_seed"],
+                    "arm_id": r["arm_id"],
+                    "bin_index": b["bin_index"],
+                    "bin_start_offset_s": b["bin_start_offset_s"],
+                    "bin_end_offset_s": b["bin_end_offset_s"],
+                    "new_entries": b["new_entries"],
+                    "new_buyers": b["new_buyers"],
+                    "new_sellers": b["new_sellers"],
+                    "active_buyers": b["active_buyers"],
+                    "active_sellers": b["active_sellers"],
+                    "sellable_lots": b["sellable_lots"],
+                    "open_bids": b["open_bids"],
+                    "open_asks": b["open_asks"],
+                    "best_compatible_spread_fen": b["best_compatible_spread_fen"],
+                    "uncrossed_compatible_spread_min_fen": b["uncrossed_compatible_spread_min_fen"],
+                    "opp_crossed_locked": cats.get("CROSSED_LOCKED", 0),
+                    "opp_price_not_crossing": cats.get("PRICE_NOT_CROSSING", 0),
+                    "opp_term_incompatible": cats.get("TERM_INCOMPATIBLE", 0),
+                    "opp_one_sided_only": cats.get("ONE_SIDED_ONLY", 0),
+                    "opp_contract_mismatch": cats.get("CONTRACT_MISMATCH", 0),
+                    "opp_cancel_or_reprice": cats.get("CANCEL_OR_REPRICE", 0),
+                    "cancels_reprices": b["cancels_reprices"],
+                    "locks": b["locks"],
+                    "settled": b["settled"],
+                    "delivery_failed": b["delivery_failed"],
+                    "failed_by_reason_json": json.dumps(b.get("failed_by_reason", {}), ensure_ascii=False, sort_keys=True),
+                }
+            )
+    _atomic_write_csv(path, fields, out_rows)
+
+
+def _write_shock_windows_csv(path: Path, jobs: list[RunJob], results_by_key: dict[str, dict[str, Any]]) -> None:
+    fields = [
+        "run_key", "shock_name", "master_seed", "arm_id",
+        "scope", "phase", "present_agents", "locks", "settled", "delivery_failed",
+        "order_actions_json", "opportunities_json", "repricing_testable", "repricing_note",
+    ]
+    out_rows = []
+    for job in jobs:
+        r = results_by_key.get(job.run_key)
+        if not r:
+            continue
+        swa = r.get("shock_window_activity") or {}
+        for scope in ("market_wide", "affected_agents"):
+            pmap = swa.get(scope) or {}
+            for ph, pinfo in pmap.items():
+                out_rows.append(
+                    {
+                        "run_key": r["run_key"],
+                        "shock_name": r["shock_name"],
+                        "master_seed": r["master_seed"],
+                        "arm_id": r["arm_id"],
+                        "scope": scope,
+                        "phase": ph,
+                        "present_agents": pinfo.get("present_agents"),
+                        "locks": pinfo.get("locks", 0),
+                        "settled": pinfo.get("settled", 0),
+                        "delivery_failed": pinfo.get("delivery_failed", 0),
+                        "order_actions_json": json.dumps(pinfo.get("order_actions", {}), ensure_ascii=False, sort_keys=True),
+                        "opportunities_json": json.dumps(pinfo.get("opportunities_by_category", {}), ensure_ascii=False, sort_keys=True),
+                        "repricing_testable": swa.get("repricing_testable", False),
+                        "repricing_note": swa.get("repricing_note") or "",
+                    }
+                )
     _atomic_write_csv(path, fields, out_rows)
 
 

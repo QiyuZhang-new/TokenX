@@ -1,5 +1,5 @@
 /**
- * TokenX v0.3.2 — 「仿真与回测」交互式前端模块（零 CDN，纯读后端真实 API 结果，防跨轮串数据、连续创建乱序与旧版缺失标明）。
+ * TokenX v0.4.0 — 「仿真与回测」交互式前端模块（零 CDN，纯读后端真实 API 结果，支持 LEGACY/DYNAMIC、B4/S4 与消融、四口径履约率、防连续创建乱序与旧版 N/A 标明）。
  */
 
 import { renderPairedDiffSvg, renderUtilityTimelineSvg } from "./chart.js";
@@ -13,32 +13,45 @@ function esc(val) {
 }
 
 function fmtFen(fen) {
-  if (fen === null || fen === undefined) return "—";
+  if (fen === null || fen === undefined) return "N/A";
   return `${Number(fen).toFixed(Number.isInteger(Number(fen)) ? 0 : 1)} 分`;
 }
 
 function fmtSignedFen(fen) {
-  if (fen === null || fen === undefined) return "—";
+  if (fen === null || fen === undefined) return "N/A";
   const n = Number(fen);
   const s = n > 0 ? "+" : "";
   return `${s}${Number.isInteger(n) ? n : n.toFixed(1)} 分`;
 }
 
-function fmtPct(v, missingLabel = "不可用") {
+function fmtPct(v, missingLabel = "N/A") {
   if (v === null || v === undefined) return missingLabel;
   return `${(Number(v) * 100).toFixed(2)}%`;
 }
 
 function fmtRateOrReason(obj, legacyMissing = false) {
   if (obj === undefined) {
-    return legacyMissing ? "不可用（旧版缺少该字段）" : "不可用";
+    return legacyMissing ? "N/A（旧版不可用）" : "N/A";
   }
-  if (obj === null) return "null";
+  if (obj === null) return "N/A";
   if (typeof obj === "number") return fmtPct(obj);
   if (obj.value === null || obj.value === undefined) {
-    return `null (${obj.null_reason || "无分母"})`;
+    return `N/A (${obj.null_reason || "无分母"})`;
   }
   return fmtPct(obj.value);
+}
+
+function classifyDatasetSplit(summ) {
+  if (!summ) return { label: "N/A", cls: "badge-muted" };
+  const seeds = summ.seeds || [];
+  const mode = String(summ.mode || "");
+  if (summ.is_quick_mode || mode.includes("quick") || (seeds.length > 0 && seeds.every((s) => [7, 11, 23].includes(Number(s))))) {
+    return { label: "开发集 (dev)", cls: "badge-warn" };
+  }
+  if (mode === "dynamic_val" || (seeds.length > 0 && Math.min(...seeds) >= 3001)) {
+    return { label: "新验证集 (val 3001..3120)", cls: "badge-pos" };
+  }
+  return { label: "旧评估/诊断集 (eval)", cls: "badge-weekly" };
 }
 
 export function createSimController({ api, toast }) {
@@ -46,6 +59,7 @@ export function createSimController({ api, toast }) {
     subView: "replay", // replay | agent | paired
     options: null,
     form: {
+      marketMode: "LEGACY",
       preset: "demo",
       shockName: "BASE",
       masterSeed: 7,
@@ -216,7 +230,8 @@ export function createSimController({ api, toast }) {
       }
       const comps = Object.keys((summ.paired_comparisons_by_shock || {})[state.pairedShock] || {});
       if (comps.length && !comps.includes(state.pairedComp)) {
-        state.pairedComp = comps.includes("SB_B2_minus_B1") ? "SB_B2_minus_B1" : comps[0];
+        const preferred = summ.market_mode === "DYNAMIC" ? "SB_B4_minus_B2" : "SB_B2_minus_B1";
+        state.pairedComp = comps.includes(preferred) ? preferred : comps[0];
       }
     }
   }
@@ -368,7 +383,13 @@ export function createSimController({ api, toast }) {
   }
 
   function renderToolbar() {
-    const opts = state.options || { presets: [], shocks: [], buyer_strategies: [], seller_strategies: [] };
+    const opts = state.options || { market_modes: [], presets: [], shocks: [], buyer_strategies: [], seller_strategies: [] };
+    const mmodes = (opts.market_modes && opts.market_modes.length)
+      ? opts.market_modes
+      : [
+          { id: "LEGACY", label: "LEGACY（9h 初始全入场）" },
+          { id: "DYNAMIC", label: "DYNAMIC（9h 持续交易 + 9h 消费尾窗）" },
+        ];
     const f = state.form;
     const run = state.activeRun;
     const runStatus = run ? run.status : "NONE";
@@ -376,6 +397,12 @@ export function createSimController({ api, toast }) {
 
     return `
       <div class="sim-toolbar">
+        <div class="field">
+          <label>市场模式</label>
+          <select id="sim-mode-sel">
+            ${mmodes.map((m) => `<option value="${esc(m.id)}" ${f.marketMode === m.id ? "selected" : ""}>${esc(m.id)}</option>`).join("")}
+          </select>
+        </div>
         <div class="field">
           <label>冲击情景</label>
           <select id="sim-shock-sel">
@@ -415,7 +442,7 @@ export function createSimController({ api, toast }) {
             ${state.runs
               .map(
                 (r) =>
-                  `<option value="${esc(r.run_id)}" ${state.activeRunId === r.run_id ? "selected" : ""}>${esc(r.run_id)} [${esc(r.buyer_strategy)}+${esc(r.seller_strategy)} · ${esc(r.engine_version || "旧版v0.3")} · ${esc(r.status)}]</option>`
+                  `<option value="${esc(r.run_id)}" ${state.activeRunId === r.run_id ? "selected" : ""}>${esc(r.run_id)} [${esc(r.market_mode || "LEGACY")} · ${esc(r.buyer_strategy)}+${esc(r.seller_strategy)} · ${esc(r.engine_version || "旧版v0.3")} · ${esc(r.status)}]</option>`
               )
               .join("")}
           </select>
@@ -426,7 +453,7 @@ export function createSimController({ api, toast }) {
         <button class="btn btn-sm ${state.subView === "replay" ? "btn-primary" : ""}" data-sim-sub="replay">1. 市场回放</button>
         <button class="btn btn-sm ${state.subView === "agent" ? "btn-primary" : ""}" data-sim-sub="agent">2. 个人决策</button>
         <button class="btn btn-sm ${state.subView === "paired" ? "btn-primary" : ""}" data-sim-sub="paired">3. 配对比较与回测</button>
-        <span class="sim-badge-synthetic">模拟数据 · 真实撮合账本 (v0.3.2)</span>
+        <span class="sim-badge-synthetic">模拟数据 · 真实撮合账本 (v0.4.0)</span>
         ${
           run
             ? `
@@ -458,6 +485,48 @@ export function createSimController({ api, toast }) {
     const book = run.live_book || {};
     const bw = (summ.by_contract || {}).WEEKLY || {};
     const bf = (summ.by_contract || {}).FIXED || {};
+    const bySide = summ.by_side || {};
+    const buyerUtilSum = bySide.BUYER ? bySide.BUYER.utility_sum_fen : null;
+    const sellerUtilSum = bySide.SELLER ? bySide.SELLER.utility_sum_fen : null;
+    const d4 = summ.delivery_rates_4way || mm.delivery_rates_4way || null;
+    const cws = summ.consumption_window_split || null;
+    const swa = summ.shock_window_activity || null;
+
+    // Timeline markers: entry waves, shock trigger, and trading close (DYNAMIC)
+    const timelineMarkers = [];
+    const startS = Number(meta.start_time_s || summ.start_time_s || 0);
+    if (startS > 0 && Array.isArray(meta.entry_waves_seconds)) {
+      meta.entry_waves_seconds.forEach((w, idx) => {
+        if (idx > 0 && Array.isArray(w) && w.length >= 1) {
+          timelineMarkers.push({ time_s: startS + Number(w[0]), label: `波${idx + 1}`, color: "#38bdf8" });
+        }
+      });
+    }
+    if (Array.isArray(meta.shocks)) {
+      meta.shocks.slice(0, 3).forEach((sh) => {
+        timelineMarkers.push({ time_s: Number(sh.trigger_at_s), label: `冲击:${sh.shock_name.slice(0, 5)}`, color: "#f43f5e" });
+      });
+    }
+    if (meta.trade_end_s && meta.end_time_s && Number(meta.trade_end_s) < Number(meta.end_time_s)) {
+      timelineMarkers.push({ time_s: Number(meta.trade_end_s), label: "收盘(9h)", color: "#f59e0b" });
+    }
+
+    const rPriceRows = ["<2h", "2h-4h", "4h-8h", ">=8h"]
+      .map((bk) => {
+        const wRow = (bw.prices_by_r_bucket || {})[bk] || { count: 0, mean_fen: null, median_fen: null };
+        const fRow = (bf.prices_by_r_bucket || {})[bk] || { count: 0, mean_fen: null, median_fen: null };
+        return `<tr><td class="mono">${esc(bk)}</td><td class="num-col mono">${wRow.count}</td><td class="num-col mono">${wRow.mean_fen !== null ? `${wRow.mean_fen} / ${wRow.median_fen}` : "N/A"}</td><td class="num-col mono">${fRow.count}</td><td class="num-col mono">${fRow.mean_fen !== null ? `${fRow.mean_fen} / ${fRow.median_fen}` : "N/A"}</td></tr>`;
+      })
+      .join("");
+
+    const swaRows = swa && swa.market_wide
+      ? Object.entries(swa.market_wide)
+          .map(
+            ([ph, st]) =>
+              `<tr><td class="mono">${esc(ph)}</td><td class="num-col mono">${st.present_agents ?? "N/A"}</td><td class="num-col mono">${st.locks ?? 0}</td><td class="num-col mono">${st.settled ?? 0}</td><td class="num-col mono">${st.delivery_failed ?? 0}</td><td class="mono" style="font-size:11px">${esc(JSON.stringify(st.opportunities_by_category || {}))}</td></tr>`
+          )
+          .join("")
+      : "";
 
     const askGroups = Object.entries(book.asks_by_expiry || {});
     const askHtml = askGroups.length
@@ -524,24 +593,24 @@ export function createSimController({ api, toast }) {
     return `
       <div class="kpi-grid" style="margin-bottom:10px">
         <div class="kpi-box">
-          <div class="kpi-label">模拟时钟 / 已处理事件</div>
+          <div class="kpi-label">模拟时钟 / 市场模式</div>
           <div class="kpi-value mono">${esc((meta.sim_time_display || "").slice(5, 19))}</div>
-          <div class="kpi-sub">事件 ${meta.events_processed || 0} · ${esc(meta.preset)}/${esc(meta.shock_name)} · seed=${meta.master_seed}</div>
+          <div class="kpi-sub">${esc(meta.market_mode || summ.market_mode || "LEGACY")} · 事件 ${meta.events_processed || 0} · ${esc(meta.preset)}/${esc(meta.shock_name)} · seed=${meta.master_seed}</div>
         </div>
         <div class="kpi-box">
-          <div class="kpi-label">全市场总福利 W (模拟数据)</div>
+          <div class="kpi-label">总福利 W 与双侧净效用 (分)</div>
           <div class="kpi-value mono text-pos">${fmtFen(summ.welfare_fen)}</div>
-          <div class="kpi-sub">任务价值 ${summ.completed_task_value_fen} − 摩擦 ${summ.friction_fen} · 守恒 ${summ.conservation_ok && summ.welfare_identity_ok ? "✓" : "✗"} · 提前违规 ${summ.early_entry_violation_count ?? 0}</div>
+          <div class="kpi-sub">买方合计 ${fmtFen(buyerUtilSum)} · 卖方合计 ${fmtFen(sellerUtilSum)} · 守恒 ${summ.conservation_ok && summ.welfare_identity_ok ? "✓" : "✗"} · 违规 ${summ.early_entry_violation_count ?? 0}</div>
         </div>
         <div class="kpi-box">
-          <div class="kpi-label">成交 / 锁定 / 交割成功率</div>
-          <div class="kpi-value mono">${mm.settled_count || 0} / ${mm.locked_count || 0} (${fmtRateOrReason(mm.delivery_success_rate)})</div>
-          <div class="kpi-sub">降价触发 ${mm.markdown_triggered_count || 0} · 买单 ${mm.buy_orders_submitted || 0} / 卖单 ${mm.sell_orders_submitted || 0}</div>
+          <div class="kpi-label">履约率（按尝试 / 按唯一包 / 按唯一买家）</div>
+          <div class="kpi-value mono">${mm.settled_count || 0}/${mm.locked_count || 0} (${fmtRateOrReason(mm.delivery_success_rate)})</div>
+          <div class="kpi-sub">唯一包 ${d4 ? fmtRateOrReason(d4.by_unique_lot) : "N/A"} · 唯一买家 ${d4 ? fmtRateOrReason(d4.by_unique_buyer) : "N/A"} · 降价 ${mm.markdown_triggered_count || 0}</div>
         </div>
         <div class="kpi-box">
-          <div class="kpi-label">任务完成与过期浪费 (分合约)</div>
+          <div class="kpi-label">任务完成（盘中/收盘后）与过期</div>
           <div class="kpi-value mono">${mm.tasks_completed || 0}/${mm.tasks_total || 0} (${fmtRateOrReason(mm.task_completion_rate)})</div>
-          <div class="kpi-sub">WEEKLY 过期 ${bw.expired_units || 0} bp (${fmtRateOrReason(bw.overall_expiry_rate)}) · FIXED 过期 ${bf.expired_units || 0} 点</div>
+          <div class="kpi-sub">${cws ? `盘中 ${cws.in_trading.tasks_completed} · 收盘后 ${cws.post_close.tasks_completed}` : "盘中/收盘后 N/A"} · WEEKLY 过期 ${bw.expired_units || 0} bp · FIXED ${bf.expired_units || 0} 点</div>
         </div>
       </div>
 
@@ -563,14 +632,36 @@ export function createSimController({ api, toast }) {
 
         <div class="panel">
           <div class="panel-header">
-            <h3>累计总福利 W(t) 走势</h3>
+            <h3>累计总福利 W(t) 走势（含入场/冲击/收盘标记）</h3>
             <span class="mono text-muted">摘要 ${esc((summ.result_digest || "").slice(0, 12))}</span>
           </div>
           <div class="panel-body">
             <div class="chart-box">
-              ${renderUtilityTimelineSvg({ timeline: summ.timeline || [], label: `${meta.buyer_strategy}+${meta.seller_strategy} 累计福利 W (分)` })}
+              ${renderUtilityTimelineSvg({ timeline: summ.timeline || [], markers: timelineMarkers, label: `${meta.buyer_strategy}+${meta.seller_strategy} 累计福利 W (分)` })}
             </div>
             ${mm.zero_trade_diagnosis ? `<div class="alert alert-err">${esc(mm.zero_trade_diagnosis)}</div>` : ""}
+          </div>
+        </div>
+      </div>
+
+      <div class="sim-2col" style="margin-top:10px">
+        <div class="panel">
+          <div class="panel-header"><h3>成交价格与剩余期限分布 (按保守可用期限 R 分箱)</h3><span class="text-muted">均值 / 中位数 (分)</span></div>
+          <div class="panel-body">
+            <table class="data-table">
+              <thead><tr><th>R 分箱</th><th class="num-col">WEEKLY笔数</th><th class="num-col">WEEKLY均/中位价</th><th class="num-col">FIXED笔数</th><th class="num-col">FIXED均/中位价</th></tr></thead>
+              <tbody>${rPriceRows}</tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-header"><h3>冲击前后订单与交易机会活动</h3><span class="text-muted">${swa ? esc(swa.repricing_note || (swa.repricing_testable ? "具备冲击后暴露" : "N/A")) : "旧版缺字段 (N/A)"}</span></div>
+          <div class="panel-body">
+            ${
+              swaRows
+                ? `<table class="data-table"><thead><tr><th>阶段</th><th class="num-col">在场主体</th><th class="num-col">锁单</th><th class="num-col">成交</th><th class="num-col">失败</th><th>机会分类</th></tr></thead><tbody>${swaRows}</tbody></table>`
+                : `<div class="empty-state">N/A（旧版运行无 shock_window_activity 字段）</div>`
+            }
           </div>
         </div>
       </div>
@@ -793,7 +884,8 @@ export function createSimController({ api, toast }) {
               .join("")}
           </select>
         </div>
-        <button class="btn btn-primary btn-sm" id="sim-btn-run-quick-exp">后台启动快速配对实验 (demo 3种子)</button>
+        <button class="btn btn-primary btn-sm" id="sim-btn-run-quick-exp">后台快速实验 (LEGACY demo)</button>
+        <button class="btn btn-sm" id="sim-btn-run-dyn-quick-exp">后台快速实验 (DYNAMIC demo)</button>
         ${
           state.activeBatchId
             ? `
@@ -816,11 +908,14 @@ export function createSimController({ api, toast }) {
     const engineVer = summ.engine_version || (exp.manifest && exp.manifest.engine_version) || "";
     const isLegacy = !engineVer || engineVer < "0.3.2";
     const versionLabel = isLegacy ? `旧版报告 (${engineVer ? `v${engineVer}` : "v0.3.0"})` : `v${engineVer}`;
+    const splitInfo = classifyDatasetSplit(summ);
+    const batchMarketMode = summ.market_mode || (exp.manifest && exp.manifest.market_mode) || "LEGACY";
 
     const shocks = summ.shocks || [];
     const compMap = (summ.paired_comparisons_by_shock || {})[state.pairedShock] || {};
     const compKeys = Object.keys(compMap);
     const activeStats = compMap[state.pairedComp] || null;
+    const bootCount = (activeStats && activeStats.n_resamples) || summ.bootstrap_resamples || 2000;
     const activePairs = (summ.paired_rows || []).filter(
       (r) => r.shock_name === state.pairedShock && r.comparison === state.pairedComp
     );
@@ -833,16 +928,41 @@ export function createSimController({ api, toast }) {
     const mwMap = (summ.market_wide_by_shock || {})[state.pairedShock] || {};
     const mwRows = Object.entries(mwMap)
       .map(
-        ([combo, s]) => `
+        ([combo, s]) => {
+          const d4p = s.delivery_rates_4way_pooled || null;
+          const d4Txt = d4p
+            ? `${fmtRateOrReason(d4p.by_attempt)} / ${fmtRateOrReason(d4p.by_world_equal_weight)} / ${fmtRateOrReason(d4p.by_unique_lot)} / ${fmtRateOrReason(d4p.by_unique_buyer)}`
+            : `${fmtPct(s.mean_delivery_success_rate, "N/A")} (旧版无四口径)`;
+          return `
       <tr>
         <td class="mono"><strong>${esc(combo)}</strong></td>
         <td class="num-col mono">${s.mean_welfare_fen.toFixed(1)}</td>
-        <td class="num-col mono ${(s.delta_welfare_vs_no_trade_fen || 0) >= 0 ? "text-pos" : "text-neg"}">${fmtSignedFen(s.delta_welfare_vs_no_trade_fen || 0)}</td>
-        <td class="num-col mono">${s.mean_buyer_utility_fen !== undefined ? `${s.mean_buyer_utility_fen.toFixed(1)} / ${s.mean_seller_utility_fen.toFixed(1)}` : "不可用（旧版）"}</td>
-        <td class="num-col mono">${s.buyer_negative_utility_rate !== undefined ? fmtRateOrReason(s.buyer_negative_utility_rate, isLegacy) : "不可用（旧版）"}</td>
+        <td class="num-col mono ${(s.delta_welfare_vs_no_trade_fen || 0) >= 0 ? "text-pos" : "text-neg"}">${fmtSignedFen(s.delta_welfare_vs_no_trade_fen ?? null)}</td>
+        <td class="num-col mono">${s.mean_buyer_utility_fen !== undefined ? `${s.mean_buyer_utility_fen.toFixed(1)} / ${s.mean_seller_utility_fen.toFixed(1)}` : "N/A（旧版）"}</td>
+        <td class="num-col mono">${s.buyer_negative_utility_rate !== undefined ? fmtRateOrReason(s.buyer_negative_utility_rate, isLegacy) : "N/A（旧版）"}</td>
         <td class="num-col mono">${s.mean_tasks_completed.toFixed(1)}/${s.mean_tasks_total.toFixed(1)}</td>
-        <td class="num-col mono">${s.mean_settled_count.toFixed(2)} (${fmtPct(s.mean_delivery_success_rate, "null")})</td>
-        <td class="num-col mono">${fmtPct(s.mean_weekly_expiry_rate)} / ${fmtPct(s.mean_weekly_purchased_utilization, "null")}</td>
+        <td class="num-col mono">${s.mean_settled_count.toFixed(2)} · <span style="font-size:10px">${d4Txt}</span></td>
+        <td class="num-col mono">${fmtPct(s.mean_weekly_expiry_rate)} / ${fmtPct(s.mean_weekly_purchased_utilization, "N/A")}</td>
+      </tr>
+    `;
+        }
+      )
+      .join("");
+
+    const perSeedRows = activePairs
+      .slice()
+      .sort((a, b) => Number(a.diff_fen) - Number(b.diff_fen) || Number(a.master_seed) - Number(b.master_seed))
+      .slice(0, 30)
+      .map(
+        (p) => `
+      <tr>
+        <td class="mono">${p.master_seed}</td>
+        <td class="mono">${esc(p.agent_id || "MARKET")}</td>
+        <td class="mono">${esc(p.target_role || "N/A")}</td>
+        <td class="num-col mono">${fmtFen(p.a_utility_fen)}</td>
+        <td class="num-col mono">${fmtFen(p.b_utility_fen)}</td>
+        <td class="num-col mono ${Number(p.diff_fen) > 0 ? "text-pos" : Number(p.diff_fen) < 0 ? "text-neg" : ""}">${fmtSignedFen(p.diff_fen)}</td>
+        <td class="num-col mono">${p.a_settled !== undefined ? `${p.a_settled} / ${p.b_settled}` : "N/A"}</td>
       </tr>
     `
       )
@@ -892,30 +1012,30 @@ export function createSimController({ api, toast }) {
 
       <div class="kpi-grid" style="margin-bottom:10px">
         <div class="kpi-box">
-          <div class="kpi-label">批次与版本标识</div>
+          <div class="kpi-label">批次与数据集分区</div>
           <div class="kpi-value mono">${esc(summ.batch_id)}</div>
-          <div class="kpi-sub">${esc(versionLabel)} · ${summ.is_quick_mode ? "⚠ 快速模式(开发种子)" : `正式模式 (${esc(summ.mode)})`} · preset=${esc(summ.preset)} · 模拟数据</div>
+          <div class="kpi-sub"><span class="badge ${splitInfo.cls}">${esc(splitInfo.label)}</span> · ${esc(batchMarketMode)} · ${esc(versionLabel)} · preset=${esc(summ.preset)}</div>
         </div>
         <div class="kpi-box">
           <div class="kpi-label">样本规模与完成轮次</div>
           <div class="kpi-value mono">n = ${summ.n_seeds} 种子</div>
-          <div class="kpi-sub">总计 ${summ.completed_runs} 轮 · 耗时 ${summ.elapsed_total_s}s · 单位：整数分 / bp / 点</div>
+          <div class="kpi-sub">总计 ${summ.completed_runs} 轮 · 失败 ${Object.keys(summ.failed_runs || {}).length} · 耗时 ${summ.elapsed_total_s}s</div>
         </div>
         <div class="kpi-box">
           <div class="kpi-label">当前配对项均值差</div>
-          <div class="kpi-value mono">${activeStats ? fmtSignedFen(activeStats.mean) : "—"}</div>
+          <div class="kpi-value mono">${activeStats ? fmtSignedFen(activeStats.mean) : "N/A"}</div>
           <div class="kpi-sub">${activeStats ? `95%CI [${activeStats.ci95_low}, ${activeStats.ci95_high}] · 胜/平/负 ${activeStats.win_count}/${activeStats.tie_count}/${activeStats.loss_count}` : "请选择对比项"}</div>
         </div>
         <div class="kpi-box">
           <div class="kpi-label">${esc(underperformLabel)} / 最差样本</div>
-          <div class="kpi-value mono">${activeStats ? fmtPct(underperformVal) : "—"}</div>
-          <div class="kpi-sub">${activeStats && activeStats.worst_sample ? `seed=${activeStats.worst_sample.master_seed} (${activeStats.worst_sample.agent_id}): ${fmtSignedFen(activeStats.worst_sample.diff_fen)}` : "—"}</div>
+          <div class="kpi-value mono">${activeStats ? fmtPct(underperformVal) : "N/A"}</div>
+          <div class="kpi-sub">${activeStats && activeStats.worst_sample ? `seed=${activeStats.worst_sample.master_seed} (${activeStats.worst_sample.agent_id}): ${fmtSignedFen(activeStats.worst_sample.diff_fen)}` : "N/A"}</div>
         </div>
       </div>
 
       <div class="panel" style="margin-bottom:10px">
         <div class="panel-header">
-          <h3>按种子配对差值图（2,000 次固定种子 Bootstrap）</h3>
+          <h3>按种子配对差值图（${Number(bootCount).toLocaleString()} 次固定种子 Bootstrap）</h3>
           <div class="form-row" style="margin-bottom:0">
             <select id="sim-paired-shock">
               ${shocks.map((s) => `<option value="${esc(s)}" ${state.pairedShock === s ? "selected" : ""}>${esc(s)}</option>`).join("")}
@@ -932,6 +1052,22 @@ export function createSimController({ api, toast }) {
           ${activeStats ? `<div class="alert alert-info">${esc(activeStats.evidence_note)}</div>` : ""}
         </div>
       </div>
+
+      ${
+        perSeedRows
+          ? `
+        <div class="panel" style="margin-bottom:10px">
+          <div class="panel-header"><h3>逐种子失败与差值追踪（按 Δ 升序展示前 30 条）</h3><span class="text-muted">共 ${activePairs.length} 个种子</span></div>
+          <div class="panel-body">
+            <table class="data-table">
+              <thead><tr><th>Seed</th><th>主体</th><th>角色</th><th class="num-col">策略A净效用</th><th class="num-col">策略B净效用</th><th class="num-col">差值 Δ (分)</th><th class="num-col">成交笔数 (A/B)</th></tr></thead>
+              <tbody>${perSeedRows}</tbody>
+            </table>
+          </div>
+        </div>
+      `
+          : ""
+      }
 
       ${
         sbRows
@@ -972,7 +1108,7 @@ export function createSimController({ api, toast }) {
           <div class="panel-header"><h3>实验二：全市场策略替换与双侧福利分解（${esc(state.pairedShock)}）</h3><span class="text-muted">同批运行内统计 12 买方 / 12 卖方人均，不与单主体替换混淆</span></div>
           <div class="panel-body">
             <table class="data-table">
-              <thead><tr><th>策略组合</th><th class="num-col">总福利 W(分)</th><th class="num-col">ΔW vs 无交易</th><th class="num-col">买方/卖方人均(分)</th><th class="num-col">买方负效用占比</th><th class="num-col">任务完成</th><th class="num-col">成交(履约率)</th><th class="num-col">WEEKLY 过期/已购使用率</th></tr></thead>
+              <thead><tr><th>策略组合</th><th class="num-col">总福利 W(分)</th><th class="num-col">ΔW vs 无交易</th><th class="num-col">买方/卖方人均(分)</th><th class="num-col">买方负效用占比</th><th class="num-col">任务完成</th><th class="num-col">成交 · 四口径履约率(尝试/世界/唯一包/唯一买家)</th><th class="num-col">WEEKLY 过期/已购使用率</th></tr></thead>
               <tbody>${mwRows}</tbody>
             </table>
           </div>
@@ -1004,11 +1140,13 @@ export function createSimController({ api, toast }) {
 
   function bindEvents(container) {
     const syncForm = () => {
+      const mm = document.getElementById("sim-mode-sel");
       const sh = document.getElementById("sim-shock-sel");
       const pr = document.getElementById("sim-preset-sel");
       const sd = document.getElementById("sim-seed-inp");
       const bs = document.getElementById("sim-buyer-sel");
       const ss = document.getElementById("sim-seller-sel");
+      if (mm) state.form.marketMode = mm.value;
       if (sh) state.form.shockName = sh.value;
       if (pr) state.form.preset = pr.value;
       if (sd) state.form.masterSeed = Number(sd.value || 7);
@@ -1154,8 +1292,19 @@ export function createSimController({ api, toast }) {
 
     document.getElementById("sim-btn-run-quick-exp")?.addEventListener("click", async () => {
       try {
-        const res = await api.createSimExperiment({ mode: "quick", preset: "demo", shocks: ["BASE", "SELLER_RETURN"], seeds: [7, 11, 23] });
-        toast(`已启动后台快速配对回测 ${res.batch_id}`, "ok");
+        const res = await api.createSimExperiment({ mode: "quick", marketMode: "LEGACY", preset: "demo", shocks: ["BASE", "SELLER_RETURN"], seeds: [7, 11, 23] });
+        toast(`已启动后台 LEGACY 快速配对回测 ${res.batch_id}`, "ok");
+        state.activeBatchId = res.batch_id;
+        await load();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    document.getElementById("sim-btn-run-dyn-quick-exp")?.addEventListener("click", async () => {
+      try {
+        const res = await api.createSimExperiment({ mode: "dynamic_quick", marketMode: "DYNAMIC", preset: "demo", shocks: ["BASE", "SELLER_RETURN"], seeds: [7, 11, 23] });
+        toast(`已启动后台 DYNAMIC 快速配对回测 ${res.batch_id}`, "ok");
         state.activeBatchId = res.batch_id;
         await load();
       } catch (err) {

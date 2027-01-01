@@ -22,7 +22,7 @@ from starlette.routing import Route
 from tokenx.c2c.clock import format_beijing_display
 from tokenx.c2c.errors import ConflictError, NotFoundError, ValidationError
 from tokenx.c2c.sim.engine import SimulationEngine
-from tokenx.c2c.sim.experiment import run_backtest_batch
+from tokenx.c2c.sim.experiment import _strict_json_loads, run_backtest_batch
 from tokenx.c2c.sim.rng import (
     ENGINE_VERSION,
     atomic_write_text,
@@ -34,7 +34,7 @@ from tokenx.c2c.sim.scenario import load_scenarios_config, load_strategy_params
 from tokenx.c2c.sim.strategies import BUYER_STRATEGIES, SELLER_STRATEGIES, build_strategy
 from tokenx.c2c.sim.workload import generate_world_blueprint
 
-CHECKPOINT_VERSION = "v0.3.2-ckpt-1"
+CHECKPOINT_VERSION = "v0.4.0-ckpt-1"
 VALID_BUYERS = tuple(BUYER_STRATEGIES)
 VALID_SELLERS = tuple(SELLER_STRATEGIES)
 
@@ -49,6 +49,31 @@ def _sha256_text(text: str) -> str:
     import hashlib
 
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _serialize_jsonl(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return ""
+    return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+
+
+def _parse_jsonl_strict(raw_text: str, filename: str) -> list[dict[str, Any]]:
+    """Parse JSONL strictly: rejects truncated/malformed JSON lines and duplicate JSON keys."""
+    if not raw_text:
+        return []
+    out: list[dict[str, Any]] = []
+    for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            raise ConflictError("CORRUPT_CHECKPOINT", f"快照文件 {filename} 第 {line_no} 行为空行或截断")
+        try:
+            obj = _strict_json_loads(line)
+        except Exception as exc:
+            raise ConflictError("CORRUPT_CHECKPOINT", f"快照文件 {filename} 第 {line_no} 行 JSON 损坏：{exc}") from exc
+        if not isinstance(obj, dict):
+            raise ConflictError("CORRUPT_CHECKPOINT", f"快照文件 {filename} 第 {line_no} 行不是 JSON 对象")
+        out.append(obj)
+    return out
 
 
 @dataclass
@@ -105,6 +130,7 @@ class SimManager:
         self._run_load_locks: dict[str, threading.Lock] = {}
         self._experiments: dict[str, ManagedExperiment] = {}
         self._step_hook: Callable[[str, int], None] | None = None
+        self._persist_hook: Callable[[str, str, int], None] | None = None
         self._idem_path = self.sim_runs_dir / "_idempotency.json"
         self._idem_cache: dict[str, dict[str, Any]] = self._load_idem()
 
@@ -112,6 +138,11 @@ class SimManager:
         """Register an optional deterministic test hook invoked on each background worker step."""
         with self._lock:
             self._step_hook = hook
+
+    def set_persist_hook(self, hook: Callable[[str, str, int], None] | None) -> None:
+        """Register an optional deterministic fault-injection hook: hook(stage, run_id, next_generation)."""
+        with self._lock:
+            self._persist_hook = hook
 
     def close_all(self) -> None:
         """Stop background workers cleanly and close all open SQLite engine handles."""
@@ -160,15 +191,25 @@ class SimManager:
             self._save_idem()
 
     def get_options(self) -> dict[str, Any]:
-        cfg = load_scenarios_config()
-        params = load_strategy_params()
+        cfg = load_scenarios_config("LEGACY")
+        cfg_dyn = load_scenarios_config("DYNAMIC")
+        params = load_strategy_params("LEGACY")
+        params_dyn = load_strategy_params("DYNAMIC")
         eval_start = int(params.get("eval_seeds_start", 1001))
         eval_count = int(params.get("eval_seeds_count", 30))
+        val_start = int(params_dyn.get("validation_seeds_start", 3001))
+        val_count = int(params_dyn.get("validation_seeds_count", 120))
         return {
             "synthetic_data": True,
             "engine_version": ENGINE_VERSION,
             "scenario_version": cfg.get("config_version", "sim-scenarios-v1.0"),
+            "dynamic_scenario_version": cfg_dyn.get("config_version", "sim-scenarios-v2.0-dynamic"),
             "strategy_params_version": params.get("params_version", "strategy-params-v1.0-frozen"),
+            "dynamic_strategy_params_version": params_dyn.get("params_version", "strategy-params-v2.0-frozen"),
+            "market_modes": [
+                {"id": "LEGACY", "label": "LEGACY（9h 初始全入场）"},
+                {"id": "DYNAMIC", "label": "DYNAMIC（9h 持续交易 + 9h 消费尾窗）"},
+            ],
             "presets": [
                 {
                     "id": k,
@@ -182,11 +223,13 @@ class SimManager:
             "seller_strategies": list(VALID_SELLERS),
             "dev_seeds": params.get("dev_seeds", [7, 11, 23]),
             "eval_seeds": list(range(eval_start, eval_start + eval_count)),
+            "validation_seeds": list(range(val_start, val_start + val_count)),
         }
 
     def _validate_run_params(
         self,
         *,
+        market_mode: str = "LEGACY",
         preset: str,
         shock_name: str,
         master_seed: int,
@@ -195,7 +238,10 @@ class SimManager:
         target_agent_id: str | None,
         target_strategy: str | None,
     ) -> None:
-        cfg = load_scenarios_config()
+        mm = str(market_mode or "LEGACY").strip().upper()
+        if mm not in ("LEGACY", "DYNAMIC"):
+            raise ValidationError("INVALID_MARKET_MODE", f"未知市场模式: {market_mode}")
+        cfg = load_scenarios_config(mm)
         if preset not in cfg["presets"]:
             raise ValidationError("INVALID_PRESET", f"未知市场规模配置: {preset}")
         if shock_name not in cfg["shocks"]:
@@ -314,41 +360,148 @@ class SimManager:
             mrun.receipts_snapshot = list(eng.receipt_records)
             return dict(meta), deepcopy(live_book), deepcopy(summary) if summary is not None else None
 
-    def _read_active_generation_checkpoint(self, run_dir: Path) -> tuple[Path | None, dict[str, Any] | None, dict[str, Any] | None]:
-        """Resolve verified generational snapshot via atomic current.json pointer (never mixes generations)."""
+    def _read_active_generation_checkpoint(
+        self,
+        run_dir: Path,
+        *,
+        expected_run_id: str | None = None,
+    ) -> tuple[Path | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, list[dict[str, Any]]]]:
+        """Resolve and strictly verify ALL files of the confirmed generation pointed to by current.json.
+
+        Validates run_id, generation number, cross-file consistency, required file presence, SHA-256 digests,
+        and JSONL record counts (never silently returns empty summary or zero events!).
+        """
         cur_ptr_file = run_dir / "current.json"
         if not cur_ptr_file.exists():
-            return None, None, None
+            return None, None, None, None, None, {}
         try:
-            ptr = json.loads(cur_ptr_file.read_text(encoding="utf-8"))
+            ptr = _strict_json_loads(cur_ptr_file.read_text(encoding="utf-8"))
         except Exception as exc:
             raise ConflictError("CORRUPT_CHECKPOINT", f"原子快照清单 current.json 损坏：{exc}") from exc
         if not isinstance(ptr, dict) or not ptr.get("dir"):
             raise ConflictError("CORRUPT_CHECKPOINT", "原子快照清单 current.json 缺少有效 dir 指针")
-        gen_dir = run_dir / str(ptr["dir"])
-        ckpt_file = gen_dir / "checkpoint.json"
-        meta_file = gen_dir / "meta.json"
-        summ_file = gen_dir / "summary.json"
-        if not ckpt_file.exists() or not meta_file.exists():
-            raise ConflictError("CORRUPT_CHECKPOINT", f"当前快照代 {ptr.get('dir')} 缺少必要文件")
 
-        ckpt_raw = ckpt_file.read_text(encoding="utf-8")
-        meta_raw = meta_file.read_text(encoding="utf-8")
-        if ptr.get("checkpoint_sha256") and _sha256_text(ckpt_raw) != ptr["checkpoint_sha256"]:
-            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "检查点文件校验和与 current.json 不一致（已保留原数据）")
-        if ptr.get("meta_sha256") and _sha256_text(meta_raw) != ptr["meta_sha256"]:
-            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "元数据文件校验和与 current.json 不一致（已保留原数据）")
-        if summ_file.exists() and ptr.get("summary_sha256"):
-            summ_raw = summ_file.read_text(encoding="utf-8")
-            if _sha256_text(summ_raw) != ptr["summary_sha256"]:
-                raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "摘要文件校验和与 current.json 不一致（已保留原数据）")
-        try:
-            ckpt = json.loads(ckpt_raw)
-        except Exception as exc:
-            raise ConflictError("CORRUPT_CHECKPOINT", f"检查点 JSON 损坏：{exc}") from exc
+        ptr_run_id = ptr.get("run_id")
+        if expected_run_id is not None and ptr_run_id != expected_run_id:
+            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", f"current.json run_id 不匹配：{ptr_run_id} != {expected_run_id}")
+        ptr_gen = ptr.get("generation")
+        if isinstance(ptr_gen, bool) or not isinstance(ptr_gen, int) or ptr_gen < 1:
+            raise ConflictError("CORRUPT_CHECKPOINT", f"current.json generation 非法：{ptr_gen!r}")
+
+        gen_dir = run_dir / str(ptr["dir"])
+        if not gen_dir.exists() or not gen_dir.is_dir():
+            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", f"当前快照代目录缺失：{ptr.get('dir')}")
+
+        files_manifest = ptr.get("files")
+        # Support strict verification for v0.4.0 manifests with full files dict, AND legacy v0.3.2 manifests
+        if isinstance(files_manifest, dict):
+            required_core = ("meta.json", "checkpoint.json", "summary.json", "sim_events.jsonl", "decisions.jsonl", "tasks.jsonl", "receipts.jsonl")
+            for req_name in required_core:
+                if req_name not in files_manifest:
+                    raise ConflictError("CORRUPT_CHECKPOINT", f"current.json 清单缺少必需文件声明：{req_name}")
+            raw_by_name: dict[str, str] = {}
+            parsed_logs: dict[str, list[dict[str, Any]]] = {}
+            for fname, fspec in files_manifest.items():
+                if not isinstance(fspec, dict):
+                    raise ConflictError("CORRUPT_CHECKPOINT", f"current.json 文件项格式非法：{fname}")
+                fpath = gen_dir / fname
+                req_flag = bool(fspec.get("required", True))
+                exp_sha = fspec.get("sha256")
+                exp_cnt = fspec.get("record_count")
+                if not fpath.exists():
+                    if req_flag or exp_sha is not None:
+                        raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", f"快照代 {ptr['dir']} 缺少已声明文件：{fname}")
+                    continue
+                raw = fpath.read_text(encoding="utf-8")
+                if exp_sha is None:
+                    raise ConflictError("CORRUPT_CHECKPOINT", f"current.json 文件 {fname} 缺少 sha256 摘要")
+                if _sha256_text(raw) != exp_sha:
+                    raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", f"快照代 {ptr['dir']} 文件 {fname} 校验和不匹配（已保留原数据）")
+                raw_by_name[fname] = raw
+                if fname.endswith(".jsonl"):
+                    rows = _parse_jsonl_strict(raw, fname)
+                    if exp_cnt is not None and len(rows) != int(exp_cnt):
+                        raise ConflictError(
+                            "CHECKPOINT_VERIFICATION_FAILED",
+                            f"快照代 {ptr['dir']} 文件 {fname} 记录数不匹配：expected={exp_cnt}, actual={len(rows)}",
+                        )
+                    parsed_logs[fname] = rows
+            try:
+                meta = _strict_json_loads(raw_by_name["meta.json"])
+                ckpt = _strict_json_loads(raw_by_name["checkpoint.json"])
+                summary = _strict_json_loads(raw_by_name["summary.json"]) if "summary.json" in raw_by_name else None
+            except Exception as exc:
+                raise ConflictError("CORRUPT_CHECKPOINT", f"快照代 {ptr['dir']} JSON 文件解析失败：{exc}") from exc
+        else:
+            ckpt_file = gen_dir / "checkpoint.json"
+            meta_file = gen_dir / "meta.json"
+            summ_file = gen_dir / "summary.json"
+            if not ckpt_file.exists() or not meta_file.exists():
+                raise ConflictError("CORRUPT_CHECKPOINT", f"当前快照代 {ptr.get('dir')} 缺少必要文件")
+            ckpt_raw = ckpt_file.read_text(encoding="utf-8")
+            meta_raw = meta_file.read_text(encoding="utf-8")
+            if ptr.get("checkpoint_sha256") and _sha256_text(ckpt_raw) != ptr["checkpoint_sha256"]:
+                raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "检查点文件校验和与 current.json 不一致（已保留原数据）")
+            if ptr.get("meta_sha256") and _sha256_text(meta_raw) != ptr["meta_sha256"]:
+                raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "元数据文件校验和与 current.json 不一致（已保留原数据）")
+            if ptr.get("summary_sha256"):
+                if not summ_file.exists():
+                    raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "摘要文件 summary.json 缺失（已声明摘要）")
+                summ_raw = summ_file.read_text(encoding="utf-8")
+                if _sha256_text(summ_raw) != ptr["summary_sha256"]:
+                    raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "摘要文件校验和与 current.json 不一致（已保留原数据）")
+                summary = _strict_json_loads(summ_raw)
+            else:
+                summary = _strict_json_loads(summ_file.read_text(encoding="utf-8")) if summ_file.exists() else None
+            meta = _strict_json_loads(meta_raw)
+            ckpt = _strict_json_loads(ckpt_raw)
+            parsed_logs = {
+                "sim_events.jsonl": _parse_jsonl_strict((gen_dir / "sim_events.jsonl").read_text(encoding="utf-8"), "sim_events.jsonl") if (gen_dir / "sim_events.jsonl").exists() else [],
+                "decisions.jsonl": _parse_jsonl_strict((gen_dir / "decisions.jsonl").read_text(encoding="utf-8"), "decisions.jsonl") if (gen_dir / "decisions.jsonl").exists() else [],
+                "tasks.jsonl": _parse_jsonl_strict((gen_dir / "tasks.jsonl").read_text(encoding="utf-8"), "tasks.jsonl") if (gen_dir / "tasks.jsonl").exists() else [],
+                "receipts.jsonl": _parse_jsonl_strict((gen_dir / "receipts.jsonl").read_text(encoding="utf-8"), "receipts.jsonl") if (gen_dir / "receipts.jsonl").exists() else [],
+            }
+
+        # Cross-file integrity & anti-mixed-generation assertions
         if ckpt.get("checkpoint_integrity_digest") != _compute_checkpoint_integrity_digest(ckpt):
             raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "检查点内部完整性摘要不匹配（已保留原数据）")
-        return gen_dir, ptr, ckpt
+        if ckpt.get("run_id") != ptr_run_id or meta.get("run_id") != ptr_run_id:
+            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "快照代内 run_id 跨文件不一致（疑似混代）")
+        if int(ckpt.get("snapshot_generation", -1)) != ptr_gen or int(meta.get("snapshot_generation", -1)) != ptr_gen:
+            raise ConflictError(
+                "CHECKPOINT_VERIFICATION_FAILED",
+                f"快照代号跨文件不一致（混代）：ptr={ptr_gen}, meta={meta.get('snapshot_generation')}, ckpt={ckpt.get('snapshot_generation')}",
+            )
+        if ptr.get("state_digest") and (ckpt.get("state_digest") != ptr["state_digest"] or meta.get("state_digest") != ptr["state_digest"]):
+            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "快照代内 state_digest 跨文件不一致")
+        if summary is None:
+            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "已提交快照代缺少有效 summary.json，禁止静默返回空摘要")
+        if ckpt.get("result_digest") and summary.get("result_digest") != ckpt["result_digest"]:
+            raise ConflictError("CHECKPOINT_VERIFICATION_FAILED", "summary.json 与 checkpoint.json 的 result_digest 不一致")
+        return gen_dir, ptr, ckpt, meta, summary, parsed_logs
+
+    def _reload_confirmed_generation_into_mrun(self, mrun: ManagedRun) -> None:
+        """Discard any uncommitted in-memory state/engine and restore strictly from last confirmed disk generation."""
+        if mrun.engine is not None:
+            try:
+                mrun.engine.close()
+            except Exception:
+                pass
+            mrun.engine = None
+        if (mrun.run_dir / "current.json").exists():
+            reloaded = self._load_run_from_disk(mrun.run_id)
+            with mrun.state_lock:
+                mrun.generation = reloaded.generation
+                mrun.status = reloaded.status
+                mrun.error_message = ""
+                mrun.meta = dict(reloaded.meta)
+                mrun.live_book = deepcopy(reloaded.live_book)
+                mrun.summary = deepcopy(reloaded.summary)
+                mrun.snapshot_is_live_interim = False
+                mrun.events_snapshot = list(reloaded.events_snapshot)
+                mrun.decisions_snapshot = list(reloaded.decisions_snapshot)
+                mrun.tasks_snapshot = list(reloaded.tasks_snapshot)
+                mrun.receipts_snapshot = list(reloaded.receipts_snapshot)
 
     def _persist_run_checkpoint(
         self,
@@ -360,33 +513,46 @@ class SimManager:
         strategy_codes: dict[str, str] | None = None,
         error_message: str = "",
     ) -> None:
-        """Persist generational atomic v0.3.2 checkpoint (called ONLY while holding write_lock)."""
+        """Commit-first generational atomic v0.4.0 checkpoint (called ONLY while holding write_lock).
+
+        Order strictly enforced:
+          1. Prepare & validate full generation in staging directory (ZERO mutation of mrun confirmed views!).
+          2. Atomically publish current.json (THE single commit point!).
+          3. Publish confirmed views to mrun under state_lock.
+          4. Best-effort post-commit compatibility copies (errors NEVER fail or roll back the committed op).
+        """
         mrun.run_dir.mkdir(parents=True, exist_ok=True)
-        meta, live_book, summary = self._publish_live_snapshot(
-            mrun,
-            status=status,
-            include_full_summary=True,
-            is_interim=False,
-            error_message=error_message,
-        )
         eng = mrun.engine
         assert eng is not None
+
+        # Phase 1: Prepare full generation in local variables WITHOUT mutating mrun confirmed views!
+        live_book = self._build_live_book_view(eng)
+        summary = eng.summarize(expect_drained=eng._finished)
         state_digest = eng.compute_state_digest()
         next_gen = mrun.generation + 1
-        meta["state_digest"] = state_digest
-        meta["snapshot_generation"] = next_gen
-        with mrun.state_lock:
-            mrun.meta["state_digest"] = state_digest
-            mrun.meta["snapshot_generation"] = next_gen
 
-        # Preserve frozen config & strategy codes from previous confirmed generation if already saved
+        with mrun.state_lock:
+            base_meta = dict(mrun.meta)
+
+        new_meta = dict(base_meta)
+        new_meta["status"] = status
+        new_meta["sim_time_s"] = int(eng._current_s)
+        new_meta["sim_time_display"] = format_beijing_display(int(eng._current_s))
+        new_meta["events_processed"] = int(eng._events_processed)
+        new_meta["finished"] = bool(eng._finished)
+        new_meta["error_message"] = error_message
+        new_meta["welfare_fen"] = summary["welfare_fen"]
+        new_meta["settled_count"] = summary["market_metrics"]["settled_count"]
+        new_meta["result_digest"] = summary["result_digest"]
+        new_meta["state_digest"] = state_digest
+        new_meta["snapshot_generation"] = next_gen
+        new_meta.pop("compat_copy_warning", None)
+
         existing_ckpt: dict[str, Any] = {}
-        try:
-            _, _, prev_ck = self._read_active_generation_checkpoint(mrun.run_dir)
+        if (mrun.run_dir / "current.json").exists():
+            _, _, prev_ck, _, _, _ = self._read_active_generation_checkpoint(mrun.run_dir, expected_run_id=mrun.run_id)
             if prev_ck:
                 existing_ckpt = prev_ck
-        except Exception:
-            existing_ckpt = {}
 
         frozen_sc = scenarios_cfg or existing_ckpt.get("scenarios_config") or load_scenarios_config()
         frozen_sp = strategy_params or existing_ckpt.get("strategy_params") or load_strategy_params()
@@ -400,10 +566,11 @@ class SimManager:
             "code_fingerprint": code_fp,
             "run_id": mrun.run_id,
             "status": status,
-            "preset": meta["preset"],
-            "shock_name": meta["shock_name"],
-            "master_seed": int(meta["master_seed"]),
-            "input_digest": meta["input_digest"],
+            "market_mode": str(new_meta.get("market_mode", "LEGACY")),
+            "preset": new_meta["preset"],
+            "shock_name": new_meta["shock_name"],
+            "master_seed": int(new_meta["master_seed"]),
+            "input_digest": new_meta["input_digest"],
             "scenarios_config_digest": canonical_sha256(frozen_sc),
             "strategy_params_digest": canonical_sha256(frozen_sp),
             "confirmed_sim_time_s": int(eng._current_s),
@@ -412,7 +579,7 @@ class SimManager:
             "finished": bool(eng._finished),
             "draining": bool(eng._draining),
             "state_digest": state_digest,
-            "result_digest": summary["result_digest"] if summary else None,
+            "result_digest": summary["result_digest"],
             "strategy_codes": frozen_codes,
             "scenarios_config": frozen_sc,
             "strategy_params": frozen_sp,
@@ -420,22 +587,54 @@ class SimManager:
         }
         checkpoint_payload["checkpoint_integrity_digest"] = _compute_checkpoint_integrity_digest(checkpoint_payload)
 
-        # Stage complete generation in generations/gXXXXXX/ FIRST; readers NEVER observe partial files!
-        gen_rel = f"generations/g{next_gen:06d}"
-        gen_dir = mrun.run_dir / gen_rel
-        gen_dir.mkdir(parents=True, exist_ok=True)
-        eng.export_jsonl_logs(gen_dir)
+        # Serialize EVERY file of this generation deterministically
+        events_copy = list(eng.sim_events)
+        decisions_copy = list(eng.decision_records)
+        tasks_copy = list(eng.task_records)
+        receipts_copy = list(eng.receipt_records)
 
-        summary_text = json.dumps(summary, ensure_ascii=False) if summary is not None else ""
-        meta_text = json.dumps(meta, ensure_ascii=False, indent=2)
+        summary_text = json.dumps(summary, ensure_ascii=False)
+        meta_text = json.dumps(new_meta, ensure_ascii=False, indent=2)
         ckpt_text = json.dumps(checkpoint_payload, ensure_ascii=False)
+        events_text = _serialize_jsonl(events_copy)
+        decisions_text = _serialize_jsonl(decisions_copy)
+        tasks_text = _serialize_jsonl(tasks_copy)
+        receipts_text = _serialize_jsonl(receipts_copy)
 
-        if summary is not None:
-            atomic_write_text(gen_dir / "summary.json", summary_text)
-        atomic_write_text(gen_dir / "meta.json", meta_text)
-        atomic_write_text(gen_dir / "checkpoint.json", ckpt_text)
+        file_blobs: list[tuple[str, str, int | None]] = [
+            ("meta.json", meta_text, None),
+            ("checkpoint.json", ckpt_text, None),
+            ("summary.json", summary_text, None),
+            ("sim_events.jsonl", events_text, len(events_copy)),
+            ("decisions.jsonl", decisions_text, len(decisions_copy)),
+            ("tasks.jsonl", tasks_text, len(tasks_copy)),
+            ("receipts.jsonl", receipts_text, len(receipts_copy)),
+        ]
 
-        # Atomic commit point: publish current.json pointing strictly to the complete generation!
+        # Stage complete generation in a temporary directory FIRST, verify all hashes, then move into place
+        gens_root = mrun.run_dir / "generations"
+        gens_root.mkdir(parents=True, exist_ok=True)
+        staging_dir = gens_root / f".staging_g{next_gen:06d}_{uuid.uuid4().hex[:8]}"
+        staging_dir.mkdir(parents=True, exist_ok=False)
+        files_manifest: dict[str, dict[str, Any]] = {}
+        try:
+            for fname, blob, rec_cnt in file_blobs:
+                atomic_write_text(staging_dir / fname, blob)
+                actual_sha = _sha256_text((staging_dir / fname).read_text(encoding="utf-8"))
+                files_manifest[fname] = {
+                    "required": True,
+                    "sha256": actual_sha,
+                    "record_count": rec_cnt,
+                }
+            gen_rel = f"generations/g{next_gen:06d}"
+            gen_dir = mrun.run_dir / gen_rel
+            if gen_dir.exists():
+                shutil.rmtree(gen_dir, ignore_errors=True)
+            os.replace(str(staging_dir), str(gen_dir))
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
         current_manifest = {
             "checkpoint_version": CHECKPOINT_VERSION,
             "generation": next_gen,
@@ -446,23 +645,47 @@ class SimManager:
             "events_processed": int(eng._events_processed),
             "state_digest": state_digest,
             "checkpoint_integrity_digest": checkpoint_payload["checkpoint_integrity_digest"],
-            "meta_sha256": _sha256_text(meta_text),
-            "summary_sha256": _sha256_text(summary_text) if summary is not None else None,
-            "checkpoint_sha256": _sha256_text(ckpt_text),
+            "meta_sha256": files_manifest["meta.json"]["sha256"],
+            "summary_sha256": files_manifest["summary.json"]["sha256"],
+            "checkpoint_sha256": files_manifest["checkpoint.json"]["sha256"],
+            "files": files_manifest,
         }
-        atomic_write_text(mrun.run_dir / "current.json", json.dumps(current_manifest, ensure_ascii=False, indent=2))
-        mrun.generation = next_gen
 
-        # Update top-level compatibility copies AFTER atomic current.json publish
-        eng.export_jsonl_logs(mrun.run_dir)
-        if summary is not None:
-            atomic_write_text(mrun.run_dir / "summary.json", summary_text)
-        atomic_write_text(mrun.run_dir / "meta.json", meta_text)
-        atomic_write_text(mrun.run_dir / "checkpoint.json", ckpt_text)
+        # Phase 2: ATOMIC COMMIT POINT (current.json pointer swap!)
+        with self._lock:
+            phook = self._persist_hook
+        if phook is not None:
+            phook("before_current_commit", mrun.run_id, next_gen)
+        atomic_write_text(mrun.run_dir / "current.json", json.dumps(current_manifest, ensure_ascii=False, indent=2))
+
+        # Phase 3: Commit succeeded! Now publish confirmed in-memory snapshot atomically under state_lock!
+        with mrun.state_lock:
+            mrun.generation = next_gen
+            mrun.status = status
+            mrun.error_message = error_message
+            mrun.meta = dict(new_meta)
+            mrun.live_book = deepcopy(live_book)
+            mrun.summary = deepcopy(summary)
+            mrun.snapshot_is_live_interim = False
+            mrun.events_snapshot = events_copy
+            mrun.decisions_snapshot = decisions_copy
+            mrun.tasks_snapshot = tasks_copy
+            mrun.receipts_snapshot = receipts_copy
+
+        # Phase 4: Best-effort post-commit compatibility copies (failures NEVER invalidate committed state!)
+        try:
+            if phook is not None:
+                phook("after_current_commit_compat", mrun.run_id, next_gen)
+            for fname, blob, _ in file_blobs:
+                atomic_write_text(mrun.run_dir / fname, blob)
+        except Exception as compat_exc:
+            with mrun.state_lock:
+                mrun.meta["compat_copy_warning"] = f"{type(compat_exc).__name__}: {compat_exc}"
 
     def create_run(
         self,
         *,
+        market_mode: str = "LEGACY",
         preset: str = "demo",
         shock_name: str = "BASE",
         master_seed: int = 7,
@@ -473,7 +696,9 @@ class SimManager:
         auto_run: bool = False,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        mmode = str(market_mode or "LEGACY").strip().upper()
         payload = {
+            "market_mode": mmode,
             "preset": preset,
             "shock_name": shock_name,
             "master_seed": master_seed,
@@ -488,6 +713,7 @@ class SimManager:
             return replay
 
         self._validate_run_params(
+            market_mode=mmode,
             preset=preset,
             shock_name=shock_name,
             master_seed=master_seed,
@@ -497,9 +723,15 @@ class SimManager:
             target_strategy=target_strategy,
         )
 
-        cfg = load_scenarios_config()
-        params = load_strategy_params()
-        bp = generate_world_blueprint(preset=preset, shock_name=shock_name, master_seed=master_seed, config=cfg)
+        cfg = load_scenarios_config(mmode)
+        params = load_strategy_params(mmode)
+        bp = generate_world_blueprint(
+            preset=preset,
+            shock_name=shock_name,
+            master_seed=master_seed,
+            config=cfg,
+            market_mode=mmode,
+        )
 
         strategy_codes: dict[str, str] = {}
         strategies: dict[str, Any] = {}
@@ -513,7 +745,8 @@ class SimManager:
         # Globally collision-free run_id (safe across same-second restarts!)
         while True:
             uid = uuid.uuid4().hex[:8]
-            run_id = f"SIM-{int(time.time())}-{uid}-{preset}-{shock_name}-s{master_seed}"
+            mode_tag = "dyn" if mmode == "DYNAMIC" else "leg"
+            run_id = f"SIM-{int(time.time())}-{uid}-{mode_tag}-{preset}-{shock_name}-s{master_seed}"
             run_dir = self.sim_runs_dir / run_id
             if not run_dir.exists():
                 run_dir.mkdir(parents=True, exist_ok=False)
@@ -532,6 +765,7 @@ class SimManager:
             "synthetic_data": True,
             "run_id": run_id,
             "engine_version": ENGINE_VERSION,
+            "market_mode": mmode,
             "code_version": git_info["git_head"],
             "git_dirty": git_info["git_dirty"],
             "code_fingerprint": compute_code_fingerprint(),
@@ -547,9 +781,22 @@ class SimManager:
             "strategy_codes": strategy_codes,
             "input_digest": bp.input_digest,
             "start_time_s": bp.start_time_s,
+            "trade_end_s": bp.effective_trade_end_s,
             "end_time_s": bp.end_time_s,
             "start_time_display": format_beijing_display(bp.start_time_s),
+            "trade_end_display": format_beijing_display(bp.effective_trade_end_s),
             "end_time_display": format_beijing_display(bp.end_time_s),
+            "entry_waves_seconds": cfg.get("entry_waves_seconds", []),
+            "shocks": [
+                {
+                    "shock_id": s.shock_id,
+                    "shock_name": s.shock_name,
+                    "trigger_at_s": int(s.trigger_at_s),
+                    "end_at_s": int(s.end_at_s),
+                    "summary": s.summary,
+                }
+                for s in bp.shocks
+            ],
             "agent_count": len(bp.agents),
             "task_count": len(bp.tasks),
             "status": "PAUSED",
@@ -590,15 +837,18 @@ class SimManager:
         run_dir = self.sim_runs_dir / run_id
         cur_ptr_file = run_dir / "current.json"
         if cur_ptr_file.exists():
-            # Verified generational load: meta, summary, live_book, and logs strictly from ONE confirmed generation!
-            gen_dir, ptr, ckpt = self._read_active_generation_checkpoint(run_dir)
-            assert gen_dir is not None and ptr is not None and ckpt is not None
-            meta = json.loads((gen_dir / "meta.json").read_text(encoding="utf-8"))
-            summary_file = gen_dir / "summary.json"
-            cached = json.loads(summary_file.read_text(encoding="utf-8")) if summary_file.exists() else None
+            # Verified generational load: meta, summary, live_book, and ALL JSONL logs strictly from ONE confirmed generation!
+            gen_dir, ptr, ckpt, meta, cached, parsed_logs = self._read_active_generation_checkpoint(
+                run_dir, expected_run_id=run_id
+            )
+            assert gen_dir is not None and ptr is not None and ckpt is not None and meta is not None
             raw_status = ckpt.get("status") or meta.get("status") or ("COMPLETED" if meta.get("finished") else "PAUSED")
             if raw_status == "RUNNING":
                 raw_status = "COMPLETED" if meta.get("finished") else "PAUSED"
+            # Older checkpoint versions (e.g. v0.3.2) stay readable in LEGACY_READONLY
+            is_current_ckpt_ver = (ckpt.get("checkpoint_version") == CHECKPOINT_VERSION) and (ckpt.get("engine_version") == ENGINE_VERSION)
+            if not is_current_ckpt_ver and raw_status != "COMPLETED":
+                raw_status = "LEGACY_READONLY"
             meta["status"] = raw_status
             saved_book = ckpt.get("live_book") or {}
             return ManagedRun(
@@ -610,11 +860,11 @@ class SimManager:
                 status=raw_status,
                 live_book=saved_book,
                 summary=cached,
-                has_v031_checkpoint=True,
-                events_snapshot=self._read_jsonl(gen_dir / "sim_events.jsonl"),
-                decisions_snapshot=self._read_jsonl(gen_dir / "decisions.jsonl"),
-                tasks_snapshot=self._read_jsonl(gen_dir / "tasks.jsonl"),
-                receipts_snapshot=self._read_jsonl(gen_dir / "receipts.jsonl"),
+                has_v031_checkpoint=is_current_ckpt_ver,
+                events_snapshot=parsed_logs.get("sim_events.jsonl", []),
+                decisions_snapshot=parsed_logs.get("decisions.jsonl", []),
+                tasks_snapshot=parsed_logs.get("tasks.jsonl", []),
+                receipts_snapshot=parsed_logs.get("receipts.jsonl", []),
             )
 
         # Legacy read-only path (v0.3 / v0.3.1 runs without generational current.json)
@@ -697,10 +947,10 @@ class SimManager:
         if not (mrun.run_dir / "current.json").exists():
             raise ConflictError(
                 "LEGACY_READONLY_RUN",
-                "该历史仿真缺少 v0.3.2 可验证分代检查点（current.json），仅支持只读查看，禁止静默续算",
+                "该历史仿真缺少 v0.4.0 可验证分代检查点（current.json），仅支持只读查看，禁止静默续算",
             )
 
-        _, ptr, ckpt = self._read_active_generation_checkpoint(mrun.run_dir)
+        _, ptr, ckpt, _, _, _ = self._read_active_generation_checkpoint(mrun.run_dir, expected_run_id=mrun.run_id)
         assert ptr is not None and ckpt is not None
 
         if ckpt.get("checkpoint_version") != CHECKPOINT_VERSION:
@@ -737,6 +987,7 @@ class SimManager:
             shock_name=ckpt["shock_name"],
             master_seed=int(ckpt["master_seed"]),
             config=cfg,
+            market_mode=str(cfg.get("market_mode") or mrun.meta.get("market_mode") or "LEGACY"),
         )
         if bp.input_digest != ckpt.get("input_digest"):
             raise ConflictError(
@@ -834,12 +1085,18 @@ class SimManager:
             mf = p / "meta.json"
             if cur_f.exists():
                 try:
-                    ptr = json.loads(cur_f.read_text(encoding="utf-8"))
-                    g_mf = p / str(ptr["dir"]) / "meta.json"
-                    if g_mf.exists():
-                        mf = g_mf
-                except Exception:
-                    pass
+                    _, _, _, m, _, _ = self._read_active_generation_checkpoint(p, expected_run_id=p.name)
+                    if m is not None:
+                        if m.get("status") == "RUNNING":
+                            m["status"] = "COMPLETED" if m.get("finished") else "PAUSED"
+                        seen[p.name] = dict(m)
+                except Exception as exc:
+                    seen[p.name] = {
+                        "run_id": p.name,
+                        "status": "CORRUPT",
+                        "error_message": str(exc),
+                    }
+                continue
             if mf.exists():
                 try:
                     m = json.loads(mf.read_text(encoding="utf-8"))
@@ -864,7 +1121,11 @@ class SimManager:
                 "summary": deepcopy(mrun.summary),
             }
 
-    def step_run(self, run_id: str, steps: int = 1) -> dict[str, Any]:
+    def step_run(self, run_id: str, steps: int = 1, *, idempotency_key: str | None = None) -> dict[str, Any]:
+        payload = {"run_id": run_id, "steps": int(steps)}
+        replay = self._check_idem(idempotency_key, "step_run", payload)
+        if replay is not None:
+            return replay
         mrun = self._get_or_load_run(run_id)
         steps = max(1, min(200, int(steps)))
         with mrun.state_lock:
@@ -886,11 +1147,27 @@ class SimManager:
             if eng._finished:
                 eng.close()
                 mrun.engine = None
+        except Exception:
+            self._reload_confirmed_generation_into_mrun(mrun)
+            raise
         finally:
             mrun.write_lock.release()
-        return self.get_run_state(run_id)
+        resp = self.get_run_state(run_id)
+        self._store_idem(idempotency_key, "step_run", payload, resp)
+        return resp
 
-    def advance_run(self, run_id: str, *, delta_minutes: int | None = None, target_s: int | None = None) -> dict[str, Any]:
+    def advance_run(
+        self,
+        run_id: str,
+        *,
+        delta_minutes: int | None = None,
+        target_s: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        payload = {"run_id": run_id, "delta_minutes": delta_minutes, "target_s": target_s}
+        replay = self._check_idem(idempotency_key, "advance_run", payload)
+        if replay is not None:
+            return replay
         mrun = self._get_or_load_run(run_id)
         with mrun.state_lock:
             if mrun.status == "RUNNING":
@@ -916,9 +1193,14 @@ class SimManager:
             if eng._finished:
                 eng.close()
                 mrun.engine = None
+        except Exception:
+            self._reload_confirmed_generation_into_mrun(mrun)
+            raise
         finally:
             mrun.write_lock.release()
-        return self.get_run_state(run_id)
+        resp = self.get_run_state(run_id)
+        self._store_idem(idempotency_key, "advance_run", payload, resp)
+        return resp
 
     def start_run_background(self, run_id: str) -> dict[str, Any]:
         mrun = self._get_or_load_run(run_id)
@@ -980,14 +1262,12 @@ class SimManager:
                     mrun.engine = None
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
-                try:
-                    self._persist_run_checkpoint(mrun, status="FAILED", error_message=err_msg)
-                except Exception:
-                    with mrun.state_lock:
-                        mrun.status = "FAILED"
-                        mrun.error_message = err_msg
-                        mrun.meta["status"] = "FAILED"
-                        mrun.meta["error_message"] = err_msg
+                # Pre-commit failure in background worker: roll back uncommitted engine & restore last confirmed generation!
+                self._reload_confirmed_generation_into_mrun(mrun)
+                with mrun.state_lock:
+                    mrun.error_message = err_msg
+                    mrun.meta["last_error"] = err_msg
+                    mrun.snapshot_is_live_interim = False
             finally:
                 mrun.stopped_event.set()
                 mrun.write_lock.release()
@@ -1088,7 +1368,7 @@ class SimManager:
 
         ckpt: dict[str, Any] | None = None
         if (mrun.run_dir / "current.json").exists():
-            _, _, ckpt = self._read_active_generation_checkpoint(mrun.run_dir)
+            _, _, ckpt, _, _, _ = self._read_active_generation_checkpoint(mrun.run_dir, expected_run_id=mrun.run_id)
         elif (mrun.run_dir / "checkpoint.json").exists():
             ckpt = json.loads((mrun.run_dir / "checkpoint.json").read_text(encoding="utf-8"))
         if ckpt:
@@ -1100,18 +1380,27 @@ class SimManager:
             params = load_strategy_params()
             base_codes = dict(meta.get("strategy_codes") or {})
 
+        mmode = str((cfg.get("market_mode") if isinstance(cfg, dict) else None) or meta.get("market_mode") or "LEGACY").upper()
         bp = generate_world_blueprint(
             preset=meta["preset"],
             shock_name=meta["shock_name"],
             master_seed=int(meta["master_seed"]),
             config=cfg,
+            market_mode=mmode,
         )
         target_agent = next((a for a in bp.agents if a.agent_id == agent_id), None)
         if target_agent is None:
             raise NotFoundError("AGENT_NOT_FOUND", f"未找到主体 {agent_id}")
 
         if not strategies_to_compare:
-            strategies_to_compare = ["B0", "B1", "B2", "B3"] if target_agent.side == "BUYER" else ["S0", "S1", "S2", "S3"]
+            if mmode == "DYNAMIC":
+                strategies_to_compare = (
+                    ["B0", "B1_4H", "B2", "B3", "B3_SHORT", "B4", "B4_STATIC", "B4_2H"]
+                    if target_agent.side == "BUYER"
+                    else ["S0", "S2", "S2_D60", "S3", "S4", "S4_NOBOOK"]
+                )
+            else:
+                strategies_to_compare = ["B0", "B1", "B2", "B3"] if target_agent.side == "BUYER" else ["S0", "S1", "S2", "S3"]
 
         # Reconstruct full baseline strategy codes preserving any custom strategy on OTHER agents!
         full_base_codes: dict[str, str] = {}
@@ -1256,6 +1545,7 @@ class SimManager:
         self,
         *,
         mode: str = "quick",
+        market_mode: str | None = None,
         preset: str = "demo",
         shocks: list[str] | None = None,
         seeds: list[int] | None = None,
@@ -1263,8 +1553,10 @@ class SimManager:
         batch_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        eff_mmode = str(market_mode or ("DYNAMIC" if mode.startswith("dynamic") else "LEGACY")).strip().upper()
         payload = {
             "mode": mode,
+            "market_mode": eff_mmode,
             "preset": preset,
             "shocks": shocks,
             "seeds": seeds,
@@ -1275,7 +1567,7 @@ class SimManager:
         if replay is not None:
             return replay
 
-        cfg = load_scenarios_config()
+        cfg = load_scenarios_config(eff_mmode)
         if preset not in cfg["presets"]:
             raise ValidationError("INVALID_PRESET", f"未知市场规模: {preset}")
         if shocks:
@@ -1292,6 +1584,7 @@ class SimManager:
             meta={
                 "batch_id": bid,
                 "engine_version": ENGINE_VERSION,
+                "market_mode": eff_mmode,
                 "mode": mode,
                 "preset": preset,
                 "shocks": shocks or [],
@@ -1306,12 +1599,13 @@ class SimManager:
                 run_backtest_batch(
                     batch_id=bid,
                     mode=mode,
+                    market_mode=eff_mmode,
                     out_dir=batch_dir,
                     preset=preset,
                     shocks=shocks,
                     seeds=seeds,
                     experiments=experiments,
-                    include_ablations=(mode == "full"),
+                    include_ablations=(mode in ("full", "dynamic_quick", "dynamic_full", "dynamic_val")),
                     max_workers=1,
                     resume=False,
                 )
@@ -1326,7 +1620,7 @@ class SimManager:
         mex.worker_thread = th
         th.start()
 
-        resp = {"batch_id": bid, "status": "RUNNING", "mode": mode, "preset": preset, "engine_version": ENGINE_VERSION}
+        resp = {"batch_id": bid, "status": "RUNNING", "mode": mode, "market_mode": eff_mmode, "preset": preset, "engine_version": ENGINE_VERSION}
         self._store_idem(idempotency_key, "create_experiment", payload, resp)
         return resp
 
@@ -1350,6 +1644,7 @@ def build_sim_routes(
         idem = resolve_idempotency_key(request, body)
         res = await run_in_threadpool(
             lambda: sim_manager.create_run(
+                market_mode=str(body.get("market_mode", "LEGACY")),
                 preset=str(body.get("preset", "demo")),
                 shock_name=str(body.get("shock_name", "BASE")),
                 master_seed=int(body.get("master_seed", 7)),
@@ -1370,12 +1665,17 @@ def build_sim_routes(
     async def step_run(request: Request) -> JSONResponse:
         run_id = request.path_params["run_id"]
         body = await parse_json_body(request)
+        idem = resolve_idempotency_key(request, body)
         steps = int(body.get("steps", 1))
-        return json_response(200, await run_in_threadpool(lambda: sim_manager.step_run(run_id, steps=steps)))
+        return json_response(
+            200,
+            await run_in_threadpool(lambda: sim_manager.step_run(run_id, steps=steps, idempotency_key=idem)),
+        )
 
     async def advance_run(request: Request) -> JSONResponse:
         run_id = request.path_params["run_id"]
         body = await parse_json_body(request)
+        idem = resolve_idempotency_key(request, body)
         dm = body.get("delta_minutes")
         ts = body.get("target_s")
         return json_response(
@@ -1385,6 +1685,7 @@ def build_sim_routes(
                     run_id,
                     delta_minutes=int(dm) if dm is not None else None,
                     target_s=int(ts) if ts is not None else None,
+                    idempotency_key=idem,
                 )
             ),
         )
@@ -1449,6 +1750,7 @@ def build_sim_routes(
         res = await run_in_threadpool(
             lambda: sim_manager.start_experiment_background(
                 mode=str(body.get("mode", "quick")),
+                market_mode=body.get("market_mode") or None,
                 preset=str(body.get("preset", "demo")),
                 shocks=body.get("shocks"),
                 seeds=[int(s) for s in body["seeds"]] if body.get("seeds") else None,

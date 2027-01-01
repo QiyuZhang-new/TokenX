@@ -95,6 +95,11 @@ def run_sim_checks() -> None:
         "tests.c2c.test_v032_fixes_a_b",
         "tests.c2c.test_v032_fixes_c_d_e",
         "tests.c2c.test_v032_verifier_negative",
+        "tests.c2c.test_v04_phase1_snapshot_recovery",
+        "tests.c2c.test_v04_phase1_verifier_negative",
+        "tests.c2c.test_v04_phase2_dynamic_market",
+        "tests.c2c.test_v04_phase3_strategies",
+        "tests.c2c.test_v04_phase4_integration_and_ui",
     ):
         rc = subprocess.run(
             [sys.executable, "-m", "unittest", mod],
@@ -228,6 +233,35 @@ def run_sim_checks() -> None:
                 r_md = client.get(f"/api/c2c/sim/experiments/{bid}/export?format=markdown")
                 _assert(r_md.status_code == 200 and "模拟数据" in r_md.text, "Markdown export failed")
                 print(f"[PASS] 5. Live HTTP paired experiment ({bid}) & Markdown/JSON export")
+                # Live HTTP DYNAMIC B4+S4 run + SQLite reconciliation
+                r_dyn = client.post(
+                    "/api/c2c/sim/runs",
+                    headers={"Idempotency-Key": "sim-check-dyn-1"},
+                    json={
+                        "market_mode": "DYNAMIC",
+                        "preset": "demo",
+                        "shock_name": "DEADLINE_RUSH",
+                        "master_seed": 7,
+                        "buyer_strategy": "B4",
+                        "seller_strategy": "S4",
+                        "auto_run": True,
+                    },
+                )
+                _assert(r_dyn.status_code == 201, f"Create DYNAMIC sim run failed: {r_dyn.text}")
+                dyn_id = r_dyn.json()["meta"]["run_id"]
+                deadline_dyn = time.time() + 25.0
+                dyn_final = None
+                while time.time() < deadline_dyn:
+                    gd = client.get(f"/api/c2c/sim/runs/{dyn_id}")
+                    _assert(gd.status_code == 200, f"Get DYNAMIC run failed: {gd.text}")
+                    dyn_final = gd.json()
+                    if dyn_final["status"] == "COMPLETED":
+                        break
+                    time.sleep(0.1)
+                _assert(dyn_final is not None and dyn_final["status"] == "COMPLETED", f"DYNAMIC run did not finish: {dyn_final}")
+                ds = dyn_final["summary"]
+                _assert(ds["conservation_ok"] and ds["welfare_identity_ok"] and ds["early_entry_violation_count"] == 0, "DYNAMIC HTTP run invariant failed")
+                print(f"[PASS] 5b. Live HTTP DYNAMIC B4+S4 run ({dyn_id}): settled={ds['market_metrics']['settled_count']}, W={ds['welfare_fen']}分")
         finally:
             srv.stop()
 
@@ -235,7 +269,7 @@ def run_sim_checks() -> None:
     fp_after = _file_fingerprint(demo_db)
     _assert(fp_before == fp_after, "Original data/c2c/tokenx_c2c.db was modified during sim-check!")
     print("[PASS] 6. Original demo ledger data/c2c/tokenx_c2c.db completely untouched")
-    print("\nALL TokenX v0.3.2 sim-check VERIFICATIONS PASSED (6/6)!")
+    print("\nALL TokenX v0.4.0 sim-check VERIFICATIONS PASSED!")
 
 
 if __name__ == "__main__":

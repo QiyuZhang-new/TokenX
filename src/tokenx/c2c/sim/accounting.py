@@ -39,6 +39,7 @@ def reconcile_simulation_run(
     timeline: list[dict[str, Any]],
     duration_s: int,
     expect_drained: bool = True,
+    opportunity_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Reconcile full unbounded SQLite audit tables with task/decision logs and assert exact integer identities."""
     audit = service.export_full_audit()
@@ -107,14 +108,74 @@ def reconcile_simulation_run(
     settled_trade_buyer_tasks: Counter[str] = Counter()
     settled_trade_buyer_value: Counter[str] = Counter()
 
+    trade_end_s = blueprint.effective_trade_end_s
+    agent_in_trading_tasks_comp: Counter[str] = Counter()
+    agent_post_close_tasks_comp: Counter[str] = Counter()
+    agent_in_trading_val_comp: Counter[str] = Counter()
+    agent_post_close_val_comp: Counter[str] = Counter()
+    lot_seller_first_consume_s: dict[str, int] = {}
+
+    def _empty_win_bucket() -> dict[str, Any]:
+        return {
+            "tasks_total": 0,
+            "tasks_completed": 0,
+            "task_value_total_fen": 0,
+            "task_value_completed_fen": 0,
+            "by_contract": {
+                "WEEKLY": {"tasks_total": 0, "tasks_completed": 0, "task_value_completed_fen": 0},
+                "FIXED": {"tasks_total": 0, "tasks_completed": 0, "task_value_completed_fen": 0},
+            },
+            "by_side": {
+                "BUYER": {"tasks_total": 0, "tasks_completed": 0, "task_value_completed_fen": 0},
+                "SELLER": {"tasks_total": 0, "tasks_completed": 0, "task_value_completed_fen": 0},
+            },
+        }
+
+    consumption_window_split: dict[str, Any] = {
+        "trade_end_s": int(trade_end_s),
+        "consumption_end_s": int(blueprint.effective_consumption_end_s),
+        "in_trading": _empty_win_bucket(),
+        "post_close": _empty_win_bucket(),
+    }
+    agent_side_by_id = {a.agent_id: a.side for a in blueprint.agents}
+    lot_available_at_by_id: dict[str, int] = {
+        lot.lot_id: (int(lot.available_at_s) if lot.available_at_s is not None else int(blueprint.start_time_s))
+        for a in blueprint.agents
+        for lot in a.initial_lots
+    }
+
     for tr in task_records:
         aid = tr["agent_id"]
+        use_at_all = int(tr["use_at"])
+        val_all = int(tr["value_fen"])
+        ctype_all = str(tr["contract_type"])
+        side_all = agent_side_by_id.get(aid, "BUYER")
+        win_key = "in_trading" if use_at_all < trade_end_s else "post_close"
+        wb = consumption_window_split[win_key]
+        wb["tasks_total"] += 1
+        wb["task_value_total_fen"] += val_all
+        wb["by_contract"][ctype_all]["tasks_total"] += 1
+        wb["by_side"][side_all]["tasks_total"] += 1
+
         agent_tasks_total[aid] += 1
-        agent_task_value_total[aid] += int(tr["value_fen"])
+        agent_task_value_total[aid] += val_all
         if tr["completed"]:
             req_u = int(tr["required_units"])
-            val_f = int(tr["value_fen"])
-            use_at = int(tr["use_at"])
+            val_f = val_all
+            use_at = use_at_all
+            wb["tasks_completed"] += 1
+            wb["task_value_completed_fen"] += val_f
+            wb["by_contract"][ctype_all]["tasks_completed"] += 1
+            wb["by_contract"][ctype_all]["task_value_completed_fen"] += val_f
+            wb["by_side"][side_all]["tasks_completed"] += 1
+            wb["by_side"][side_all]["task_value_completed_fen"] += val_f
+            if win_key == "in_trading":
+                agent_in_trading_tasks_comp[aid] += 1
+                agent_in_trading_val_comp[aid] += val_f
+            else:
+                agent_post_close_tasks_comp[aid] += 1
+                agent_post_close_val_comp[aid] += val_f
+
             agent_tasks_completed[aid] += 1
             agent_task_value_completed[aid] += val_f
             agent_task_consumed_units[aid] += req_u
@@ -143,6 +204,8 @@ def reconcile_simulation_run(
                     raise AssertionError(
                         f"Seller task {tr['task_id']} at {use_at} occurred after settlement executed_at_s={st_win['executed_at_s']} on {lid}"
                     )
+                if lid not in lot_seller_first_consume_s or use_at < lot_seller_first_consume_s[lid]:
+                    lot_seller_first_consume_s[lid] = use_at
                 lot_seller_task_consumed[lid] += req_u
                 lot_seller_tasks_completed[lid] += 1
                 lot_seller_task_value[lid] += val_f
@@ -333,9 +396,14 @@ def reconcile_simulation_run(
                 "settled_revenue_fen": int(seller_settled_rev_fen[aid]),
                 "time_weighted_frozen_fen": tw_frozen,
                 "entry_time_s": int(agent.entry_time_s),
+                "entry_wave": agent.entry_wave,
                 "first_decision_s": agent_first_decision.get(aid),
                 "first_trade_action_s": agent_first_trade_action.get(aid),
                 "early_action_violations": int(agent_early_violations[aid]),
+                "in_trading_tasks_completed": int(agent_in_trading_tasks_comp[aid]),
+                "post_close_tasks_completed": int(agent_post_close_tasks_comp[aid]),
+                "in_trading_task_value_fen": int(agent_in_trading_val_comp[aid]),
+                "post_close_task_value_fen": int(agent_post_close_val_comp[aid]),
                 "miss_reasons": dict(agent_miss_reasons[aid]),
             }
         )
@@ -495,7 +563,9 @@ def reconcile_simulation_run(
     for lot in sorted(audit["quota_lots"], key=lambda x: str(x["lot_id"])):
         lid = str(lot["lot_id"])
         q_exp = int(lot["quota_expires_at_s"])
+        avail_at_s = int(lot_available_at_by_id.get(lid, blueprint.start_time_s))
         init_term_s = max(0, q_exp - int(blueprint.start_time_s))
+        entry_term_s = max(0, q_exp - avail_at_s)
         init_u = int(lot["initial_units"])
         s_self = int(lot_seller_task_consumed[lid])
         b_cons = int(lot_buyer_task_consumed[lid])
@@ -518,6 +588,8 @@ def reconcile_simulation_run(
                 raise AssertionError(f"Lot {lid} interim conservation failed")
 
         st_win = settled_by_lot.get(lid)
+        settled_at_s = int(st_win["executed_at_s"]) if (st_win and st_win["executed_at_s"] is not None) else None
+        post_settle_usable_s = max(0, q_exp - settled_at_s) if settled_at_s is not None else None
         traceable_lots.append(
             {
                 "lot_id": lid,
@@ -526,16 +598,20 @@ def reconcile_simulation_run(
                 "seller_user_id": str(lot["seller_user_id"]),
                 "initial_units": init_u,
                 "market_start_s": int(blueprint.start_time_s),
+                "available_at_s": avail_at_s,
                 "quota_expires_at_s": q_exp,
                 "initial_term_s": init_term_s,
                 "initial_term_hours": round(init_term_s / 3600.0, 2),
+                "entry_term_s": entry_term_s,
+                "entry_term_hours": round(entry_term_s / 3600.0, 2),
                 "seller_self_consumed_units": s_self,
                 "seller_self_tasks_completed": int(lot_seller_tasks_completed[lid]),
                 "seller_self_task_value_fen": int(lot_seller_task_value[lid]),
                 "settled_trade_id": str(st_win["trade_id"]) if st_win else None,
                 "settled_settlement_id": str(st_win["settlement_id"]) if st_win else None,
                 "buyer_user_id": str(lot["buyer_user_id"]) if lot["buyer_user_id"] is not None else None,
-                "settled_at_s": int(st_win["executed_at_s"]) if (st_win and st_win["executed_at_s"] is not None) else None,
+                "settled_at_s": settled_at_s,
+                "post_settlement_usable_s": post_settle_usable_s,
                 "actual_paid_fen": int(st_win["price_fen"]) if st_win else 0,
                 "buyer_task_consumed_units": b_cons,
                 "buyer_tasks_completed": int(lot_buyer_tasks_completed[lid]),
@@ -560,7 +636,9 @@ def reconcile_simulation_run(
         lot = lots_by_id[s["lot_id"]]
         s_ord = sell_by_id.get(s["order_id"], {})
         q_exp = int(t["quota_expires_at_s"])
+        avail_at_s = int(lot_available_at_by_id.get(str(s["lot_id"]), blueprint.start_time_s))
         init_term_s = max(0, q_exp - int(blueprint.start_time_s))
+        entry_term_s = max(0, q_exp - avail_at_s)
         locked_s = int(t["accepted_at_s"])
         if latest_lock_at_s is None or locked_s > latest_lock_at_s:
             latest_lock_at_s = locked_s
@@ -578,6 +656,13 @@ def reconcile_simulation_run(
         b_tasks_tr = int(settled_trade_buyer_tasks[tid]) if is_settled else 0
         b_val_tr = int(settled_trade_buyer_value[tid]) if is_settled else 0
         b_exp_tr = int(lot["expired_units"]) if is_settled else 0
+        guar_rem_s = int(m["effective_remaining_s"]) if m else (q_exp - int(t["delivery_deadline_at_s"]))
+        lock_rem_s = max(0, q_exp - locked_s)
+        post_settle_usable_tr_s = (
+            max(0, q_exp - int(s["executed_at_s"]))
+            if (is_settled and s["executed_at_s"] is not None)
+            else 0
+        )
 
         traceable_trades.append(
             {
@@ -600,10 +685,16 @@ def reconcile_simulation_run(
                 "buyer_friction_fen": int(blueprint.buyer_friction_fen) if is_settled else 0,
                 "matched_tier_index": m["matched_tier_index"] if m else None,
                 "market_start_s": int(blueprint.start_time_s),
+                "available_at_s": avail_at_s,
                 "quota_expires_at_s": q_exp,
                 "initial_term_s": init_term_s,
                 "initial_term_hours": round(init_term_s / 3600.0, 2),
-                "effective_remaining_s": int(m["effective_remaining_s"]) if m else (q_exp - int(t["delivery_deadline_at_s"])),
+                "entry_term_s": entry_term_s,
+                "entry_term_hours": round(entry_term_s / 3600.0, 2),
+                "lock_remaining_s": lock_rem_s,
+                "effective_remaining_s": guar_rem_s,
+                "guaranteed_remaining_s": guar_rem_s,
+                "post_settlement_usable_s": post_settle_usable_tr_s,
                 "match_mode": m["match_mode"] if m else "MANUAL_BUY",
                 "locked_at_s": locked_s,
                 "delivery_deadline_at_s": int(s["delivery_deadline_at_s"]),
@@ -619,6 +710,306 @@ def reconcile_simulation_run(
             }
         )
 
+    # 4-way delivery success rates (attempt, unique locked lot, unique locked buyer; world-equal-weight aggregated across worlds)
+    # + retry lot outcome breakdown (Section 5.3)
+    unique_locked_lots = sorted({str(s["lot_id"]) for s in settlements})
+    unique_settled_lots = sorted(settled_by_lot.keys())
+    unique_locked_buyers = sorted({str(s["buyer_user_id"]) for s in settlements})
+    unique_settled_buyers = sorted({str(s["buyer_user_id"]) for s in settled_settlements})
+    settled_lots_by_buyer: dict[str, set[str]] = defaultdict(set)
+    for lid, s_win in settled_by_lot.items():
+        settled_lots_by_buyer[str(s_win["buyer_user_id"])].add(lid)
+
+    attempts_by_lot: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for tr_row in sorted(traceable_trades, key=lambda x: (int(x["locked_at_s"]), str(x["settlement_id"]))):
+        attempts_by_lot[str(tr_row["lot_id"])].append(tr_row)
+
+    lots_with_first_failure = 0
+    lots_retried_count = 0
+    retried_succeeded_count = 0
+    retried_succeeded_original_buyer = 0
+    retried_succeeded_replaced_buyer = 0
+    replaced_orig_buyer_got_other_lot = 0
+    failed_never_delivered = 0
+    retried_but_never_delivered = 0
+    never_retried_never_delivered = 0
+    never_delivered_orig_buyer_got_other_lot = 0
+    retry_details: list[dict[str, Any]] = []
+
+    for lid, att_list in sorted(attempts_by_lot.items()):
+        if att_list[0]["status"] == "SETTLED":
+            continue
+        lots_with_first_failure += 1
+        orig_buyer = str(att_list[0]["buyer_user_id"])
+        is_retried = len(att_list) >= 2
+        if is_retried:
+            lots_retried_count += 1
+        win = settled_by_lot.get(lid)
+        other_lots_for_orig = sorted(settled_lots_by_buyer.get(orig_buyer, set()) - {lid})
+        if win is not None:
+            retried_succeeded_count += 1
+            winner_buyer = str(win["buyer_user_id"])
+            if winner_buyer == orig_buyer:
+                retried_succeeded_original_buyer += 1
+                outcome_cat = "ORIGINAL_BUYER_SUCCEEDED"
+            else:
+                retried_succeeded_replaced_buyer += 1
+                if other_lots_for_orig:
+                    replaced_orig_buyer_got_other_lot += 1
+                outcome_cat = "REPLACED_BUYER_SUCCEEDED"
+        else:
+            failed_never_delivered += 1
+            if is_retried:
+                retried_but_never_delivered += 1
+            else:
+                never_retried_never_delivered += 1
+            if other_lots_for_orig:
+                never_delivered_orig_buyer_got_other_lot += 1
+            winner_buyer = None
+            outcome_cat = "NEVER_DELIVERED"
+
+        retry_details.append(
+            {
+                "lot_id": lid,
+                "attempt_count": len(att_list),
+                "first_failure_code": str(att_list[0]["failure_code"]),
+                "original_buyer_id": orig_buyer,
+                "final_buyer_id": winner_buyer,
+                "outcome": outcome_cat,
+                "original_buyer_got_other_lot": bool(other_lots_for_orig),
+                "other_settled_lot_ids": other_lots_for_orig,
+            }
+        )
+
+    delivery_rates_4way = {
+        "by_attempt": _safe_ratio(settled_count, locked_count, "无锁定交割尝试"),
+        "by_unique_lot": _safe_ratio(len(unique_settled_lots), len(unique_locked_lots), "无曾锁定的唯一批次"),
+        "by_unique_buyer": _safe_ratio(len(unique_settled_buyers), len(unique_locked_buyers), "无曾参与锁单的唯一买家"),
+        "unique_locked_lots_count": len(unique_locked_lots),
+        "unique_settled_lots_count": len(unique_settled_lots),
+        "unique_locked_buyers_count": len(unique_locked_buyers),
+        "unique_settled_buyers_count": len(unique_settled_buyers),
+    }
+    retry_lot_outcomes = {
+        "lots_with_first_failure": lots_with_first_failure,
+        "lots_retried_count": lots_retried_count,
+        "retried_succeeded_count": retried_succeeded_count,
+        "original_buyer_succeeded": retried_succeeded_original_buyer,
+        "replaced_buyer_succeeded": retried_succeeded_replaced_buyer,
+        "replaced_orig_buyer_got_other_lot": replaced_orig_buyer_got_other_lot,
+        "never_delivered": failed_never_delivered,
+        "retried_but_never_delivered": retried_but_never_delivered,
+        "never_retried_never_delivered": never_retried_never_delivered,
+        "never_delivered_orig_buyer_got_other_lot": never_delivered_orig_buyer_got_other_lot,
+        "all_unfulfilled_orig_buyer_got_other_lot": replaced_orig_buyer_got_other_lot + never_delivered_orig_buyer_got_other_lot,
+        "details": retry_details,
+    }
+
+    # 15-minute intraday activity & real opportunity telemetry (Section 2.2)
+    opps = list(opportunity_records or [])
+    trading_dur_s = max(900, int(trade_end_s) - int(blueprint.start_time_s))
+    num_bins = max(1, (trading_dur_s + 899) // 900)
+    opps_by_bin: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for op in opps:
+        b_i = max(0, min(num_bins - 1, int(op.get("bin_index", 0))))
+        opps_by_bin[b_i].append(op)
+
+    trades_by_lock_bin: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for tr_row in traceable_trades:
+        b_i = max(0, min(num_bins - 1, (int(tr_row["locked_at_s"]) - int(blueprint.start_time_s)) // 900))
+        trades_by_lock_bin[b_i].append(tr_row)
+
+    sell_intervals = [
+        (
+            int(o["created_at_ms"]) // 1000,
+            int(o["locked_at_s"] or o["closed_at_s"] or o["listing_expires_at_s"]),
+        )
+        for o in sell_orders
+    ]
+    buy_intervals = [
+        (
+            int(b["created_at_s"]),
+            int(b["locked_at_s"] or b["closed_at_s"] or b["expires_at_s"]),
+        )
+        for b in buy_orders
+    ]
+
+    intraday_15m_bins: list[dict[str, Any]] = []
+    for bi in range(num_bins):
+        b_start = int(blueprint.start_time_s) + bi * 900
+        b_end = min(int(trade_end_s), b_start + 900)
+        new_b = sum(1 for a in blueprint.agents if a.side == "BUYER" and b_start <= a.entry_time_s < b_end)
+        new_s = sum(1 for a in blueprint.agents if a.side == "SELLER" and b_start <= a.entry_time_s < b_end)
+        act_b = sum(1 for a in blueprint.agents if a.side == "BUYER" and a.entry_time_s < b_end)
+        act_s = sum(1 for a in blueprint.agents if a.side == "SELLER" and a.entry_time_s < b_end)
+        sellable_cnt = 0
+        for lot_r in traceable_lots:
+            lid = lot_r["lot_id"]
+            if lot_r["available_at_s"] >= b_end or lot_r["quota_expires_at_s"] <= b_start:
+                continue
+            if lot_r["settled_at_s"] is not None and lot_r["settled_at_s"] < b_start:
+                continue
+            first_c = lot_seller_first_consume_s.get(lid)
+            if first_c is not None and first_c < b_start:
+                continue
+            sellable_cnt += 1
+        open_asks_bin = sum(1 for s0, s1 in sell_intervals if s0 < b_end and s1 >= b_start)
+        open_bids_bin = sum(1 for b0, b1 in buy_intervals if b0 < b_end and b1 >= b_start)
+
+        bin_opps = opps_by_bin.get(bi, [])
+        cat_counts = Counter(str(op["category"]) for op in bin_opps)
+        comp_spreads = [int(op["best_spread_fen"]) for op in bin_opps if op.get("best_spread_fen") is not None]
+        uncrossed_spreads = [
+            int(op["best_spread_fen"])
+            for op in bin_opps
+            if op["category"] == "PRICE_NOT_CROSSING" and op.get("best_spread_fen") is not None
+        ]
+        bin_tr = trades_by_lock_bin.get(bi, [])
+        bin_locks = len(bin_tr)
+        bin_settled = sum(1 for x in bin_tr if x["status"] == "SETTLED")
+        bin_fail_reasons = Counter(str(x["failure_code"]) for x in bin_tr if x["status"] != "SETTLED")
+
+        intraday_15m_bins.append(
+            {
+                "bin_index": bi,
+                "bin_start_offset_s": bi * 900,
+                "bin_end_offset_s": b_end - int(blueprint.start_time_s),
+                "new_entries": new_b + new_s,
+                "new_buyers": new_b,
+                "new_sellers": new_s,
+                "active_buyers": act_b,
+                "active_sellers": act_s,
+                "sellable_lots": sellable_cnt,
+                "open_bids": open_bids_bin,
+                "open_asks": open_asks_bin,
+                "best_compatible_spread_fen": min(comp_spreads) if comp_spreads else None,
+                "uncrossed_compatible_spread_min_fen": min(uncrossed_spreads) if uncrossed_spreads else None,
+                "opportunities_by_category": {
+                    "CROSSED_LOCKED": int(cat_counts.get("CROSSED_LOCKED", 0)),
+                    "PRICE_NOT_CROSSING": int(cat_counts.get("PRICE_NOT_CROSSING", 0)),
+                    "TERM_INCOMPATIBLE": int(cat_counts.get("TERM_INCOMPATIBLE", 0)),
+                    "ONE_SIDED_ONLY": int(cat_counts.get("ONE_SIDED_ONLY", 0)),
+                    "CONTRACT_MISMATCH": int(cat_counts.get("CONTRACT_MISMATCH", 0)),
+                    "CANCEL_OR_REPRICE": int(cat_counts.get("CANCEL_OR_REPRICE", 0)),
+                },
+                "cancels_reprices": int(cat_counts.get("CANCEL_OR_REPRICE", 0)),
+                "locks": bin_locks,
+                "settled": bin_settled,
+                "delivery_failed": bin_locks - bin_settled,
+                "failed_by_reason": dict(bin_fail_reasons),
+            }
+        )
+
+    # Shock-window activity (market-wide earliest shock & affected-agent personal shock windows)
+    def _build_phase_stats(
+        phase_key_field: str,
+        allowed_phases: tuple[str, ...],
+        agent_filter: set[str] | None,
+        phase_bounds: dict[str, tuple[int, int]] | None,
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for ph in allowed_phases:
+            ph_opps = [
+                op
+                for op in opps
+                if op.get(phase_key_field) == ph
+                and (agent_filter is None or op.get("agent_id") in agent_filter)
+            ]
+            ph_actions = Counter(str(op["action"]) for op in ph_opps)
+            ph_cats = Counter(str(op["category"]) for op in ph_opps)
+            # Match trades to phase using timestamps
+            ph_trades: list[dict[str, Any]] = []
+            for tr_r in traceable_trades:
+                if agent_filter is not None and (
+                    tr_r["buyer_user_id"] not in agent_filter and tr_r["seller_user_id"] not in agent_filter
+                ):
+                    continue
+                lt = int(tr_r["locked_at_s"])
+                if phase_bounds is not None and ph in phase_bounds:
+                    lo, hi = phase_bounds[ph]
+                    if lo <= lt < hi:
+                        ph_trades.append(tr_r)
+                elif ph == "NO_SHOCK":
+                    ph_trades.append(tr_r)
+                elif agent_filter is not None:
+                    # Agent-level personal shock window
+                    matched_agent_ph = False
+                    for aid_chk in (tr_r["buyer_user_id"], tr_r["seller_user_id"]):
+                        if aid_chk in agent_shock_windows:
+                            as_, ae = agent_shock_windows[aid_chk]
+                            tr_ph = "PRE_SHOCK" if lt < as_ else ("IN_SHOCK" if lt < ae else "POST_SHOCK")
+                            if tr_ph == ph:
+                                matched_agent_ph = True
+                                break
+                    if matched_agent_ph:
+                        ph_trades.append(tr_r)
+            present_cnt = None
+            if phase_bounds is not None and ph in phase_bounds:
+                _, hi = phase_bounds[ph]
+                present_cnt = sum(
+                    1
+                    for a in blueprint.agents
+                    if (agent_filter is None or a.agent_id in agent_filter) and a.entry_time_s < hi
+                )
+            elif ph == "NO_SHOCK":
+                present_cnt = len(blueprint.agents)
+            elif agent_filter is not None:
+                present_cnt = len(agent_filter)
+
+            locks_ph = len(ph_trades)
+            settled_ph = sum(1 for x in ph_trades if x["status"] == "SETTLED")
+            out[ph] = {
+                "present_agents": present_cnt,
+                "order_actions": dict(ph_actions),
+                "opportunities_by_category": dict(ph_cats),
+                "locks": locks_ph,
+                "settled": settled_ph,
+                "delivery_failed": locks_ph - settled_ph,
+                "failed_by_reason": dict(Counter(str(x["failure_code"]) for x in ph_trades if x["status"] != "SETTLED")),
+            }
+        return out
+
+    agent_shock_windows: dict[str, tuple[int, int]] = {}
+    affected_agent_ids: set[str] = set()
+    for sh in blueprint.shocks:
+        for aid in sh.affected_agents:
+            affected_agent_ids.add(aid)
+            agent_shock_windows[aid] = (int(sh.trigger_at_s), int(sh.end_at_s))
+
+    if blueprint.shocks:
+        m_start = min(int(s.trigger_at_s) for s in blueprint.shocks)
+        m_end = max(int(s.end_at_s) for s in blueprint.shocks)
+        m_bounds = {
+            "PRE_SHOCK": (int(blueprint.start_time_s), m_start),
+            "IN_SHOCK": (m_start, m_end),
+            "POST_SHOCK": (m_end, int(trade_end_s) + 1),
+        }
+        market_wide_phases = _build_phase_stats("market_shock_phase", ("PRE_SHOCK", "IN_SHOCK", "POST_SHOCK"), None, m_bounds)
+        affected_phases = _build_phase_stats("agent_shock_phase", ("PRE_SHOCK", "IN_SHOCK", "POST_SHOCK"), affected_agent_ids, None)
+        in_or_post_opps = sum(
+            sum(affected_phases[p]["opportunities_by_category"].values()) for p in ("IN_SHOCK", "POST_SHOCK")
+        )
+        in_or_post_locks = sum(affected_phases[p]["locks"] for p in ("IN_SHOCK", "POST_SHOCK"))
+        repricing_testable = (in_or_post_opps > 0 or in_or_post_locks > 0)
+        repricing_note = None if repricing_testable else "受冲击主体在冲击窗口及之后无在场订单或可交易机会，无法检验冲击后再定价"
+    else:
+        m_start, m_end = None, None
+        market_wide_phases = _build_phase_stats("market_shock_phase", ("NO_SHOCK",), None, None)
+        affected_phases = {}
+        repricing_testable = False
+        repricing_note = "BASE 无外生冲击"
+
+    shock_window_activity = {
+        "shock_name": blueprint.shock_name,
+        "market_earliest_shock_s": m_start,
+        "market_latest_shock_end_s": m_end,
+        "affected_agent_count": len(affected_agent_ids),
+        "market_wide": market_wide_phases,
+        "affected_agents": affected_phases,
+        "repricing_testable": repricing_testable,
+        "repricing_note": repricing_note,
+    }
+
     total_tasks = len(task_records)
     completed_tasks = sum(1 for tr in task_records if tr["completed"])
     total_orders = len(buy_orders) + len(sell_orders)
@@ -630,10 +1021,14 @@ def reconcile_simulation_run(
     canonical_economic = {
         "engine_version": ENGINE_VERSION,
         "synthetic_data": True,
+        "market_mode": blueprint.market_mode,
         "scenario_version": blueprint.scenario_version,
         "preset": blueprint.preset,
         "shock_name": blueprint.shock_name,
         "master_seed": blueprint.master_seed,
+        "start_time_s": int(blueprint.start_time_s),
+        "trade_end_s": int(trade_end_s),
+        "consumption_end_s": int(blueprint.effective_consumption_end_s),
         "input_digest": blueprint.input_digest,
         "strategy_map": dict(sorted(strategy_map.items())),
         "welfare_fen": total_welfare_fen,
@@ -650,6 +1045,9 @@ def reconcile_simulation_run(
         },
         "by_side": side_totals,
         "by_contract": by_contract,
+        "consumption_window_split": consumption_window_split,
+        "delivery_rates_4way": delivery_rates_4way,
+        "retry_lot_outcomes": retry_lot_outcomes,
         "agents": agent_metrics,
         "lots": traceable_lots,
         "trades": traceable_trades,
@@ -668,6 +1066,8 @@ def reconcile_simulation_run(
         "latest_lock_at_s": latest_lock_at_s,
         "latest_lock_offset_s": (latest_lock_at_s - int(blueprint.start_time_s)) if latest_lock_at_s is not None else None,
         "delivery_success_rate": _safe_ratio(settled_count, locked_count, "无锁定成交"),
+        "delivery_rates_4way": delivery_rates_4way,
+        "retry_lot_outcomes": {k: v for k, v in retry_lot_outcomes.items() if k != "details"},
         "failure_reasons": dict(failure_reasons),
         "markdown_triggered_count": len(markdown_events_raw),
         "mean_match_wait_s": round(sum(match_wait_s_list) / len(match_wait_s_list), 2) if match_wait_s_list else None,
@@ -675,6 +1075,10 @@ def reconcile_simulation_run(
         "tasks_completed": completed_tasks,
         "tasks_total": total_tasks,
         "task_completion_rate": _safe_ratio(completed_tasks, total_tasks, "无到期任务"),
+        "in_trading_tasks_completed": int(consumption_window_split["in_trading"]["tasks_completed"]),
+        "post_close_tasks_completed": int(consumption_window_split["post_close"]["tasks_completed"]),
+        "in_trading_task_value_fen": int(consumption_window_split["in_trading"]["task_value_completed_fen"]),
+        "post_close_task_value_fen": int(consumption_window_split["post_close"]["task_value_completed_fen"]),
         "mean_agent_utility_fen": round(total_welfare_fen / max(1, len(blueprint.agents)), 2),
         "market_events_count": len(market_events),
         "ledger_entries_count": len(ledger_entries),
@@ -691,6 +1095,9 @@ def reconcile_simulation_run(
         **canonical_economic,
         "market_metrics": market_metrics,
         "markdown_events": markdown_events_audit,
+        "intraday_15m_bins": intraday_15m_bins,
+        "shock_window_activity": shock_window_activity,
+        "opportunity_records_count": len(opps),
         "result_digest": result_digest,
         "conservation": conservation,
         "timeline": timeline,

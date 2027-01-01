@@ -89,7 +89,7 @@ def create_app(
         return JSONResponse(exc.to_dict(), status_code=exc.status_code, headers={"Cache-Control": "no-store"})
 
     async def health(_request: Request) -> JSONResponse:
-        return _json_response(200, {"ok": True, "service": "tokenx-c2c", "version": "0.3.2"})
+        return _json_response(200, {"ok": True, "service": "tokenx-c2c", "version": "0.4.0"})
 
     async def get_state(request: Request) -> JSONResponse:
         user_id = _resolve_actor(request, required=False) or None

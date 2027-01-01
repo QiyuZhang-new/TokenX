@@ -64,6 +64,7 @@ class PersonalLotView:
     active_order_id: str | None
     active_order_status: str | None
     can_list: bool
+    available_at_s: int = 0
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,22 @@ class Observation:
     public_settled_trades: tuple[PublicSettledTradeView, ...]
     buyer_friction_fen: int
     strategy_params: dict[str, Any] = field(default_factory=dict)
+    trade_end_s: int | None = None
+    consumption_end_s: int | None = None
+    entry_time_s: int | None = None
+    market_mode: str = "LEGACY"
+
+    @property
+    def effective_trade_end_s(self) -> int:
+        return int(self.trade_end_s) if self.trade_end_s is not None else int(self.end_time_s)
+
+    @property
+    def effective_consumption_end_s(self) -> int:
+        return int(self.consumption_end_s) if self.consumption_end_s is not None else int(self.end_time_s)
+
+    @property
+    def effective_entry_time_s(self) -> int:
+        return int(self.entry_time_s) if self.entry_time_s is not None else int(self.start_time_s)
 
 
 @dataclass(frozen=True)
@@ -158,7 +175,14 @@ class ExchangeSimAdapter:
         realized_tasks: list[RealizedTaskView],
         buyer_friction_fen: int,
         strategy_params: dict[str, Any],
+        trade_end_s: int | None = None,
+        consumption_end_s: int | None = None,
+        market_mode: str = "LEGACY",
     ) -> Observation:
+        lot_avail_map = {
+            lot.lot_id: int(lot.available_at_s) if lot.available_at_s is not None else int(start_time_s)
+            for lot in agent.initial_lots
+        }
         with self.service.db.read_tx() as conn:
             plan = conn.execute("SELECT * FROM token_plans WHERE plan_id = ?", (agent.plan_id,)).fetchone()
             rule_version = plan["rule_version"] if plan else "v2026.12"
@@ -209,6 +233,10 @@ class ExchangeSimAdapter:
                         )
                     )
                 elif is_seller:
+                    lot_avail_at = lot_avail_map.get(r["lot_id"], int(start_time_s))
+                    if now_s < lot_avail_at:
+                        # Unentered seller asset MUST NOT enter tradeable view before available_at_s!
+                        continue
                     s_avail = int(r["seller_available_units"])
                     frz = int(r["frozen_units"])
                     can_list = s_avail > 0 and frz == 0 and r["active_order_id"] is None and now_s < q_exp
@@ -230,6 +258,7 @@ class ExchangeSimAdapter:
                             active_order_id=r["active_order_id"],
                             active_order_status=r["active_order_status"],
                             can_list=can_list,
+                            available_at_s=lot_avail_at,
                         )
                     )
 
@@ -418,6 +447,10 @@ class ExchangeSimAdapter:
             public_settled_trades=public_settled_trades,
             buyer_friction_fen=buyer_friction_fen,
             strategy_params=deepcopy(strategy_params),
+            trade_end_s=trade_end_s if trade_end_s is not None else end_time_s,
+            consumption_end_s=consumption_end_s if consumption_end_s is not None else end_time_s,
+            entry_time_s=int(agent.entry_time_s),
+            market_mode=market_mode,
         )
 
     def execute_intent(self, agent_id: str, now_s: int, intent: Intent) -> dict[str, Any]:

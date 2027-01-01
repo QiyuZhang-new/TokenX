@@ -1,0 +1,99 @@
+{
+  "params_version": "strategy-params-v2.0-frozen",
+  "dev_seeds": [7, 11, 23],
+  "eval_seeds_start": 1001,
+  "eval_seeds_count": 30,
+  "validation_seeds_start": 3001,
+  "validation_seeds_count": 120,
+  "buyer_friction_fen": 100,
+  "weekly_grid_seconds": [7200, 14400, 28800],
+  "fixed_grid_seconds": [7200, 14400, 21600],
+  "weekly_short_grid_seconds": [1800, 3600, 7200, 14400, 28800],
+  "fixed_short_grid_seconds": [1800, 3600, 7200, 14400, 21600],
+  "b1_4h_grid_seconds": [7200, 14400],
+  "cooldown_seconds": 900,
+  "min_reprice_delta_fen": 50,
+  "max_order_ttl_seconds": 5400,
+  "max_cancels_per_agent": 3,
+  "buyer_budget_ratio": 0.85,
+  "weekly_prior_valuation": {
+    "tasks_per_hour": 5.0,
+    "value_per_task_fen": 100,
+    "fixed_cost_fen": 100,
+    "scenarios": [
+      {"name": "low", "cost_bp": 50, "prob_bps": 2500},
+      {"name": "normal", "cost_bp": 100, "prob_bps": 5000},
+      {"name": "high", "cost_bp": 200, "prob_bps": 2500}
+    ]
+  },
+  "fixed_prior_valuation": {
+    "value_per_1000_points_fen": 300,
+    "max_points_per_hour": 1000,
+    "fixed_cost_fen": 100
+  },
+  "b3_adaptive": {
+    "ewma_alpha": 0.30,
+    "risk_lambda": 0.50,
+    "ablation_lambda": 0.0,
+    "pseudo_counts": [1.0, 2.0, 1.0],
+    "inventory_cover_hours": 1.5
+  },
+  "b4_dynamic": {
+    "long_prior_weight_hours": 1.5,
+    "short_window_seconds": 1800,
+    "short_prior_weight_hours": 0.75,
+    "near_horizon_seconds": 7200,
+    "short_blend_weight": 0.55,
+    "expected_delivery_wait_s": 120,
+    "risk_lambda": 0.45,
+    "pseudo_counts": [1.0, 2.0, 1.0],
+    "wait_option_step_seconds": 900,
+    "wait_option_base_ratio": 0.14,
+    "wait_option_supply_bonus_ratio": 0.06,
+    "wait_option_max_ratio": 0.25,
+    "static_uniform_prior_rate": {
+      "WEEKLY": 5.0,
+      "FIXED": 2.0
+    },
+    "static_uniform_task_value_fen": {
+      "WEEKLY": 100,
+      "FIXED": 150
+    },
+    "max_cancels": 3
+  },
+  "seller_anchors": {
+    "WEEKLY_3000": 1500,
+    "FIXED_6000": 900
+  },
+  "s2_markdown": {
+    "lead_seconds": 9000,
+    "discount_ratio": 0.70,
+    "ablation_discount_ratio": 0.60
+  },
+  "s3_reserve": {
+    "ewma_alpha": 0.30,
+    "risk_buffer_ratio": 0.15,
+    "min_floor_fen": 400,
+    "comparable_r_tolerance_s": 5400,
+    "base_discount_weight": 0.70,
+    "time_decay_weight": 0.30,
+    "max_cancels": 2
+  },
+  "s4_dynamic": {
+    "ewma_alpha": 0.30,
+    "risk_buffer_ratio": 0.15,
+    "min_floor_fen": 400,
+    "comparable_r_tolerance_s": 5400,
+    "wait_horizon_seconds": 3600,
+    "fill_prob_prior_base": 0.55,
+    "fill_prob_price_elasticity": 2.2,
+    "fill_prob_depth_bonus_per_bid": 0.10,
+    "fill_prob_depth_bonus_cap": 0.25,
+    "fill_prob_time_min_factor": 0.20,
+    "take_margin_fen": 0,
+    "imminent_task_window_seconds": 1800,
+    "markdown_lead_seconds": 9000,
+    "markdown_discount_ratio": 0.70,
+    "max_cancels": 3
+  }
+}

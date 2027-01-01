@@ -283,6 +283,7 @@ export class TokenXApi {
   }
 
   createSimRun({
+    marketMode = "LEGACY",
     preset = "demo",
     shockName = "BASE",
     masterSeed = 7,
@@ -292,6 +293,7 @@ export class TokenXApi {
   }) {
     return this.request("POST", "/api/c2c/sim/runs", {
       body: {
+        market_mode: marketMode,
         preset,
         shock_name: shockName,
         master_seed: Number(masterSeed),
@@ -353,8 +355,9 @@ export class TokenXApi {
     return this.request("GET", "/api/c2c/sim/experiments");
   }
 
-  createSimExperiment({ mode = "quick", preset = "demo", shocks = null, seeds = null } = {}) {
+  createSimExperiment({ mode = "quick", marketMode = null, preset = "demo", shocks = null, seeds = null } = {}) {
     const body = { mode, preset };
+    if (marketMode) body.market_mode = marketMode;
     if (shocks) body.shocks = shocks;
     if (seeds) body.seeds = seeds;
     return this.request("POST", "/api/c2c/sim/experiments", {

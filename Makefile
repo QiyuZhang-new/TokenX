@@ -13,20 +13,22 @@ CORE_TEST_BIN := core/build/tokenx_c2c_core_test
 
 CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Werror -I$(CORE_INC)
 
-.PHONY: help build-c2c-core c2c-demo test-c2c c2c-check clean-c2c sim-demo sim-check backtest-quick backtest backtest-full
+.PHONY: help build-c2c-core c2c-demo test-c2c c2c-check clean-c2c sim-demo sim-check backtest-quick backtest backtest-full backtest-dynamic-quick backtest-v04-suite
 
 help:
-	@echo "TokenX v0.3.2 C2C Quota Market & Multi-Agent Simulation targets:"
-	@echo "  make build-c2c-core  Build C++20 CPython extension"
-	@echo "  make c2c-demo        Build and start local simulated trading terminal ($(HOST):$(PORT))"
-	@echo "  make sim-demo        Start local terminal with preconfigured v0.3.2 simulation & backtest tab"
-	@echo "  make test-c2c        Run C++20 core tests and full v0.1/v0.2/v0.3/v0.3.1/v0.3.2 test suite"
-	@echo "  make c2c-check       Run v0.1+v0.2 end-to-end real-HTTP verification on isolated temp SQLite DB"
-	@echo "  make sim-check       Run v0.3.2 deterministic cases, isolation, replay, and live HTTP sim verification"
-	@echo "  make backtest-quick  Run fast dev-seed (7,11,23) paired backtest across BASE & SELLER_RETURN"
-	@echo "  make backtest        Run prespecified 30-seed (1001..1030) BASE primary test (B2 vs B1)"
-	@echo "  make backtest-full   Run full configurable multi-shock & ablation paired backtest matrix"
-	@echo "  make clean-c2c       Remove compiled artifacts"
+	@echo "TokenX v0.4.0 C2C Quota Market & Multi-Agent Simulation targets:"
+	@echo "  make build-c2c-core       Build C++20 CPython extension"
+	@echo "  make c2c-demo             Build and start local simulated trading terminal ($(HOST):$(PORT))"
+	@echo "  make sim-demo             Start local terminal with preconfigured v0.4.0 simulation & backtest tab"
+	@echo "  make test-c2c             Run C++20 core tests and full v0.1..v0.4.0 test suite"
+	@echo "  make c2c-check            Run v0.1+v0.2 end-to-end real-HTTP verification on isolated temp SQLite DB"
+	@echo "  make sim-check            Run v0.4.0 deterministic cases, isolation, replay, and live HTTP sim verification"
+	@echo "  make backtest-quick       Run LEGACY dev-seed (7,11,23) paired backtest across BASE & SELLER_RETURN"
+	@echo "  make backtest             Run LEGACY 30-seed (1001..1030) BASE primary test (B2 vs B1)"
+	@echo "  make backtest-full        Run LEGACY multi-shock & ablation paired backtest matrix"
+	@echo "  make backtest-dynamic-quick Run DYNAMIC 17-arm dev-seed (7,11,23) quick backtest (102 runs)"
+	@echo "  make backtest-v04-suite   Run full v0.4.0 8-batch (7,464 runs) suite into BT_V04_DIR"
+	@echo "  make clean-c2c            Remove compiled artifacts"
 
 build-c2c-core: $(CORE_EXT)
 
@@ -84,6 +86,17 @@ backtest: build-c2c-core
 backtest-full: build-c2c-core
 	@echo "=== Running TokenX v0.3.2 Full Paired Backtest Matrix ==="
 	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-full --preset $(BT_PRESET) --shocks $(BT_SHOCKS) --seeds $(BT_SEEDS) --workers $(SIM_WORKERS) --out-dir $(BT_FULL_DIR) $(if $(BT_RESUME),--resume,)
+
+BT_V04_DIR ?= data/c2c/backtests/v040_suite
+BT_DYN_QUICK_DIR ?= data/c2c/backtests/v040_dynamic_quick
+
+backtest-dynamic-quick: build-c2c-core
+	@echo "=== Running TokenX v0.4.0 DYNAMIC Quick Backtest (dev seeds 7,11,23, 17 arms = 102 runs) ==="
+	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-stage --stage dynamic_quick --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_DYN_QUICK_DIR) $(if $(BT_RESUME),--resume,)
+
+backtest-v04-suite: build-c2c-core
+	@echo "=== Running TokenX v0.4.0 Full 8-Batch Suite (7,464 runs) ==="
+	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-v04-suite --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_V04_DIR) $(if $(BT_RESUME),--resume,)
 
 clean-c2c:
 	rm -rf core/build src/tokenx/c2c/_tokenx_c2c_core*.so

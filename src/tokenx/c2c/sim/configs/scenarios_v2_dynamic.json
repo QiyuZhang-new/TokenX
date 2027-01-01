@@ -1,0 +1,185 @@
+{
+  "config_version": "sim-scenarios-v2.0-dynamic",
+  "market_mode": "DYNAMIC",
+  "synthetic_disclaimer": "全部为课程合成实验参数，非模型厂商实测数据。",
+  "start_time_iso": "2026-12-31T17:50:00+08:00",
+  "window_hours": 9,
+  "trading_window_hours": 9,
+  "consumption_window_hours": 18,
+  "slot_seconds": 300,
+  "decision_interval_seconds": 900,
+  "buyer_friction_fen": 100,
+  "seller_friction_fen": 0,
+  "entry_waves_seconds": [
+    [0, 1200],
+    [7200, 10800],
+    [16200, 19800],
+    [25200, 28800]
+  ],
+  "plans": {
+    "WEEKLY": {
+      "plan_id": "PLAN-PRO100-WEEKLY",
+      "package_units": 3000,
+      "rule_version": "v2026.12",
+      "task_value_fen": 100,
+      "consumption_outcomes": [
+        {"name": "low", "units": 50, "prob": 0.25},
+        {"name": "normal", "units": 100, "prob": 0.50},
+        {"name": "high", "units": 200, "prob": 0.25}
+      ],
+      "notice_lead_seconds": 600,
+      "notice_probability": 0.55
+    },
+    "FIXED": {
+      "plan_id": "PLAN-API-FIXED-A",
+      "package_units": 6000,
+      "rule_version": "v2026.12",
+      "task_value_fen": 150,
+      "consumption_outcomes": [
+        {"name": "deterministic", "units": 500, "prob": 1.0}
+      ],
+      "notice_lead_seconds": 600,
+      "notice_probability": 0.50
+    }
+  },
+  "presets": {
+    "demo": {
+      "label": "演示场景 (12 人 · DYNAMIC)",
+      "weekly_buyers": 4,
+      "weekly_sellers": 4,
+      "fixed_buyers": 2,
+      "fixed_sellers": 2
+    },
+    "standard": {
+      "label": "标准场景 (24 人 · DYNAMIC)",
+      "weekly_buyers": 8,
+      "weekly_sellers": 8,
+      "fixed_buyers": 4,
+      "fixed_sellers": 4
+    },
+    "stress": {
+      "label": "压力场景 (60 人 · DYNAMIC)",
+      "weekly_buyers": 20,
+      "weekly_sellers": 20,
+      "fixed_buyers": 10,
+      "fixed_sellers": 10
+    }
+  },
+  "roles": {
+    "WEEKLY_REGULAR_BUYER": {
+      "side": "BUYER",
+      "contract_type": "WEEKLY",
+      "cash_range_fen": [4200, 5600],
+      "base_rate_per_hour": 3.5,
+      "prior_rate_per_hour": 4.0,
+      "value_jitter_fen": [-10, 10]
+    },
+    "WEEKLY_RUSH_BUYER": {
+      "side": "BUYER",
+      "contract_type": "WEEKLY",
+      "cash_range_fen": [4600, 6000],
+      "base_rate_per_hour": 6.5,
+      "prior_rate_per_hour": 6.0,
+      "value_jitter_fen": [0, 15]
+    },
+    "WEEKLY_LIGHT_SELLER": {
+      "side": "SELLER",
+      "contract_type": "WEEKLY",
+      "cash_range_fen": [1000, 2000],
+      "base_rate_per_hour": 0.35,
+      "prior_rate_per_hour": 0.40,
+      "expiry_hours_choices": [3, 5, 9],
+      "ask_offset_choices_fen": [-100, 0, 100]
+    },
+    "WEEKLY_RETURNING_SELLER": {
+      "side": "SELLER",
+      "contract_type": "WEEKLY",
+      "cash_range_fen": [1200, 2000],
+      "base_rate_per_hour": 0.75,
+      "prior_rate_per_hour": 0.75,
+      "expiry_hours_choices": [3, 5, 9],
+      "ask_offset_choices_fen": [-50, 50, 150]
+    },
+    "FIXED_REGULAR_BUYER": {
+      "side": "BUYER",
+      "contract_type": "FIXED",
+      "cash_range_fen": [4000, 5200],
+      "base_rate_per_hour": 1.6,
+      "prior_rate_per_hour": 1.8,
+      "value_jitter_fen": [-10, 10]
+    },
+    "FIXED_RUSH_BUYER": {
+      "side": "BUYER",
+      "contract_type": "FIXED",
+      "cash_range_fen": [4500, 6000],
+      "base_rate_per_hour": 2.8,
+      "prior_rate_per_hour": 2.5,
+      "value_jitter_fen": [0, 15]
+    },
+    "FIXED_LIGHT_SELLER": {
+      "side": "SELLER",
+      "contract_type": "FIXED",
+      "cash_range_fen": [1000, 1800],
+      "base_rate_per_hour": 0.25,
+      "prior_rate_per_hour": 0.30,
+      "expiry_hours_choices": [3, 5, 9],
+      "ask_offset_choices_fen": [-100, 0, 100]
+    },
+    "FIXED_RETURNING_SELLER": {
+      "side": "SELLER",
+      "contract_type": "FIXED",
+      "cash_range_fen": [1200, 2000],
+      "base_rate_per_hour": 0.55,
+      "prior_rate_per_hour": 0.55,
+      "expiry_hours_choices": [3, 5, 9],
+      "ask_offset_choices_fen": [-50, 50, 100]
+    }
+  },
+  "delivery_base": {
+    "delay_choices_s": [30, 120, 300],
+    "delay_probs": [0.45, 0.35, 0.20],
+    "shortage_prob": 0.03,
+    "wrong_cycle_prob": 0.01
+  },
+  "shocks": {
+    "BASE": {
+      "label": "BASE 正常供需",
+      "description": "持续四波入场、正常任务到达、默认消耗分布与正常交割质量（基线对照组）"
+    },
+    "DEADLINE_RUSH": {
+      "label": "DEADLINE_RUSH 尾盘赶工冲击",
+      "description": "50% 买家在交易窗口最后 2 小时（+7h..+9h）任务到达率骤升至 9.5 组/小时（FIXED 4.5 组/小时）",
+      "window_last_seconds": 7200,
+      "affected_buyer_fraction": 0.5,
+      "weekly_rush_rate": 9.5,
+      "fixed_rush_rate": 4.5
+    },
+    "SELLER_RETURN": {
+      "label": "SELLER_RETURN 卖家返工冲击",
+      "description": "50% 卖家在各自入场后 0.5h–2.5h 突发 2 小时高强度自用（5.5 组/小时，FIXED 2.5 组/小时）",
+      "affected_seller_fraction": 0.5,
+      "post_entry_min_delay_seconds": 1800,
+      "post_entry_max_delay_seconds": 9000,
+      "duration_seconds": 7200,
+      "weekly_return_rate": 5.5,
+      "fixed_return_rate": 2.5
+    },
+    "HEAVY_USE": {
+      "label": "HEAVY_USE 高耗量冲击",
+      "description": "WEEKLY 实际高消耗情景（200 bp/组）概率由 25% 升至 50%（低/常/高 = 15%/35%/50%），策略先验不变",
+      "weekly_consumption_outcomes": [
+        {"name": "low", "units": 50, "prob": 0.15},
+        {"name": "normal", "units": 100, "prob": 0.35},
+        {"name": "high", "units": 200, "prob": 0.50}
+      ]
+    },
+    "SLOW_DELIVERY": {
+      "label": "SLOW_DELIVERY 交割延迟与故障冲击",
+      "description": "交割延迟显著上升（含 720 秒超时延迟）且短缺/错期概率升高",
+      "delay_choices_s": [120, 300, 720],
+      "delay_probs": [0.35, 0.35, 0.30],
+      "shortage_prob": 0.12,
+      "wrong_cycle_prob": 0.05
+    }
+  }
+}

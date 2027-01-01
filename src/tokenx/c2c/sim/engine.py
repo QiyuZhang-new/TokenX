@@ -77,10 +77,29 @@ class SimulationEngine:
         self._seq = 0
         self._current_s = blueprint.start_time_s
         self._exchange_s = blueprint.start_time_s
+        self._trade_end_s = blueprint.effective_trade_end_s
+        self._trading_closed = False
         self._finished = False
         self._draining = False
         self._paused = False
         self._events_processed = 0
+
+        # Map lot_id -> available_at_s for DYNAMIC entry gating (LEGACY defaults to start_time_s)
+        self._lot_available_at_s: dict[str, int] = {
+            lot.lot_id: (int(lot.available_at_s) if lot.available_at_s is not None else int(blueprint.start_time_s))
+            for a in blueprint.agents
+            for lot in a.initial_lots
+        }
+        # Precompute exogenous shock windows for read-only intraday / shock-phase telemetry (NEVER exposed to strategies!)
+        self._market_shock_window: tuple[int, int] | None = (
+            (min(s.trigger_at_s for s in blueprint.shocks), max(s.end_at_s for s in blueprint.shocks))
+            if blueprint.shocks
+            else None
+        )
+        self._agent_shock_windows: dict[str, tuple[int, int]] = {}
+        for sh in blueprint.shocks:
+            for aid in sh.affected_agents:
+                self._agent_shock_windows[aid] = (int(sh.trigger_at_s), int(sh.end_at_s))
 
         # Per-agent private task visibility & realized history
         self._notified_tasks: dict[str, dict[str, NotifiedTaskView]] = {a.agent_id: {} for a in blueprint.agents}
@@ -93,6 +112,7 @@ class SimulationEngine:
         self.task_records: list[dict[str, Any]] = []
         self.decision_records: list[dict[str, Any]] = []
         self.receipt_records: list[dict[str, Any]] = []
+        self.opportunity_records: list[dict[str, Any]] = []
         self.sim_events: list[dict[str, Any]] = []
         self.timeline: list[dict[str, Any]] = []
         self._frozen_area_fen_s: dict[str, int] = {a.agent_id: 0 for a in blueprint.agents}
@@ -120,8 +140,8 @@ class SimulationEngine:
 
     def _schedule_agent_decision(self, ts: int, agent_id: str, trigger: str) -> None:
         agent = self.agents_by_id[agent_id]
-        # Unified entry-time gate: NO decision before agent.entry_time_s (nor at/after end_time_s)
-        if ts < agent.entry_time_s or ts >= self.blueprint.end_time_s:
+        # Unified entry-time & trading-close gate: NO decision before entry_time_s or at/after trade_end_s!
+        if ts < agent.entry_time_s or ts >= self._trade_end_s:
             return
         key = (int(ts), agent_id)
         if key in self._decision_scheduled_at:
@@ -147,7 +167,7 @@ class SimulationEngine:
                 self._push(task.notice_at, PRIO_TASK_NOTICE, "TASK_NOTICE", {"task": task})
             self._push(task.use_at, PRIO_TASK_USE, "TASK_USE", {"task": task})
 
-        # 3. Staggered entry & periodic 15-min decision opportunities for each agent
+        # 3. Staggered entry & periodic 15-min decision opportunities for each agent (strictly within [entry, trade_end_s))
         interval = max(60, int(bp.decision_interval_s))
         for agent in bp.agents:
             t = max(bp.start_time_s, agent.entry_time_s)
@@ -156,7 +176,7 @@ class SimulationEngine:
             while first_tick <= t:
                 first_tick += interval
             cur = first_tick
-            while cur < bp.end_time_s:
+            while cur < self._trade_end_s:
                 self._schedule_agent_decision(cur, agent.agent_id, "periodic")
                 cur += interval
 
@@ -167,7 +187,11 @@ class SimulationEngine:
                 self._push(t_snap, PRIO_SNAPSHOT, "SNAPSHOT", {})
                 t_snap += self._snapshot_interval_s
 
-        # 5. Terminal drain marker at end_time_s
+        # 5. Explicit trading close marker for DYNAMIC (cancels/unfreezes open orders while consumption tail continues!)
+        if self._trade_end_s < bp.end_time_s:
+            self._push(self._trade_end_s, PRIO_SNAPSHOT + 1, "TRADING_CLOSE", {})
+
+        # 6. Terminal drain marker at end_time_s (consumption_end_s)
         self._push(bp.end_time_s, PRIO_SNAPSHOT + 1, "MARKET_END", {})
 
     def _accumulate_frozen_area(self, new_s: int) -> None:
@@ -265,8 +289,54 @@ class SimulationEngine:
         self._exchange_s = ts
         tr = clk.get("triggered", {})
         # Immediately schedule delivery receipts for any markdown-triggered matches!
+        matched_ord_ids: dict[str, dict[str, Any]] = {}
         for m in tr.get("auto_matched_trades", []):
             self._schedule_receipt_for_settlement(m["settlement_id"], int(m.get("at_s", ts)))
+            if m.get("order_id"):
+                matched_ord_ids[str(m["order_id"])] = m
+        for md in tr.get("triggered_markdowns", []):
+            md_ts = int(md.get("at_s", ts))
+            md_ord_id = str(md.get("order_id", ""))
+            md_seller = str(md.get("seller_user_id", ""))
+            md_ctype = str(md.get("contract_type", ""))
+            m_info = matched_ord_ids.get(md_ord_id)
+            m_phase, a_phase = self._classify_shock_phase(md_ts, md_seller or None)
+            bin_idx = max(0, int((md_ts - self.blueprint.start_time_s) // 900))
+            if m_info is not None:
+                cat = "CROSSED_LOCKED"
+                spread = 0
+                st_id = m_info.get("settlement_id")
+            else:
+                best_b = md.get("best_bid_at_trigger_fen")
+                new_p = md.get("new_price_fen")
+                if best_b is not None and new_p is not None and int(best_b) > 0:
+                    cat = "PRICE_NOT_CROSSING"
+                    spread = int(new_p) - int(best_b)
+                else:
+                    unm = str(md.get("unmatched_reason", "")).upper()
+                    if "TERM" in unm or "REMAIN" in unm:
+                        cat = "TERM_INCOMPATIBLE"
+                    else:
+                        cat = "ONE_SIDED_ONLY"
+                    spread = None
+                st_id = None
+            self.opportunity_records.append(
+                {
+                    "sim_time_s": md_ts,
+                    "bin_index": bin_idx,
+                    "agent_id": md_seller,
+                    "side": "SELLER",
+                    "contract_type": md_ctype,
+                    "action": "AUTO_MARKDOWN",
+                    "ok": True,
+                    "category": cat,
+                    "best_spread_fen": spread,
+                    "matched": m_info is not None,
+                    "settlement_id": st_id,
+                    "market_shock_phase": m_phase,
+                    "agent_shock_phase": a_phase,
+                }
+            )
         self._sync_unscheduled_pending_settlements(ts)
         if any(tr.get(k) for k in ("triggered_markdowns", "auto_matched_trades", "timed_out_settlements", "expired_buy_orders", "expired_orders", "expired_lots")):
             self.sim_events.append(
@@ -357,8 +427,155 @@ class SimulationEngine:
         # Private notice triggers an extra decision opportunity ONLY if ts >= agent.entry_time_s
         self._schedule_agent_decision(ts, task.agent_id, f"notice:{task.task_id}")
 
+    def _classify_shock_phase(self, ts: int, agent_id: str | None = None) -> tuple[str, str]:
+        """Return (market_shock_phase, agent_shock_phase) strictly for read-only audit telemetry."""
+        if self._market_shock_window is None:
+            m_phase = "NO_SHOCK"
+        else:
+            ms, me = self._market_shock_window
+            m_phase = "PRE_SHOCK" if ts < ms else ("IN_SHOCK" if ts < me else "POST_SHOCK")
+        if agent_id is None or agent_id not in self._agent_shock_windows:
+            a_phase = "UNAFFECTED"
+        else:
+            as_, ae = self._agent_shock_windows[agent_id]
+            a_phase = "PRE_SHOCK" if ts < as_ else ("IN_SHOCK" if ts < ae else "POST_SHOCK")
+        return m_phase, a_phase
+
+    def _record_event_opportunity(
+        self,
+        *,
+        ts: int,
+        agent_id: str,
+        side: str,
+        contract_type: str,
+        action: str,
+        obs: Any,
+        intent: Intent,
+        exec_res: dict[str, Any],
+    ) -> None:
+        """Record real pre-/post-action orderbook trading opportunity using exact C++20 matching rules."""
+        if action == "NOOP":
+            return
+        m_phase, a_phase = self._classify_shock_phase(ts, agent_id)
+        bin_idx = max(0, int((ts - self.blueprint.start_time_s) // 900))
+        matched = bool(exec_res.get("new_settlement"))
+        best_spread: int | None = None
+
+        if action in ("CANCEL_BUY", "CANCEL_SELL"):
+            cat = "CANCEL_OR_REPRICE"
+        elif matched:
+            cat = "CROSSED_LOCKED"
+            best_spread = 0
+        elif action == "PLACE_BUY":
+            asks = [a for a in obs.public_asks if not a.is_own]
+            if not asks:
+                # Check if opposite side exists on the other contract
+                with self.service.db.read_tx() as conn:
+                    other_open = int(conn.execute("SELECT COUNT(*) FROM sell_orders WHERE status = 'OPEN' AND contract_type != ?", (contract_type,)).fetchone()[0])
+                cat = "CONTRACT_MISMATCH" if other_open > 0 else "ONE_SIDED_ONLY"
+            else:
+                tiers = intent.payload.get("tiers") or []
+                h_min = min(int(t["min_remaining_s"]) for t in tiers) if tiers else 0
+                spreads: list[int] = []
+                for a in asks:
+                    dl = min(ts + 600, int(a.quota_expires_at_s) - h_min)
+                    if dl < ts:
+                        continue
+                    eff_r = int(a.quota_expires_at_s) - dl
+                    b_eff = 0
+                    for t in tiers:
+                        if int(t["min_remaining_s"]) <= eff_r:
+                            b_eff = max(b_eff, int(t["limit_fen"]))
+                    if b_eff > 0:
+                        spreads.append(int(a.ask_price_fen) - b_eff)
+                if spreads:
+                    best_spread = min(spreads)
+                    cat = "PRICE_NOT_CROSSING"
+                else:
+                    cat = "TERM_INCOMPATIBLE"
+        elif action == "PLACE_SELL":
+            # Look up resting bids projected for this lot's exact E
+            ask_p = int(intent.payload.get("ask_price_fen", 0))
+            lot_alias = str(intent.payload.get("lot_id", ""))
+            lot_e = next((l.quota_expires_at_s for l in obs.lots if l.lot_id == lot_alias), None)
+            bids_e = [b for b in obs.public_bids_by_expiry.get(lot_e, ()) if not b.is_own] if lot_e is not None else []
+            if bids_e:
+                best_bid = max(int(b.effective_bid_fen) for b in bids_e)
+                best_spread = ask_p - best_bid
+                cat = "PRICE_NOT_CROSSING"
+            else:
+                with self.service.db.read_tx() as conn:
+                    same_c_bids = int(conn.execute("SELECT COUNT(*) FROM buy_orders WHERE status = 'OPEN' AND contract_type = ? AND buyer_user_id != ?", (contract_type, agent_id)).fetchone()[0])
+                    other_c_bids = int(conn.execute("SELECT COUNT(*) FROM buy_orders WHERE status = 'OPEN' AND contract_type != ?", (contract_type,)).fetchone()[0])
+                if same_c_bids > 0:
+                    cat = "TERM_INCOMPATIBLE"
+                elif other_c_bids > 0:
+                    cat = "CONTRACT_MISMATCH"
+                else:
+                    cat = "ONE_SIDED_ONLY"
+        else:
+            cat = "OTHER"
+
+        self.opportunity_records.append(
+            {
+                "sim_time_s": int(ts),
+                "bin_index": bin_idx,
+                "agent_id": agent_id,
+                "side": side,
+                "contract_type": contract_type,
+                "action": action,
+                "ok": bool(exec_res.get("ok")),
+                "category": cat,
+                "best_spread_fen": best_spread,
+                "matched": matched,
+                "settlement_id": exec_res["new_settlement"]["settlement_id"] if matched else None,
+                "market_shock_phase": m_phase,
+                "agent_shock_phase": a_phase,
+            }
+        )
+
+    def _handle_trading_close(self, ts: int) -> None:
+        """Close new trading at trade_end_s in DYNAMIC mode: cancel/unfreeze all OPEN orders, keep locked deliveries & consumption."""
+        self._ensure_exchange_clock(ts)
+        self._trading_closed = True
+        cancelled_buys = 0
+        cancelled_sells = 0
+        with self.service.db.read_tx() as conn:
+            open_buys = [
+                (r["buy_order_id"], r["buyer_user_id"])
+                for r in conn.execute("SELECT buy_order_id, buyer_user_id FROM buy_orders WHERE status = 'OPEN' ORDER BY buy_order_id ASC").fetchall()
+            ]
+            open_sells = [
+                (r["order_id"], r["seller_user_id"])
+                for r in conn.execute("SELECT order_id, seller_user_id FROM sell_orders WHERE status = 'OPEN' ORDER BY order_id ASC").fetchall()
+            ]
+        for bid_id, buyer_id in open_buys:
+            self.service.cancel_buy_order(
+                actor_user_id=buyer_id,
+                buy_order_id=bid_id,
+                idempotency_key=f"sim-close-cb-{bid_id}-{ts}",
+            )
+            cancelled_buys += 1
+        for ord_id, seller_id in open_sells:
+            self.service.cancel_sell_order(
+                actor_user_id=seller_id,
+                order_id=ord_id,
+                idempotency_key=f"sim-close-cs-{ord_id}-{ts}",
+            )
+            cancelled_sells += 1
+
+        self.sim_events.append(
+            {
+                "sim_time_s": ts,
+                "sim_time_display": format_beijing_display(ts),
+                "kind": "TRADING_CLOSE",
+                "summary": f"交易窗口收盘：撤销并解冻未锁买单 {cancelled_buys} 笔、卖单 {cancelled_sells} 笔；在途交割与已持有额度消费继续至到期",
+                "details": {"cancelled_buys": cancelled_buys, "cancelled_sells": cancelled_sells},
+            }
+        )
+
     def _handle_agent_decision(self, ts: int, agent_id: str, trigger: str) -> None:
-        if self._draining or ts >= self.blueprint.end_time_s:
+        if self._draining or self._trading_closed or ts >= self._trade_end_s:
             return
         agent = self.agents_by_id[agent_id]
         if ts < agent.entry_time_s:
@@ -382,6 +599,9 @@ class SimulationEngine:
             realized_tasks=list(self._realized_tasks[agent_id]),
             buyer_friction_fen=self.blueprint.buyer_friction_fen,
             strategy_params=self.strategy_params,
+            trade_end_s=self._trade_end_s,
+            consumption_end_s=self.blueprint.effective_consumption_end_s,
+            market_mode=self.blueprint.market_mode,
         )
 
         # Strategy returns intents + optional diagnostic trace
@@ -400,11 +620,26 @@ class SimulationEngine:
                     raise AssertionError(
                         f"Early trade intent violation: agent={agent_id} action={intent.action} at {ts} < {agent.entry_time_s}"
                     )
+                if ts >= self._trade_end_s:
+                    raise AssertionError(
+                        f"Post-close trade intent violation: agent={agent_id} action={intent.action} at {ts} >= {self._trade_end_s}"
+                    )
                 self._ensure_exchange_clock(ts)
             exec_res = self.adapter.execute_intent(agent_id, ts, intent)
             if exec_res.get("new_settlement"):
                 ns = exec_res["new_settlement"]
                 self._schedule_receipt_for_settlement(ns["settlement_id"], ts)
+            if intent.action != "NOOP":
+                self._record_event_opportunity(
+                    ts=ts,
+                    agent_id=agent_id,
+                    side=agent.side,
+                    contract_type=agent.contract_type,
+                    action=intent.action,
+                    obs=obs,
+                    intent=intent,
+                    exec_res=exec_res,
+                )
 
             dec_rec = {
                 "sim_time_s": ts,
@@ -479,6 +714,8 @@ class SimulationEngine:
             is_buyer = r["buyer_user_id"] == aid
             is_seller = r["seller_user_id"] == aid and r["buyer_user_id"] is None
             if not is_buyer and not is_seller:
+                continue
+            if is_seller and ts < self._lot_available_at_s.get(r["lot_id"], self.blueprint.start_time_s):
                 continue
             q_exp = int(r["quota_expires_at_s"])
             if ts >= q_exp:
@@ -739,6 +976,7 @@ class SimulationEngine:
         return canonical_sha256(
             {
                 "engine_version": ENGINE_VERSION,
+                "market_mode": self.blueprint.market_mode,
                 "scenario_version": self.blueprint.scenario_version,
                 "preset": self.blueprint.preset,
                 "shock_name": self.blueprint.shock_name,
@@ -751,6 +989,7 @@ class SimulationEngine:
                 "exchange_s": int(self._exchange_s),
                 "events_processed": int(self._events_processed),
                 "next_heap_cursor": next_heap_cursor,
+                "trading_closed": bool(self._trading_closed),
                 "finished": bool(self._finished),
                 "draining": bool(self._draining),
                 "seq_counter": seq_counter,
@@ -788,6 +1027,8 @@ class SimulationEngine:
             self._handle_task_use(ts, ev.payload["task"])
         elif ev.kind == "SNAPSHOT":
             self._record_snapshot(ts)
+        elif ev.kind == "TRADING_CLOSE":
+            self._handle_trading_close(ts)
         elif ev.kind == "MARKET_END":
             self._ensure_exchange_clock(ts)
             self._draining = True
@@ -858,6 +1099,7 @@ class SimulationEngine:
             timeline=self.timeline,
             duration_s=duration_s,
             expect_drained=drained,
+            opportunity_records=self.opportunity_records,
         )
 
     def export_jsonl_logs(self, out_dir: Path) -> dict[str, str]:

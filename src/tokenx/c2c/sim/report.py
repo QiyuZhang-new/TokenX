@@ -28,11 +28,17 @@ def _fmt_ratio(obj: dict[str, Any] | None) -> str:
 def render_backtest_markdown(summary: dict[str, Any]) -> str:
     """Render a reproducible Chinese backtest report strictly from real summary.json data."""
     lines: list[str] = []
-    ver = summary.get("engine_version", "0.3.2")
+    ver = summary.get("engine_version", "0.4.0")
+    mmode = summary.get("market_mode", "LEGACY")
+    mode = summary.get("mode", "")
     mode_tag = (
-        "快速验收模式（开发种子，不做显著性推断）"
+        f"快速验收模式（{mmode} 开发种子，不做显著性推断）"
         if summary.get("is_quick_mode")
-        else ("正式主检验模式（冻结评估种子）" if summary.get("mode") == "primary" else "完整回测矩阵模式（冻结评估种子）")
+        else (
+            f"正式主检验模式（{mmode} 冻结新验证集）"
+            if mode == "dynamic_val"
+            else (f"正式主检验模式（{mmode} 冻结评估种子）" if mode == "primary" else f"完整回测矩阵模式（{mmode}）")
+        )
     )
     lines.append(f"# TokenX v{ver} 配对回测报告（模拟数据） — `{summary['batch_id']}`")
     lines.append("")
@@ -40,9 +46,9 @@ def render_backtest_markdown(summary: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## 1. 实验规模与元数据")
     lines.append("")
-    lines.append(f"- 引擎版本：`v{ver}`；代码提交：`{summary.get('code_version', 'unknown')}`（dirty=`{summary.get('git_dirty')}`）；代码内容指纹 (`code_fingerprint`)：`{summary.get('code_fingerprint', '')}`")
+    lines.append(f"- 引擎版本：`v{ver}`；市场模式：`{mmode}`；代码提交：`{summary.get('code_version', 'unknown')}`（dirty=`{summary.get('git_dirty')}`）；代码内容指纹 (`code_fingerprint`)：`{summary.get('code_fingerprint', '')}`")
     lines.append(f"- 运行模式：{mode_tag}")
-    lines.append(f"- 市场配置：`preset={summary['preset']}`，场景版本 `{summary['scenario_version']}`，策略参数版本 `{summary['strategy_params_version']}`")
+    lines.append(f"- 市场配置：`preset={summary['preset']}`，场景版本 `{summary['scenario_version']}`，策略参数版本 `{summary['strategy_params_version']}`，Bootstrap 规则 `{summary.get('bootstrap_rule', 'legacy_v032_rule')}` (`B={summary.get('bootstrap_resamples', 2000)}`)")
     lines.append(f"- 冲击情景：`{', '.join(summary['shocks'])}`")
     lines.append(f"- 种子数量：`n = {summary['n_seeds']}`（`{summary['seeds'][0]} .. {summary['seeds'][-1]}`）")
     lines.append(
@@ -62,26 +68,29 @@ def render_backtest_markdown(summary: dict[str, Any]) -> str:
     lines.append("")
 
     # Section 3: Primary prespecified test + decomposition + regular/rush subgroups
-    pt = summary.get("primary_test_b2_vs_b1_base")
+    pt = summary.get("primary_test_b4_vs_b2_base") if mmode == "DYNAMIC" else summary.get("primary_test_b2_vs_b1_base")
+    pt_title = "BASE 单买方替换 `B4 (DYNAMIC) − B2 (TERM)`" if mmode == "DYNAMIC" else "BASE 单买方替换 `B2 (TERM) − B1 (FLAT)`"
     if pt:
-        lines.append("## 3. 预先指定的主检验：BASE 单买方替换 `B2 (TERM) − B1 (FLAT)`")
+        lines.append(f"## 3. 预先指定的主检验：{pt_title}")
         lines.append("")
         lines.append(f"- 独立配对样本数：`n = {pt['n_seeds']}` 个种子（每种子按 `select_target_agents` 轮换 1 名 WEEKLY 目标买方，背景固定 `B2/S2`）")
         lines.append(f"- 均值差：`{_fmt_fen(pt['mean'])}`；中位数差：`{_fmt_fen(pt['median'])}`；P10：`{_fmt_fen(pt['p10'])}`")
         lines.append(f"- 胜 / 平 / 负：`{pt['win_count']} / {pt['tie_count']} / {pt['loss_count']}`（胜率 `{_fmt_pct(pt['win_rate'])}`，相对跑输率 `{_fmt_pct(pt.get('underperform_rate', pt.get('loss_prob')))}`）")
-        lines.append(f"- 2,000 次固定种子配对 Bootstrap 95% 百分位区间：`[{pt['ci95_low']}, {pt['ci95_high']}] 分`（跨零：`{'是' if pt['ci_crosses_zero'] else '否'}`）")
+        lines.append(f"- {pt.get('n_resamples', 2000):,} 次固定种子配对 Bootstrap 95% 百分位区间：`[{pt['ci95_low']}, {pt['ci95_high']}] 分`（跨零：`{'是' if pt['ci_crosses_zero'] else '否'}`）")
         lines.append(f"- 统计解读：{pt['evidence_note']}")
         if pt.get("worst_sample"):
             ws = pt["worst_sample"]
+            a_lbl, b_lbl = ("B4", "B2") if mmode == "DYNAMIC" else ("B2", "B1")
             lines.append(
                 f"- 最差样本：`seed={ws['master_seed']}`，目标主体 `{ws['agent_id']}`，"
-                f"`B2={ws['a_utility_fen']} 分`，`B1={ws['b_utility_fen']} 分`，差值 `{ws['diff_fen']:+d} 分`。"
+                f"`{a_lbl}={ws['a_utility_fen']} 分`，`{b_lbl}={ws['b_utility_fen']} 分`，差值 `{ws['diff_fen']:+d} 分`。"
             )
 
         dec = summary.get("primary_decomposition") or {}
         if dec.get("available"):
             lines.append("")
-            lines.append("### 3.1 主检验均值差精确分解（`B2 − B1 = 货款节省 + 摩擦节省 + 任务价值变化`）")
+            a_lbl, b_lbl = ("B4", "B2") if mmode == "DYNAMIC" else ("B2", "B1")
+            lines.append(f"### 3.1 主检验均值差精确分解（`{a_lbl} − {b_lbl} = 货款节省 + 摩擦节省 + 任务价值变化`）")
             lines.append("")
             lines.append(
                 f"- 总均值差 `{dec['mean_diff_fen']:+.2f} 分` = 货款节省 `{dec['mean_cash_payment_saving_fen']:+.2f} 分` + "
@@ -90,7 +99,7 @@ def render_backtest_markdown(summary: dict[str, Any]) -> str:
             subs = dec.get("subgroups_exploratory") or {}
             if subs:
                 lines.append("")
-                lines.append("| 探索性角色分组 | 样本数 | `B2−B1` 均值差 (分) | 95% CI (分) | 胜/平/负 | 货款节省 (分) | 摩擦节省 (分) | 任务价值变化 (分) | 平均多完成任务 |")
+                lines.append(f"| 探索性角色分组 | 样本数 | `{a_lbl}−{b_lbl}` 均值差 (分) | 95% CI (分) | 胜/平/负 | 货款节省 (分) | 摩擦节省 (分) | 任务价值变化 (分) | 平均多完成任务 |")
                 lines.append("|---|---:|---:|---|---:|---:|---:|---:|---:|")
                 for role, sg in subs.items():
                     wtl = sg["win_tie_loss"]
@@ -99,6 +108,13 @@ def render_backtest_markdown(summary: dict[str, Any]) -> str:
                         f"{wtl[0]}/{wtl[1]}/{wtl[2]} | {sg['mean_cash_payment_saving_fen']:+.2f} | "
                         f"{sg['mean_friction_saving_fen']:+.2f} | {sg['mean_task_value_delta_fen']:+.2f} | {sg['mean_extra_tasks']:+.2f} |"
                     )
+            gdiff = dec.get("rush_minus_regular_direct_test") or {}
+            if gdiff.get("available"):
+                lines.append("")
+                lines.append(
+                    f"- **组间直接差异检验（赶工组 − 常规组）**：均值差 `{gdiff['group_diff_fen']:+.2f} 分`，"
+                    f"{gdiff['n_resamples']:,} 次组内独立重抽 95% CI `[{gdiff['ci95_low']}, {gdiff['ci95_high']}] 分`（跨零：`{'是' if gdiff['ci_crosses_zero'] else '否'}`）。"
+                )
         lines.append("")
 
     # Section 4: Single-buyer replacement

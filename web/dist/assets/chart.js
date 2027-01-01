@@ -100,7 +100,12 @@ export function renderValuationCurveSvg({
 /**
  * Offline SVG chart: Cumulative realized net utility (welfare) over simulation time vs optional no-trade baseline.
  */
-export function renderUtilityTimelineSvg({ timeline = [], baselineTimeline = [], label = "当前策略总福利 W (分)" }) {
+export function renderUtilityTimelineSvg({
+  timeline = [],
+  baselineTimeline = [],
+  markers = [],
+  label = "当前策略总福利 W (分)",
+}) {
   if (!timeline.length) {
     return `<div class="empty-state">暂无时间序列快照（请先单步、快进或运行完整仿真）</div>`;
   }
@@ -140,17 +145,32 @@ export function renderUtilityTimelineSvg({ timeline = [], baselineTimeline = [],
     .map((p) => `${xOf(p.sim_time_s).toFixed(1)},${yOf(p.welfare_fen).toFixed(1)}`)
     .join(" ");
 
+  let markerSvg = "";
+  (markers || []).forEach((m, idx) => {
+    const mt = Number(m.time_s);
+    if (!Number.isFinite(mt) || mt < minT || mt > maxT) return;
+    const mx = xOf(mt);
+    const color = m.color || "#f59e0b";
+    const ly = padT + 10 + (idx % 3) * 11;
+    markerSvg += `
+      <line x1="${mx.toFixed(1)}" y1="${padT}" x2="${mx.toFixed(1)}" y2="${height - padB}" stroke="${color}" stroke-width="1.1" stroke-dasharray="3 2" opacity="0.8" />
+      <text x="${(mx + 3).toFixed(1)}" y="${ly}" fill="${color}" font-size="9" font-family="ui-monospace, monospace">${m.label || ""}</text>
+    `;
+  });
+
   const firstLbl = (timeline[0].sim_time_display || "").slice(11, 16);
   const lastLbl = (timeline[timeline.length - 1].sim_time_display || "").slice(11, 16);
   return `
     <div class="chart-legend">
       <span class="legend-item"><span class="legend-line" style="background:#38bdf8"></span>${label}</span>
       ${baseLine ? `<span class="legend-item"><span class="legend-line" style="background:#94a3b8;border-top:1px dashed #94a3b8"></span>无交易基线 B0+S0 (分)</span>` : ""}
+      ${markers && markers.length ? `<span class="legend-item text-muted">虚线：入场波次 / 冲击触发 / 交易收盘</span>` : ""}
       <span class="legend-item text-muted">单位：整数分（模拟数据）</span>
     </div>
     <svg viewBox="0 0 ${width} ${height}" width="100%" height="200" role="img" aria-label="累计已实现净效用曲线">
       ${grid}
       <line x1="${padL}" y1="${zeroY.toFixed(1)}" x2="${width - padR}" y2="${zeroY.toFixed(1)}" stroke="#475569" stroke-width="1.1" stroke-dasharray="3 3" />
+      ${markerSvg}
       ${baseLine ? `<polyline fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5 3" points="${baseLine}" />` : ""}
       <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" points="${mainLine}" />
       <text x="${padL}" y="${height - 10}" text-anchor="start" fill="#647794" font-size="10" font-family="ui-monospace, monospace">${firstLbl}</text>

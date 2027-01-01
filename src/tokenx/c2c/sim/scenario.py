@@ -1,4 +1,4 @@
-"""Scenario and strategy configuration loaders + immutable data definitions."""
+"""Scenario and strategy configuration loaders + immutable data definitions (LEGACY v1.0 & DYNAMIC v2.0)."""
 
 from __future__ import annotations
 
@@ -65,12 +65,26 @@ DEFAULT_PLANS_META: list[dict[str, Any]] = [
 ]
 
 
-def load_scenarios_config() -> dict[str, Any]:
-    return json.loads((CONFIG_DIR / "scenarios_v1.json").read_text(encoding="utf-8"))
+def load_scenarios_config(market_mode: str = "LEGACY") -> dict[str, Any]:
+    mm = str(market_mode or "LEGACY").strip().upper()
+    if mm == "DYNAMIC":
+        return json.loads((CONFIG_DIR / "scenarios_v2_dynamic.json").read_text(encoding="utf-8"))
+    if mm == "LEGACY":
+        return json.loads((CONFIG_DIR / "scenarios_v1.json").read_text(encoding="utf-8"))
+    raise ValueError(f"Unknown market_mode: {market_mode}")
 
 
-def load_strategy_params() -> dict[str, Any]:
-    return json.loads((CONFIG_DIR / "strategy_params_v1.json").read_text(encoding="utf-8"))
+def load_strategy_params(market_mode: str = "LEGACY") -> dict[str, Any]:
+    mm = str(market_mode or "LEGACY").strip().upper()
+    if mm in ("DYNAMIC", "V2"):
+        return json.loads((CONFIG_DIR / "strategy_params_v2.json").read_text(encoding="utf-8"))
+    if mm in ("LEGACY", "V1"):
+        return json.loads((CONFIG_DIR / "strategy_params_v1.json").read_text(encoding="utf-8"))
+    raise ValueError(f"Unknown strategy_params mode: {market_mode}")
+
+
+def load_experiment_protocol() -> dict[str, Any]:
+    return json.loads((CONFIG_DIR / "experiment_protocol_v04.json").read_text(encoding="utf-8"))
 
 
 @dataclass(frozen=True)
@@ -83,6 +97,7 @@ class InitialLotSpec:
     quota_expires_at_s: int
     initial_units: int
     rule_version: str = "v2026.12"
+    available_at_s: int | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +115,7 @@ class AgentProfile:
     prior_rate_per_hour: float
     ask_offset_fen: int = 0
     initial_lots: tuple[InitialLotSpec, ...] = ()
+    entry_wave: int | None = None
 
 
 @dataclass(frozen=True)
@@ -151,14 +167,26 @@ class WorldBlueprint:
     delivery_config: dict[str, Any]
     input_digest: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    market_mode: str = "LEGACY"
+    trade_end_s: int | None = None
+
+    @property
+    def effective_trade_end_s(self) -> int:
+        return int(self.trade_end_s) if self.trade_end_s is not None else int(self.end_time_s)
+
+    @property
+    def effective_consumption_end_s(self) -> int:
+        return int(self.end_time_s)
 
     def to_manifest_summary(self) -> dict[str, Any]:
         return {
+            "market_mode": self.market_mode,
             "scenario_version": self.scenario_version,
             "preset": self.preset,
             "shock_name": self.shock_name,
             "master_seed": self.master_seed,
             "start_time_s": self.start_time_s,
+            "trade_end_s": self.effective_trade_end_s,
             "end_time_s": self.end_time_s,
             "agent_count": len(self.agents),
             "buyer_count": sum(1 for a in self.agents if a.side == "BUYER"),
