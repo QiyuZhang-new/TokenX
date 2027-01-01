@@ -1,0 +1,49 @@
+{
+  "algorithm": "sha256",
+  "files": {
+    "business_v05_summary.json": {
+      "bytes": 625163,
+      "sha256": "3bf3b2c452f9e67154eebeffd5cad9e06fc1f780c720befa5ed2a2a97a391c9a"
+    },
+    "case_3039_2h_vs_05h.json": {
+      "bytes": 534,
+      "sha256": "ca279939fe94caaf92c77d84f2ea1db2f78caba29cc9982dfc416ddf8bdae483"
+    },
+    "case_4079_detail.json": {
+      "bytes": 895,
+      "sha256": "76dbd27f74e35ed0ec99f88afffe16f8c507f1175d0bf9ae5f51fcecfba0053c"
+    },
+    "case_5018_d3_g1_vs_m.json": {
+      "bytes": 8849,
+      "sha256": "1c720a9a9ac99a8b5316ffc635c5b679f3b5300045f118970fc51c901845a938"
+    },
+    "exchange_grid.json": {
+      "bytes": 467206,
+      "sha256": "0cac057101c1c96b48a97715d2650a119e2c60ee7cf5417ac92c93b1c5c16e4f"
+    },
+    "group_c_price_freq.csv": {
+      "bytes": 112910,
+      "sha256": "0caa9a0a418c0e0def9385d34dae726c78e1304425458a2b4e934c0d4fce0a6e"
+    },
+    "group_c_seed_metrics.csv": {
+      "bytes": 366283,
+      "sha256": "d352b66e57e51ba7c2658dae157bd2c1a27678e91b723538c83fa7197db5f702"
+    },
+    "group_c_seller_vs_n.csv": {
+      "bytes": 676918,
+      "sha256": "5b0104c9fa4bae67f118adbd8000b88e0987b04d0bcef79518807e8f1ef15d89"
+    },
+    "group_d3_e_grid_summary.csv": {
+      "bytes": 8263,
+      "sha256": "08c8a8eb711f62256fc247d403463ab43e18678cddc7b11fa6cd495e537196eb"
+    },
+    "manifest.json": {
+      "bytes": 1066,
+      "sha256": "ff0660e335f749a006cdaa5ff950adbd575d4b84b63227173e85713f4e4403d1"
+    },
+    "recompute_v05_public.py": {
+      "bytes": 11375,
+      "sha256": "5400f5ed6902996ae41d9edc8aa38802995e061142fa535e5d3572eedf5574e8"
+    }
+  }
+}

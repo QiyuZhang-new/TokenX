@@ -1,0 +1,17 @@
+{
+  "seed": 3039,
+  "env_name": "BASE (dynamic_val_3001_3120)",
+  "comparison": "SB_B4 (0.5h 起报) vs SB_B4_2H (2h 起报) — 不同于 D3 的 1h vs 0.5h 直接对照",
+  "target_buyer_id": "wb_08",
+  "eval_time_beijing": "2026-12-31 21:16:58",
+  "lot_id": "SIMLOT-WS_07",
+  "remaining_at_t_s": 7327,
+  "ask_price_fen": 1155,
+  "shared_2h_limit_fen": 1342,
+  "b4_2h_guaranteed_R_s": 7200,
+  "b4_2h_matched": true,
+  "b4_2h_target_u_fen": 920,
+  "b4_guaranteed_R_s": 6727,
+  "b4_matched_at_211658": false,
+  "b4_target_u_fen": 208
+}

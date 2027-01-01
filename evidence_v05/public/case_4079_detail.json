@@ -1,0 +1,34 @@
+{
+  "seed": 4079,
+  "target_buyer_id": "wb_08",
+  "role": "WEEKLY_RUSH_BUYER",
+  "five_shock_equal_weight_diff_fen": -805.2,
+  "by_shock": {
+    "BASE": {
+      "sb_b4_u_fen": 603,
+      "ref_b2_u_fen": 1600,
+      "diff_fen": -997
+    },
+    "DEADLINE_RUSH": {
+      "sb_b4_u_fen": 603,
+      "ref_b2_u_fen": 1493,
+      "diff_fen": -890
+    },
+    "SELLER_RETURN": {
+      "sb_b4_u_fen": 603,
+      "ref_b2_u_fen": 1600,
+      "diff_fen": -997
+    },
+    "HEAVY_USE": {
+      "sb_b4_u_fen": 175,
+      "ref_b2_u_fen": 423,
+      "diff_fen": -248
+    },
+    "SLOW_DELIVERY": {
+      "sb_b4_u_fen": 706,
+      "ref_b2_u_fen": 1600,
+      "diff_fen": -894
+    }
+  },
+  "lesson": "全部 5 个情景中 B4 自身净效用均为严格正值（+175 至 +706 分），并未绝对亏损；但因出价相对保守错失对手抢下的高价值包，导致五情景均值相对跑输 -805.20 分。"
+}

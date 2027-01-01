@@ -1,0 +1,264 @@
+{
+  "seed": 5018,
+  "env_name": "D3_ULTRASHORT",
+  "shock_name": "BASE",
+  "focus_buyer": "wb_06",
+  "focus_seller": "ws_01",
+  "focus_lot": "SIMLOT-WS_01",
+  "comparison_note": "本例直接对照 D3 环境下的 G1 (MW_B4_1H_S4，1h 起报) 与 M (MW_B4_S4，0.5h 起报)；与 A/B 组 seed=3039（2h 起报 vs 0.5h 起报）属于不同对照，严禁混同。同时严格区分「固定卖价 500 分的单对局部反事实」与「实际卖价演化下的整场因果结果」。",
+  "arms": {
+    "G1": {
+      "arm_id": "MW_B4_1H_S4",
+      "buyer_strategy": "B4_1H",
+      "input_digest": "cc16f4526b0b1b5e77be85bf1d0a1597f0ef9d2ff04f2a464893d521b2a4a7fb",
+      "welfare_fen": 16336,
+      "wb_06_net_utility_fen": 1025,
+      "ws_01_net_utility_fen": 500,
+      "wb_06_initial_quote": {
+        "sim_time_s": 1798711799,
+        "sim_time_display": "2026-12-31 18:09:59",
+        "tiers": [
+          {
+            "min_remaining_s": 3600,
+            "limit_fen": 500
+          },
+          {
+            "min_remaining_s": 7200,
+            "limit_fen": 1051
+          },
+          {
+            "min_remaining_s": 14400,
+            "limit_fen": 1632
+          },
+          {
+            "min_remaining_s": 28800,
+            "limit_fen": 2060
+          }
+        ],
+        "reason": "B4_1H 提交买单 (4 档, M=2060分)"
+      },
+      "ws_01_sell_decisions": [
+        {
+          "sim_time_s": 1798710750,
+          "sim_time_display": "2026-12-31 17:52:30",
+          "action": "PLACE_SELL",
+          "ok": true,
+          "matched": false,
+          "ask_price_fen": 862,
+          "reason": "S4_DYNAMIC 耐心挂牌 ¥8.62（U_wait=¥3.87，底价 C=¥4.00）"
+        },
+        {
+          "sim_time_s": 1798712253,
+          "sim_time_display": "2026-12-31 18:17:33",
+          "action": "CANCEL_SELL",
+          "ok": true,
+          "matched": false,
+          "ask_price_fen": null,
+          "reason": "S4_DYNAMIC 撤旧挂单以主动触达在簿买价 ¥5.00"
+        },
+        {
+          "sim_time_s": 1798712253,
+          "sim_time_display": "2026-12-31 18:17:33",
+          "action": "PLACE_SELL",
+          "ok": true,
+          "matched": true,
+          "ask_price_fen": 500,
+          "reason": "S4_DYNAMIC 主动触达在簿买价 ¥5.00（底价 C=¥4.00）"
+        }
+      ],
+      "simlot_ws_01_trades": [
+        {
+          "trade_id": "TRD-00000073",
+          "settlement_id": "STL-00000074",
+          "sell_order_id": "ORD-00000071",
+          "buy_order_id": "BID-00000057",
+          "lot_id": "SIMLOT-WS_01",
+          "plan_id": "PLAN-PRO100-WEEKLY",
+          "contract_type": "WEEKLY",
+          "seller_user_id": "ws_01",
+          "buyer_user_id": "wb_06",
+          "lot_final_buyer_user_id": "wb_06",
+          "quantity_units": 3000,
+          "price_fen": 500,
+          "actual_paid_fen": 500,
+          "actual_delivered_units": 3000,
+          "seller_original_ask_fen": 500,
+          "markdown_triggered": false,
+          "buyer_friction_fen": 100,
+          "matched_tier_index": 0,
+          "market_start_s": 1798710600,
+          "available_at_s": 1798710750,
+          "quota_expires_at_s": 1798716150,
+          "initial_term_s": 5550,
+          "initial_term_hours": 1.54,
+          "entry_term_s": 5400,
+          "entry_term_hours": 1.5,
+          "lock_remaining_s": 3897,
+          "effective_remaining_s": 3600,
+          "guaranteed_remaining_s": 3600,
+          "post_settlement_usable_s": 3777,
+          "match_mode": "AUTO_ASK_TAKER",
+          "locked_at_s": 1798712253,
+          "delivery_deadline_at_s": 1798712550,
+          "executed_at_s": 1798712373,
+          "status": "SETTLED",
+          "failure_code": "",
+          "buyer_task_consumed_units": 500,
+          "buyer_tasks_completed": 6,
+          "buyer_task_value_fen": 636,
+          "buyer_expired_units": 2500,
+          "expired_units": 2500
+        }
+      ],
+      "simlot_ws_08_zero_window_timeout_trades": [
+        {
+          "trade_id": "TRD-00000300",
+          "settlement_id": "STL-00000301",
+          "sell_order_id": "ORD-00000298",
+          "buy_order_id": "BID-00000271",
+          "lot_id": "SIMLOT-WS_08",
+          "plan_id": "PLAN-PRO100-WEEKLY",
+          "contract_type": "WEEKLY",
+          "seller_user_id": "ws_08",
+          "buyer_user_id": "wb_06",
+          "lot_final_buyer_user_id": null,
+          "quantity_units": 3000,
+          "price_fen": 592,
+          "actual_paid_fen": 0,
+          "actual_delivered_units": 0,
+          "seller_original_ask_fen": 592,
+          "markdown_triggered": false,
+          "buyer_friction_fen": 0,
+          "matched_tier_index": 0,
+          "market_start_s": 1798710600,
+          "available_at_s": 1798726865,
+          "quota_expires_at_s": 1798730465,
+          "initial_term_s": 19865,
+          "initial_term_hours": 5.52,
+          "entry_term_s": 3600,
+          "entry_term_hours": 1.0,
+          "lock_remaining_s": 3600,
+          "effective_remaining_s": 3600,
+          "guaranteed_remaining_s": 3600,
+          "post_settlement_usable_s": 0,
+          "match_mode": "AUTO_ASK_TAKER",
+          "locked_at_s": 1798726865,
+          "delivery_deadline_at_s": 1798726865,
+          "executed_at_s": 1798726866,
+          "status": "TIMEOUT",
+          "failure_code": "DELIVERY_TIMEOUT",
+          "buyer_task_consumed_units": 0,
+          "buyer_tasks_completed": 0,
+          "buyer_task_value_fen": 0,
+          "buyer_expired_units": 0,
+          "expired_units": 0
+        }
+      ]
+    },
+    "M": {
+      "arm_id": "MW_B4_S4",
+      "buyer_strategy": "B4",
+      "input_digest": "cc16f4526b0b1b5e77be85bf1d0a1597f0ef9d2ff04f2a464893d521b2a4a7fb",
+      "welfare_fen": 14956,
+      "wb_06_net_utility_fen": 549,
+      "ws_01_net_utility_fen": 100,
+      "wb_06_initial_quote": {
+        "sim_time_s": 1798711799,
+        "sim_time_display": "2026-12-31 18:09:59",
+        "tiers": [
+          {
+            "min_remaining_s": 1800,
+            "limit_fen": 200
+          },
+          {
+            "min_remaining_s": 3600,
+            "limit_fen": 500
+          },
+          {
+            "min_remaining_s": 7200,
+            "limit_fen": 1051
+          },
+          {
+            "min_remaining_s": 14400,
+            "limit_fen": 1632
+          },
+          {
+            "min_remaining_s": 28800,
+            "limit_fen": 2060
+          }
+        ],
+        "reason": "B4_DYNAMIC 提交买单 (5 档, M=2060分)"
+      },
+      "ws_01_sell_decisions": [
+        {
+          "sim_time_s": 1798710750,
+          "sim_time_display": "2026-12-31 17:52:30",
+          "action": "PLACE_SELL",
+          "ok": true,
+          "matched": false,
+          "ask_price_fen": 862,
+          "reason": "S4_DYNAMIC 耐心挂牌 ¥8.62（U_wait=¥3.87，底价 C=¥4.00）"
+        },
+        {
+          "sim_time_s": 1798712253,
+          "sim_time_display": "2026-12-31 18:17:33",
+          "action": "CANCEL_SELL",
+          "ok": true,
+          "matched": false,
+          "ask_price_fen": null,
+          "reason": "S4_DYNAMIC 重估挂单撤旧换新"
+        },
+        {
+          "sim_time_s": 1798712253,
+          "sim_time_display": "2026-12-31 18:17:33",
+          "action": "PLACE_SELL",
+          "ok": true,
+          "matched": false,
+          "ask_price_fen": 599,
+          "reason": "S4_DYNAMIC 调整挂牌至 ¥5.99（U_wait=¥2.03）"
+        },
+        {
+          "sim_time_s": 1798714243,
+          "sim_time_display": "2026-12-31 18:50:43",
+          "action": "CANCEL_SELL",
+          "ok": true,
+          "matched": false,
+          "ask_price_fen": null,
+          "reason": "S4_DYNAMIC 自持效用 ¥1.00 占优，撤单保留自用"
+        }
+      ],
+      "simlot_ws_01_trades": [],
+      "simlot_ws_08_zero_window_timeout_trades": []
+    }
+  },
+  "t_181733_coupling_audit": {
+    "eval_time_s": 1798712253,
+    "eval_time_beijing": "2026-12-31 18:17:33",
+    "lot_expiry_E_s": 1798716150,
+    "lot_expiry_beijing": "2026-12-31 19:22:30",
+    "remaining_at_t_s": 3897,
+    "g1_H_s": 3600,
+    "g1_D_s": 1798712550,
+    "g1_guaranteed_R_s": 3600,
+    "g1_effective_bid_fen": 500,
+    "m_H_s": 1800,
+    "m_D_s": 1798712853,
+    "m_guaranteed_R_s": 3297,
+    "m_effective_bid_fen": 200,
+    "fixed_ask_local_counterfactual_500_fen": {
+      "fixed_ask_fen": 500,
+      "g1_matches": true,
+      "m_matches": false,
+      "scope_note": "单对订单局部反事实（固定卖价 500 分，不可直接等同于整场 -1,380 分福利差）。"
+    },
+    "actual_ask_market_outcome": {
+      "g1_ws01_actual_ask_fen": 500,
+      "g1_settled": true,
+      "g1_buyer_task_value_fen": 636,
+      "m_ws01_actual_ask_fen": 599,
+      "m_settled": false,
+      "m_ws01_cancelled_for_self_use_at": "2026-12-31 18:50:43",
+      "whole_market_delta_W_M_minus_G1_fen": -1380
+    }
+  }
+}

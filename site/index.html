@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TokenX v0.5｜同一包 AI 额度，晚 1 秒为什么会换一个成交对象？</title>
+  <link rel="stylesheet" href="./assets/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-title">TokenX</span>
+        <span class="brand-tag">v0.5 · 个人 AI 额度跨期限撮合与决策工作台</span>
+      </div>
+      <nav class="nav-tabs" aria-label="主工作区切换">
+        <button type="button" class="nav-btn active" data-tab="workbench" aria-selected="true">1. 撮合现场</button>
+        <button type="button" class="nav-btn" data-tab="calculator" aria-selected="false">2. 我能用完吗？</button>
+        <button type="button" class="nav-btn" data-tab="research" aria-selected="false">3. 研究与商业面板</button>
+        <a class="nav-link" href="./survey.html">匿名需求问卷 →</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="notice-strip">
+    <div class="notice-inner">
+      <span><strong>模拟边界：</strong>课程离线模拟人民币与模拟额度（无真实资金、账号或厂商过户） · 北京时间 UTC+8</span>
+      <span><strong>规则来源：</strong>引擎预计算，浏览器交互回放（真实 C++20 撮合 + SQLite 账本） · 静态网页版（支持子路径 /TokenX/）</span>
+    </div>
+  </div>
+
+  <main class="container">
+    <section id="panel-workbench" class="section-panel active" aria-label="撮合现场">
+      <div id="workbench-root">正在载入预计算引擎数据…</div>
+    </section>
+
+    <section id="panel-calculator" class="section-panel" aria-label="我能用完吗本地计算器">
+      <div id="calculator-root"></div>
+    </section>
+
+    <section id="panel-research" class="section-panel" aria-label="研究与商业面板">
+      <div id="research-root"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>TokenX v0.5 · 北京大学《当代量化交易系统的原理与实现》课程项目 · 复用 v0.4.2 确定性交易引擎</span>
+    <span>一手匿名问卷当前真实样本数：0（点击顶部「匿名需求问卷」可查看独立无锚定题本并本地导出）</span>
+  </footer>
+
+  <script src="./assets/app.js"></script>
+</body>
+</html>

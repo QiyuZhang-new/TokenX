@@ -1,0 +1,10 @@
+{
+  "schema_version": "v0.5-public-evidence-manifest-1",
+  "generated_at_utc": "2027-01-01T14:22:07Z",
+  "source_commit_baseline": "bfae2ef8b537a3dca5b2cc83c0d1839dc5d71ee1",
+  "protocol_version": "v0.4.2-protocol-1",
+  "code_fingerprint": "195ab597021339a3887101c4104610534de84449db433a8e62e407f998d9172c",
+  "extraction_command": "PYTHONPATH=src python3 scripts/analyze_v05_business.py --suite-root data/c2c/backtests/v042-20270101T115659Z-p40-suite --out-dir evidence_v05/public",
+  "verification_scope": "本轻量公开证据包支持在无历史大文件、无私有数据、无外网环境下，用 Python 标准库独立复算全部 C 组个人收益/亏损/过期、N/R/M 对比、事后费率压力测试（逐笔无损价格频次）、卖家相对 N 受损率及 D3 2h→1h→0.5h 机制与 5018/4079/3039 案例；不替代全量 16,944 轮 progress.json 断点语义与 510,192 行分箱核验（全量核验见本地 v0.4.2 套件与独立证据包）。",
+  "recompute_command": "PYTHONPATH=\"\" python3 evidence_v05/public/recompute_v05_public.py"
+}

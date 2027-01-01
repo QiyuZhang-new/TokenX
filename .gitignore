@@ -17,6 +17,7 @@ data/c2c/*.db-shm
 data/c2c/*.log
 data/c2c/sim_runs/
 data/c2c/backtests/
+data/c2c/survey_responses/
 
 # OS / Editor
 .DS_Store

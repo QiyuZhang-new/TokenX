@@ -13,10 +13,17 @@ CORE_TEST_BIN := core/build/tokenx_c2c_core_test
 
 CXXFLAGS := -O3 -std=c++20 -Wall -Wextra -Werror -I$(CORE_INC)
 
-.PHONY: help build-c2c-core c2c-demo test-c2c c2c-check clean-c2c sim-demo sim-check backtest-quick backtest backtest-full backtest-dynamic-quick backtest-v04-suite backtest-v041-suite backtest-v042-suite
+.PHONY: help build-c2c-core c2c-demo test-c2c c2c-check clean-c2c sim-demo sim-check backtest-quick backtest backtest-full backtest-dynamic-quick backtest-v04-suite backtest-v041-suite backtest-v042-suite demo-build demo-serve demo-check business-v05 survey-v05 evidence-v05 verify-v05
 
 help:
-	@echo "TokenX v0.4.2 C2C Quota Market & Multi-Agent Simulation targets:"
+	@echo "TokenX v0.5 (reusing v0.4.2 engine) C2C Quota Market & Research targets:"
+	@echo "  make demo-build           Build static site (site/) & offline double-click HTML (offline/) + SVG charts"
+	@echo "  make demo-serve           Serve built site locally under /TokenX/ subpath ($(HOST):$(PORT))"
+	@echo "  make demo-check           Run real headless Chromium E2E tests (Desktop+Mobile, /TokenX/ + file://)"
+	@echo "  make business-v05         Recompute v0.5 commercial value & fee stress test from verified v0.4.2 suite"
+	@echo "  make survey-v05           Validate/aggregate anonymous survey input (SURVEY_INPUT=..., empty-safe)"
+	@echo "  make evidence-v05         Run zero-dependency stdlib recomputation on evidence_v05/public/"
+	@echo "  make verify-v05           Run independent v0.5 sampler, doc-table reconciliation & negative tamper tests"
 	@echo "  make build-c2c-core       Build C++20 CPython extension"
 	@echo "  make c2c-demo             Build and start local simulated trading terminal ($(HOST):$(PORT))"
 	@echo "  make sim-demo             Start local terminal with preconfigured v0.4.2 simulation & backtest tab"
@@ -120,6 +127,44 @@ backtest-v041-suite: build-c2c-core
 backtest-v042-suite: build-c2c-core
 	@echo "=== Running TokenX v0.4.2 A-E 12-Batch Suite (16,944 runs) ==="
 	PYTHONPATH=src $(PYTHON) -m tokenx.c2c.sim.cli backtest-v042-suite --preset $(BT_PRESET) --workers $(SIM_WORKERS) --out-dir $(BT_V042_DIR) $(if $(filter command line environment override,$(origin BT_V042_ONLY)),--only "$(BT_V042_ONLY)",$(if $(BT_V042_ONLY),--only "$(BT_V042_ONLY)",)) $(BT_RESUME_FLAG)
+
+V05_SUITE_DIR ?= data/c2c/backtests/v042-20270101T115659Z-p40-suite
+V05_PUBLIC_DIR ?= evidence_v05/public
+V05_SITE_DIR ?= site
+V05_OFFLINE_DIR ?= offline
+SURVEY_INPUT ?=
+SURVEY_OUT_DIR ?= data/c2c/survey_responses/report_out
+DEMO_PORT ?= 8765
+
+business-v05: build-c2c-core
+	@echo "=== Running TokenX v0.5 Business Value & Post-hoc Fee Stress Analysis ==="
+	PYTHONPATH=src $(PYTHON) scripts/analyze_v05_business.py --suite-root "$(V05_SUITE_DIR)" --out-dir "$(V05_PUBLIC_DIR)"
+	PYTHONPATH=src $(PYTHON) scripts/build_v05_demo_data.py --out "$(V05_PUBLIC_DIR)/exchange_grid.json"
+
+demo-build:
+	@echo "=== Building TokenX v0.5 Static Site, Offline HTML & SVG Charts ==="
+	$(PYTHON) scripts/build_v05_site.py --public-dir "$(V05_PUBLIC_DIR)" --site-dir "$(V05_SITE_DIR)" --offline-dir "$(V05_OFFLINE_DIR)"
+	$(PYTHON) scripts/render_v05_charts.py
+
+demo-serve: demo-build
+	@echo "=== Serving TokenX v0.5 Static Site at http://$(HOST):$(DEMO_PORT)/TokenX/ ==="
+	$(PYTHON) scripts/serve_v05_subpath.py --site-dir "$(V05_SITE_DIR)" --host "$(HOST)" --port "$(DEMO_PORT)"
+
+demo-check: demo-build
+	@echo "=== Running TokenX v0.5 Real Headless Chromium Browser E2E Verification ==="
+	node tests/browser/verify_v05_browser.mjs
+
+survey-v05:
+	@echo "=== Running TokenX v0.5 Anonymous Demand Survey Pipeline ==="
+	$(PYTHON) scripts/analyze_v05_survey.py $(if $(strip $(SURVEY_INPUT)),--input "$(SURVEY_INPUT)",) --out-dir "$(SURVEY_OUT_DIR)"
+
+evidence-v05:
+	@echo "=== Running Zero-Dependency Public Evidence Recomputation ==="
+	PYTHONPATH="" $(PYTHON) "$(V05_PUBLIC_DIR)/recompute_v05_public.py"
+
+verify-v05: build-c2c-core
+	@echo "=== Running TokenX v0.5 Independent Verifier & Tamper Suite ==="
+	PYTHONPATH=src $(PYTHON) scripts/verify_v05.py --public-dir "$(V05_PUBLIC_DIR)" --site-dir "$(V05_SITE_DIR)" --offline-dir "$(V05_OFFLINE_DIR)" --readme README.md
 
 clean-c2c:
 	rm -rf core/build src/tokenx/c2c/_tokenx_c2c_core*.so

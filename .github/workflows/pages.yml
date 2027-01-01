@@ -1,0 +1,109 @@
+name: Build, Test, and Deploy TokenX v0.5 Static Site to GitHub Pages
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: "pages-v05"
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Whitelisted Static Site
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify lightweight public evidence integrity
+        run: PYTHONPATH="" python3 evidence_v05/public/recompute_v05_public.py
+
+      - name: Build static site from tracked public evidence
+        run: python3 scripts/build_v05_site.py --public-dir evidence_v05/public --site-dir site --offline-dir offline
+
+      - name: Verify whitelisted site directory has no private or raw files
+        run: |
+          test -f site/index.html
+          test -f site/survey.html
+          test -f site/assets/app.js
+          test -f site/assets/survey.js
+          test -f site/assets/styles.css
+          test -f site/data/bundle.json
+          test -f site/.nojekyll
+          ! find site -name '*.db' -o -name '*.sqlite*' -o -name '*survey_responses*' | grep -q .
+
+      - name: Upload built site for test job
+        uses: actions/upload-artifact@v4
+        with:
+          name: tokenx-v05-site-stage
+          path: site/
+          retention-days: 1
+
+  test:
+    name: Smoke-Test Built Site under /TokenX/ Subpath
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download built site
+        uses: actions/download-artifact@v4
+        with:
+          name: tokenx-v05-site-stage
+          path: site/
+
+      - name: Check JS syntax and relative-path hygiene
+        run: |
+          node --check site/assets/app.js
+          node --check site/assets/survey.js
+          ! grep -rnE 'https?://(cdn|unpkg|jsdelivr|fonts\.googleapis)|127\.0\.0\.1|/home/' site/index.html site/survey.html site/assets/
+
+      - name: Run standalone headless Chromium E2E test (Playwright)
+        run: |
+          npm --prefix /tmp/pw-runner init -y >/dev/null 2>&1
+          npm --prefix /tmp/pw-runner install playwright >/dev/null 2>&1
+          npx --prefix /tmp/pw-runner playwright install chromium
+          NODE_PATH=/tmp/pw-runner/node_modules node tests/browser/playwright.spec.mjs
+
+  deploy:
+    name: Deploy Whitelisted Site to GitHub Pages
+    needs: test
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Download verified site artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tokenx-v05-site-stage
+          path: site/
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact (whitelisted site/ only)
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
