@@ -43,6 +43,7 @@ function startSubpathServer() {
         return;
       }
       if (!u.startsWith("/TokenX/")) {
+        console.error("Missing static resource", u);
         res.writeHead(404);
         res.end("404 outside /TokenX/");
         return;
@@ -50,6 +51,7 @@ function startSubpathServer() {
       const rel = u.slice("/TokenX/".length) || "index.html";
       const fp = path.resolve(SITE_DIR, rel);
       if (!fp.startsWith(SITE_DIR) || !fs.existsSync(fp) || fs.statSync(fp).isDirectory()) {
+        console.error("Missing static resource", u);
         res.writeHead(404);
         res.end("404");
         return;
@@ -122,7 +124,7 @@ async function main() {
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
-    page.on("console", (m) => { if (m.type() === "error") errors.push(`console.error: ${m.text()}`); });
+    page.on("console", (m) => { if (m.type() === "error") errors.push(`console.error: ${m.text()} at ${m.location().url}`); });
     page.on("response", (r) => { if (r.status() >= 400) errors.push(`HTTP ${r.status()} ${r.url()}`); });
     page.on("request", (req) => {
       const u = req.url();

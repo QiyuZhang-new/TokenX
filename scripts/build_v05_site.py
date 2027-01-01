@@ -135,6 +135,7 @@ def _render_index_html(*, offline: bool, build_marker: str, css_text: str = "", 
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iNyIgZmlsbD0iIzBiMjQzNiIvPjxwYXRoIGZpbGw9IiM4OGVmYzYiIGQ9Ik02IDdoMjB2NWgtN3YxNGgtNlYxMkg2eiIvPjwvc3ZnPg==" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="tokenx-build" content="{build_marker}" />
   <title>TokenX v0.5.2｜同一包 AI 额度，晚 1 秒为什么会换一个成交对象？</title>
@@ -206,6 +207,7 @@ def _render_survey_html(*, offline: bool, build_marker: str, css_text: str = "",
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iNyIgZmlsbD0iIzBiMjQzNiIvPjxwYXRoIGZpbGw9IiM4OGVmYzYiIGQ9Ik02IDdoMjB2NWgtN3YxNGgtNlYxMkg2eiIvPjwvc3ZnPg==" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="tokenx-build" content="{build_marker}" />
   <title>TokenX v0.5.2｜AI 套餐额度使用匿名小调查（独立无锚定）</title>

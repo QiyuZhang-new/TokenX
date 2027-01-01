@@ -145,7 +145,8 @@ def verify_structured_doc_tables(doc_path: Path, pub_dir: Path, errs: list[str],
         return
 
     # Recompute authoritative lot-pair 4-group numbers directly from group_c_lot_pairs.csv
-    lp_rows = list(csv.DictReader((pub_dir / "group_c_lot_pairs.csv").open(encoding="utf-8")))
+    with (pub_dir / "group_c_lot_pairs.csv").open(encoding="utf-8", newline="") as f:
+        lp_rows = list(csv.DictReader(f))
     grp_totals: dict[str, dict[str, int]] = {}
     for r in lp_rows:
         g = grp_totals.setdefault(r["pair_group"], {"n": 0, "r_paid": 0, "m_paid": 0, "dw": 0, "dc": 0})
@@ -198,7 +199,8 @@ def verify_structured_doc_tables(doc_path: Path, pub_dir: Path, errs: list[str],
         errs.append(f"{doc_label}: missing structured 4-group lot-pair attribution table (headers R实付 & M实付)")
 
     # Verify N/R/M table in doc matches group_c_seed_metrics.csv!
-    sm_rows = list(csv.DictReader((pub_dir / "group_c_seed_metrics.csv").open(encoding="utf-8")))
+    with (pub_dir / "group_c_seed_metrics.csv").open(encoding="utf-8", newline="") as f:
+        sm_rows = list(csv.DictReader(f))
     m_w = round(sum(int(r["welfare_fen"]) for r in sm_rows if r["arm_id"] == "MW_B4_S4") / 600.0, 2)
     r_w = round(sum(int(r["welfare_fen"]) for r in sm_rows if r["arm_id"] == "REF_B2_S2") / 600.0, 2)
     n_w = round(sum(int(r["welfare_fen"]) for r in sm_rows if r["arm_id"] == "MW_B0_S0") / 600.0, 2)

@@ -95,6 +95,9 @@ jobs:
         run: npm run test:calc
 
       - name: Run real Chromium E2E suite (/TokenX/, Desktop+Mobile, 6,012 points, offline file://)
+        # Use the pinned Chromium installed above, independent of the system Chrome.
+        env:
+          CHROME_BIN: ""
         run: npm run test:browser
 
   deploy:
